@@ -234,6 +234,96 @@ To add a new page to the website, follow `docs/development/adding-a-website-page
 
 Read `DESIGN.md` before any visual/UI change — fonts, colors, spacing, and aesthetic direction are defined there. Don't deviate without explicit approval; in QA mode, flag code that doesn't match.
 
+## Local Deployment Workflow (`latest` worktree)
+
+This machine runs AoE from a single worktree named `latest/`, which is the
+canonical "what `aoe` is on `$PATH`" tree. There are no per-version
+worktrees (`v1.x.y/`) and no per-version binaries in `~/bin/`. The
+`~/bin/aoe` symlink always points at `latest/target/release/aoe`, so a
+`which aoe` and an `aoe --version` reflect whatever `latest/` currently
+holds.
+
+### Layout
+
+- `~/projects/agent-of-empires/latest/` -- the only AoE worktree that
+  ships a binary. A real local branch named `latest` is checked out
+  there; its tip carries local customizations on top of an upstream
+  release tag.
+- `~/bin/aoe` -> `~/projects/agent-of-empires/latest/target/release/aoe`.
+  Do not point this at anything else.
+- `latest/rust-toolchain.toml` pins the toolchain to `nightly`. Stable
+  builds have been flaky on this machine; use nightly for `cargo
+  build --release` here. Don't change the pin without confirming the
+  release build still passes.
+- The bare repo at `~/projects/agent-of-empires/.bare/` holds the
+  `latest` branch and all upstream refs/tags. Other worktrees
+  (`main/`, `aoe-for-i3/`, topic-branch worktrees) live alongside but
+  are not part of the deployment.
+
+### What lives on the `latest` branch
+
+`latest` is `upstream/<tag> + N commits`. The `N` commits are local
+customizations, and they intentionally stay out of upstream history.
+The current customizations are:
+
+- A `rust-toolchain.toml` pinning the channel to `nightly`.
+- A scrollable-wrapper fix in `web/src/components/acp/SessionConfigControls.tsx`
+  for long model dropdowns (an early variant of upstream's own
+  `441132f7`).
+
+When you add a new local change, commit it on the `latest` branch with
+a conventional-commit message and (per the Definition of done above)
+clear `cargo fmt` / `cargo clippy` / `cargo test` before rebuilding.
+
+### Cutting a new version (upgrade procedure)
+
+When upstream tags a new release (e.g. `v1.15.0`):
+
+1. **Fetch and inspect.** From anywhere in the repo:
+   ```sh
+   git fetch upstream --tags
+   git tag -l 'v1.*' | sort -V | tail -5
+   ```
+2. **Stage the upgrade in `latest/`.** The `latest` worktree holds any
+   local commits on top of the old release, so a naive `reset --hard`
+   would drop them. The intended flow is a merge:
+   ```sh
+   cd ~/projects/agent-of-empires/latest
+   git fetch upstream --tags
+   git merge --no-ff v1.<new>    # resolve any conflicts vs local customizations
+   ```
+   Expect a conflict in `web/src/components/acp/SessionConfigControls.{tsx,test.tsx}`
+   while the upstream scrollable-fix variant still diverges from the
+   local one; take the upstream version (their vitest is more thorough)
+   unless you have a reason to keep the local variant.
+3. **Rebuild and reinstall.** The symlink already points at
+   `latest/target/release/aoe`, so a successful release build is all
+   that's needed:
+   ```sh
+   cargo build --release
+   aoe --version    # should report the new version string
+   ```
+4. **Smoke-test.** `aoe` from a shell, attach a session, confirm the
+   web dashboard comes up under `aoe serve --host 0.0.0.0`.
+
+If a step fails partway, the local commits are still safe in git
+history; you can `git merge --abort` in `latest/` and the worktree is
+back to its pre-upgrade state. Do not delete the worktree to "start
+over".
+
+### Do not
+
+- Do not create new `v1.x.y/` worktrees. All AoE work on this machine
+  flows through `latest/`.
+- Do not point `~/bin/aoe` at anything but `latest/target/release/aoe`.
+  If you need an older binary for debugging, build it in a throwaway
+  worktree and invoke it by absolute path, not via a `~/bin/aoe-vX.Y.Z`
+  symlink.
+- Do not edit `latest/` and skip the rebuild. The symlink serves the
+  binary on disk; an unbuilt edit is invisible to `aoe`.
+- Do not push the `latest` branch. It is local-only; the customizations
+  are not for upstream.
+
 ## Skill routing
 
 When the user's request matches an available skill, ALWAYS invoke it using the Skill
