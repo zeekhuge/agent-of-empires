@@ -126,6 +126,34 @@ describe("SessionConfigControls", () => {
     expect(fn).toHaveBeenCalledWith("model", "claude-sonnet-4-6");
   });
 
+  it("renders a scrollable wrapper around the options so long lists stay reachable", () => {
+    // 30 entries overflow the viewport on small surfaces (composer
+    // footer is narrow, mobile portrait even more so). The outer
+    // container clips via `overflow-hidden` to keep rounded corners;
+    // the inner wrapper carries `max-h-72 overflow-y-auto` so the list
+    // is reachable past the cap.
+    const manyOptions: ConfigOptionDescriptor = {
+      ...modelOption(),
+      options: Array.from({ length: 30 }, (_, i) => ({
+        value: `model-${i}`,
+        name: `Model ${i}`,
+      })),
+    };
+    render(
+      <SessionConfigControls configOptions={[manyOptions]} pendingConfigOption={null} onSetConfigOption={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByTestId("config-option-model"));
+    const list = screen.getByTestId("config-option-model-list");
+    expect(list).toBeTruthy();
+    expect(list.className).toContain("max-h-72");
+    expect(list.className).toContain("overflow-y-auto");
+    // All 30 entries stay in the DOM; visual scroll is what gates
+    // visibility, not conditional rendering.
+    for (let i = 0; i < 30; i++) {
+      expect(screen.getByTestId(`config-option-model-value-model-${i}`)).toBeTruthy();
+    }
+  });
+
   it("clicking an effort segment invokes onSetConfigOption with the value (not the label)", () => {
     const fn = vi.fn();
     render(
