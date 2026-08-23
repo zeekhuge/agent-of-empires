@@ -88,10 +88,20 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
     onAxisChange: setDownAxis,
   });
 
+  // Fixed min-width instead of `flex-1` so the strip can overflow
+  // horizontally when the button count + min-widths exceed the mobile
+  // viewport (no wrapping: each tap target keeps its full label).
   const btnBase =
-    "flex-1 flex items-center justify-center h-11 rounded-md transition-colors duration-75 text-text-secondary select-none touch-manipulation relative active:bg-surface-700/50 active:scale-95";
+    "flex-none flex items-center justify-center min-w-[3.5rem] h-11 px-2 rounded-md transition-colors duration-75 text-text-secondary select-none touch-manipulation relative active:bg-surface-700/50 active:scale-95";
 
-  const strip = "shrink-0 flex items-center gap-1 px-2 py-1.5 bg-surface-850 border-t border-surface-700/20";
+  // Horizontally scrollable strip. `flex` + `flex-nowrap` (the default)
+  // plus `overflow-x-auto` lets the user swipe sideways when the eight
+  // buttons are wider than the viewport; the buttons themselves keep
+  // their `flex-none` size rather than shrinking to fit. The strip
+  // always renders, regardless of `coarse`, but `LiveTerminalView`
+  // only mounts it under a coarse pointer, so desktop is unaffected.
+  const strip =
+    "shrink-0 flex items-center gap-1 px-2 py-1.5 bg-surface-850 border-t border-surface-700/20 overflow-x-auto";
 
   const arrowHint = (axis: DragAxis) =>
     axis !== "vertical" ? (
@@ -102,6 +112,15 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
         ←→
       </span>
     ) : null;
+
+  // Leader-chord buttons. Claude Code's REPL binds these as `\` followed
+  // by a letter (a literal backslash byte 0x5C, then the letter byte), so
+  // tapping "New" emits two bytes and Claude's input layer parses it as
+  // the `\n` chord for the /new dialog. One tap fires both bytes; the
+  // terminal sees the same sequence as a keyboard user pressing them
+  // back-to-back. The label shows `\N` (uppercase = the SHIFT-bypassed
+  // visual convention Claude Code uses for these chords).
+  const leaderChord = (letter: string) => `\\${letter}`;
 
   return (
     <div
@@ -119,8 +138,26 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
         <span className="font-mono text-sm">{"\u2193"}</span>
         {arrowHint(downAxis)}
       </button>
-      <button type="button" aria-label="Tab" className={btnBase} onClick={() => send("\t")}>
-        <span className="font-mono text-sm">Tab</span>
+      <button type="button" aria-label="New" title="\\n" className={btnBase} onClick={() => send(leaderChord("n"))}>
+        <span className="font-mono text-xs">{"\u005cn"}</span>
+      </button>
+      <button
+        type="button"
+        aria-label="Sessions"
+        title="\\l"
+        className={btnBase}
+        onClick={() => send(leaderChord("l"))}
+      >
+        <span className="font-mono text-xs">{"\u005cl"}</span>
+      </button>
+      <button
+        type="button"
+        aria-label="Timeline"
+        title="\\g"
+        className={btnBase}
+        onClick={() => send(leaderChord("g"))}
+      >
+        <span className="font-mono text-xs">{"\u005cg"}</span>
       </button>
       <button type="button" aria-label="Escape" className={btnBase} onClick={() => send("\x1b")}>
         <span className="font-mono text-sm">Esc</span>
