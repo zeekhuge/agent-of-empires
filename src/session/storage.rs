@@ -43,16 +43,28 @@
 //! `save_groups` helpers were removed entirely. This keeps it structurally
 //! impossible to bypass the locks.
 //!
-//! Lock-ordering rule across the process: server callers MUST drop
-//! `AppState.instances` (tokio RwLock) before acquiring `Storage`'s
-//! per-profile mutex via `tokio::task::spawn_blocking(... storage.update)`.
-//! The flock can park on a wedged peer for arbitrary time; holding the
-//! tokio RwLock across the wait would block every other reader/writer of
-//! `AppState.instances` and park the worker thread. The cross-process
-//! `flock` is acquired AFTER the in-process mutex and released BEFORE it
-//! (RAII drop order). The closure passed to `update` is
-//! `FnOnce(...) -> Result<R>` and cannot await, so `std::sync::Mutex` is
-//! safe across the body even on the tokio runtime.
+//! Lock-ordering rule across the process: a mutation that can change or create
+//! a `(title, project_path)` pair MUST first acquire the app-wide session
+//! identity flock via `acquire_session_identity_lock`, then acquire any profile
+//! `Storage` lock. The identity lock is global so a profile-changing rename
+//! never needs to hold two profile locks at once. It stays held through the
+//! authoritative duplicate check, external rename effects, persistence, and
+//! cache publication. `aoe add` acquires it only after hooks, around its final
+//! check and insert. Code must never acquire the identity lock while holding a
+//! profile `Storage` lock.
+//!
+//! Server callers MUST drop `AppState.instances` (tokio RwLock) before
+//! acquiring either flock via `tokio::task::spawn_blocking`. A flock can park
+//! on a wedged peer for arbitrary time; holding the tokio RwLock across the
+//! wait would block every other reader/writer and park the worker thread. The
+//! cross-process storage flock is acquired AFTER the in-process mutex and
+//! released BEFORE it (RAII drop order). The closure passed to `update` is
+//! `FnOnce(...) -> Result<R>` and cannot await, so `std::sync::Mutex` is safe
+//! across the body even on the tokio runtime.
+//! Session launch callers additionally hold a per-instance lifecycle flock.
+//! The only permitted order is lifecycle flock, then the short-lived storage
+//! mutex/flock taken by `update`; a caller that already holds a lifecycle lock
+//! must use the internal locked launch path rather than reacquiring it.
 //!
 //! Closures must remain CPU/memory only (no network, no user input, no tmux
 //! work). A closure that hangs holds both layers indefinitely and blocks
@@ -88,6 +100,15 @@ const STORAGE_LOCK_FILENAME: &str = ".storage.lock";
 /// Sidecar lock file name for the global workspace-ordering file. Lives in
 /// `<app_dir>` next to `workspace-ordering.json`.
 const WORKSPACE_LOCK_FILENAME: &str = ".workspace-ordering.lock";
+/// Sidecar lock prefix for one session's launch lifecycle. The validated
+/// instance id is appended verbatim, yielding one lock per (profile, instance).
+const INSTANCE_LIFECYCLE_LOCK_PREFIX: &str = ".instance-lifecycle-";
+/// Sidecar lock for every mutation that can create or change a session's
+/// `(title, project_path)` identity. It lives at app scope because TUI renames
+/// can move a row between profiles.
+/// The historical filename is retained so mixed-version processes still
+/// coordinate during an upgrade.
+const SESSION_IDENTITY_LOCK_FILENAME: &str = ".title-mutation.lock";
 
 /// Emit a tracing warn if the cross-process `flock` is held by a peer for
 /// longer than this. Surfaces a wedged peer in `aoe logs` instead of a
@@ -95,8 +116,10 @@ const WORKSPACE_LOCK_FILENAME: &str = ".workspace-ordering.lock";
 /// observability only, not a timeout.
 const FLOCK_WAIT_WARN_AFTER: Duration = Duration::from_secs(1);
 
-/// Write `content` to `path` atomically (temp file + fsync + rename + dir fsync).
+/// Write `content` atomically (temp file + data/metadata fsync + rename + best-effort dir fsync).
 /// Existing perms are preserved; on a fresh file the result is tempfile's 0o600 default.
+/// All fallible file mutations complete before the final rename, so an error
+/// means the destination was not replaced.
 ///
 /// A symlink at `path` is resolved first and the write lands on the target, so
 /// a user who symlinks `config.toml` (or any other file we own) into a dotfiles
@@ -115,11 +138,11 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(content)?;
-    tmp.as_file().sync_data()?;
-    let file = tmp.persist(path)?;
     if let Some(perms) = existing_perms {
-        file.set_permissions(perms)?;
+        tmp.as_file().set_permissions(perms)?;
     }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
     // Best-effort dir fsync so the rename itself survives power loss.
     if let Ok(dir_file) = fs::File::open(dir) {
         let _ = dir_file.sync_all();
@@ -226,6 +249,9 @@ where
     let result = mutate(&mut value);
     if result.is_ok() {
         atomic_write(path, serialize(&value)?.as_bytes())?;
+        // Best-effort here, unlike atomic_write's "every fallible mutation
+        // before the rename" contract: the content is already durably committed,
+        // so re-tightening a pre-existing file to 0o600 must not fail the write.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -354,6 +380,36 @@ pub(crate) fn acquire_storage_flock(dir: &Path, name: &str) -> Result<StorageFlo
     }
     Ok(StorageFlock { file })
 }
+/// Acquire the app-wide session identity-mutation lock.
+///
+/// Callers must take this before loading authoritative profile storage and
+/// retain it through duplicate validation, external rename effects, durable
+/// writes, and any in-memory cache publication. See the module lock order.
+///
+/// Held across slow external effects. The tied worktree rename path
+/// (`session::worktree_edit::edit_worktree_workdir`) runs `git branch -m` and
+/// `git worktree move`, and the callers refresh tmux state, all while this
+/// cross-process `flock` is held so duplicate validation and durable commit
+/// are one transaction with no TOCTOU window. Those git effects are therefore
+/// bounded (`WORKTREE_MUTATION_TIMEOUT` in `git::worktree`): a stalled
+/// filesystem turns into a surfaced error instead of pinning the lock, and
+/// thus every peer `aoe` process, indefinitely. The `flock` itself is released
+/// by the kernel on process exit, so a crashed holder cannot wedge peers
+/// either.
+///
+/// Scope deliberately left OUTSIDE this lock, so `(title, project_path)`
+/// uniqueness is NOT a global invariant:
+///   - `session::smart_rename` rewrites a structured session's title from a
+///     detached one-shot without taking this lock (it only ever touches the
+///     title, never the worktree directory), so it can land a title that
+///     collides with another row.
+///   - Session-creation surfaces other than the guarded `aoe add` / rename
+///     paths (imports, restores, ACP-driven creation) do not serialize through
+///     here. The lock guarantees the add/rename endpoints cannot *introduce* a
+///     duplicate; it does not retroactively dedup rows created elsewhere.
+pub(crate) fn acquire_session_identity_lock() -> Result<StorageFlock> {
+    acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
+}
 
 pub struct Storage {
     profile: String,
@@ -447,6 +503,29 @@ impl Storage {
     /// watcher.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
+    }
+
+    /// Serialize launch/restart and explicit resume-target mutation for one
+    /// instance across every process using this profile.
+    ///
+    /// This lock is deliberately distinct from `.storage.lock`: lifecycle
+    /// callers hold it while invoking `Storage::update`, so reusing the storage
+    /// flock would deadlock. Every lifecycle caller acquires this lock first,
+    /// then takes short-lived storage flocks as needed.
+    pub(crate) fn acquire_instance_lifecycle_lock(
+        &self,
+        instance_id: &str,
+    ) -> Result<StorageFlock> {
+        super::validate_instance_id(instance_id)
+            .context("refusing lifecycle lock for invalid instance id")?;
+        let profile_dir = self
+            .sessions_path
+            .parent()
+            .ok_or_else(|| anyhow!("sessions path has no profile directory"))?;
+        acquire_storage_flock(
+            profile_dir,
+            &format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock"),
+        )
     }
 
     pub fn profile(&self) -> &str {
@@ -964,6 +1043,36 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// A pre-existing file's non-default mode survives the write: `atomic_write`
+    /// copies the destination's permissions onto the temp file before the
+    /// rename, so a 0o644 file stays 0o644 rather than reverting to
+    /// `NamedTempFile`'s 0o600 default.
+    ///
+    /// The dual half of the contract, that a failure inside `set_permissions`
+    /// leaves the destination unreplaced, is deliberately not exercised here:
+    /// `set_permissions` on a freshly created temp file we own has no reachable
+    /// failure mode without a fault-injection seam, so that guarantee rests on
+    /// the ordering in the code (every fallible step precedes `persist`) rather
+    /// than on a test.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("perms.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        atomic_write(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "a pre-existing non-default mode must survive the rename"
+        );
     }
 
     #[cfg(unix)]
@@ -1815,6 +1924,42 @@ mod tests {
                 "missing inst-{tid}"
             );
         }
+        Ok(())
+    }
+    #[test]
+    #[serial]
+    fn instance_lifecycle_lock_serializes_same_profile_and_instance() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let profile = "test-instance-lifecycle-lock";
+        let instance_id = Instance::new("locked", "/tmp/locked").id;
+        let storage = Storage::new_unwatched(profile)?;
+        let first = storage.acquire_instance_lifecycle_lock(&instance_id)?;
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let peer = Storage::new_unwatched(profile).unwrap();
+                let _second = peer.acquire_instance_lifecycle_lock(&instance_id).unwrap();
+                acquired_tx.send(()).unwrap();
+            });
+            assert!(
+                acquired_rx
+                    .recv_timeout(Duration::from_millis(150))
+                    .is_err(),
+                "peer acquired the same lifecycle lock before release"
+            );
+            drop(first);
+            acquired_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peer did not acquire lifecycle lock after release");
+        });
+        assert!(
+            storage
+                .acquire_instance_lifecycle_lock("../escape")
+                .is_err(),
+            "lock filename must reject an unsafe instance id"
+        );
         Ok(())
     }
 

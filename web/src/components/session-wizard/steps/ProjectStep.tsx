@@ -10,6 +10,10 @@ import { ClaudeSessionPicker } from "./ClaudeSessionPicker";
 interface WizardData {
   path: string;
   extraRepoPaths: string[];
+  /** Base branch per extra repo path; see #3329. */
+  repoBases: Record<string, string>;
+  useWorktree: boolean;
+  attachExisting: boolean;
   scratch: boolean;
   importAcpSessionId?: string;
   [key: string]: unknown;
@@ -81,7 +85,7 @@ export function collectRecentProjects(sessions: SessionResponse[]): RecentProjec
     // workspace from one path, so keep them out of the list entirely.
     if (s.workspace_repos.length > 0) continue;
     // Normalize the trailing slash before keying, mirroring the backend's
-    // dedup convention (`src/cli/add.rs` is_duplicate_session and
+    // dedup convention (`src/session/instance.rs` is_duplicate_session and
     // `src/server/api/sessions.rs` workspace_id_for_session both
     // `trim_end_matches('/')`). Without this, `/foo/bar` and `/foo/bar/`
     // become two separate entries with split session counts. The `|| "/"`
@@ -593,6 +597,11 @@ export function ProjectStep({ data, onChange, initialTab, agents = [] }: Props) 
                 primaryPath={data.path}
                 selectedPaths={data.extraRepoPaths}
                 onChange={(paths) => onChange("extraRepoPaths", paths)}
+                repoBases={data.repoBases}
+                onRepoBasesChange={(bases) => onChange("repoBases", bases)}
+                // A base only applies to a branch aoe creates, the same gate
+                // the session-wide base branch field uses. See #3329.
+                basesEnabled={data.useWorktree && !data.attachExisting}
               />
             </div>
           )}

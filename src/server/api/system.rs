@@ -4,16 +4,50 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::{Extension, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
 use super::validate_profile_name;
 use super::AppState;
+use crate::server::auth::AuthenticatedTokenHash;
 use crate::server::auth::{handler_elevated, AuthenticatedSession, LoopbackTrusted};
 use crate::session::settings_schema::{
     clear_path, rewrite_plugin_sections, runtime_schema, strip_local_only, validate_patch,
     validate_patch_with, PatchRejection, Scope,
 };
+
+/// Foreground state reported by one browser dashboard. This is intentionally
+/// separate from normal API traffic: background polling must not suppress a
+/// phone's push notification.
+#[derive(Deserialize)]
+pub struct DashboardPresenceBody {
+    pub active: bool,
+}
+
+/// `POST /api/presence`. Record or clear this browser's foreground presence.
+/// The device-binding header is already attached to authenticated dashboard
+/// requests. Hashing it gives each browser an ephemeral server-side key without
+/// retaining the secret itself. Older clients without that header fall back to
+/// their authenticated token owner.
+pub async fn post_dashboard_presence(
+    State(state): State<Arc<AppState>>,
+    Extension(owner): Extension<AuthenticatedTokenHash>,
+    headers: HeaderMap,
+    Json(body): Json<DashboardPresenceBody>,
+) -> StatusCode {
+    let client = headers
+        .get("x-aoe-device-binding")
+        .and_then(|value| value.to_str().ok())
+        .map(crate::server::push::sha256_token)
+        .unwrap_or(owner.0);
+    state.set_web_presence(client, body.active);
+    StatusCode::NO_CONTENT
+}
 
 // --- Agents ---
 
@@ -93,6 +127,7 @@ fn acp_command_fields(
 fn build_custom_agent_infos(
     custom_agents: &HashMap<String, String>,
     agent_acp_cmd: &HashMap<String, String>,
+    agent_detect_as: &HashMap<String, String>,
     policy: &crate::acp::agent_policy::AgentPolicy,
 ) -> Vec<AgentInfo> {
     let mut entries: Vec<_> = custom_agents
@@ -112,7 +147,8 @@ fn build_custom_agent_infos(
             oneshot_capable: false,
             acp_capable: agent_acp_cmd
                 .get(name)
-                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()),
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
+                || crate::acp::inherited_acp_base(name, agent_detect_as).is_some(),
             acp_allowed: policy.allows(name),
             // Custom agents' acp_command is never serialized here (it can hold
             // hostnames or secrets), so we don't probe its install state; the
@@ -134,6 +170,7 @@ pub async fn list_agents(State(state): State<Arc<AppState>>) -> Json<Vec<AgentIn
         let config = crate::session::profile_config::resolve_config_or_warn(&profile);
         let custom_agents = config.session.custom_agents;
         let agent_acp_cmd = config.session.agent_acp_cmd;
+        let agent_detect_as = config.session.agent_detect_as;
         let tools = crate::tmux::AvailableTools::detect();
         let available = tools.available_list();
         let acp_registry = crate::acp::AgentRegistry::with_defaults();
@@ -167,6 +204,7 @@ pub async fn list_agents(State(state): State<Arc<AppState>>) -> Json<Vec<AgentIn
         agents.extend(build_custom_agent_infos(
             &custom_agents,
             &agent_acp_cmd,
+            &agent_detect_as,
             &policy,
         ));
         agents
@@ -610,6 +648,8 @@ pub async fn get_tips(State(_state): State<Arc<AppState>>) -> impl IntoResponse 
         let signals = crate::tips::TipSignals {
             new_session_with_selection_count: config.app_state.new_session_with_selection_count,
             used_new_from_selection: config.app_state.used_new_from_selection,
+            system_health_tip_earned: config.app_state.system_health_tip_earned,
+            used_system_health: config.app_state.used_system_health,
         };
         let seen = &config.app_state.tips_seen;
         let tips = crate::tips::eligible(crate::tips::TipSurface::Web, &signals)
@@ -1116,6 +1156,11 @@ pub struct BrowseQuery {
     pub path: String,
     pub limit: Option<usize>,
     pub filter: Option<String>,
+    /// Include dotfile-prefixed directories in the listing. Mirrors the TUI
+    /// picker's Ctrl+H toggle (`src/tui/components/dir_picker.rs`). Omitted
+    /// means false, so existing callers keep the old behavior.
+    #[serde(default)]
+    pub show_hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -1207,7 +1252,7 @@ pub async fn browse_filesystem(
 
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
+            if !query.show_hidden && name.starts_with('.') {
                 continue;
             }
             let entry_path = entry.path();
@@ -2191,7 +2236,7 @@ mod tests {
             ("blocked", "ocp run blocked acp"),
         ]);
         let policy = crate::acp::agent_policy::AgentPolicy::for_test(true, &["oc-sp"]);
-        let entries = build_custom_agent_infos(&custom, &acp, &policy);
+        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &policy);
 
         let oc_sp = entries.iter().find(|e| e.name == "oc-sp").unwrap();
         assert!(oc_sp.acp_capable && oc_sp.acp_allowed);
@@ -2204,7 +2249,7 @@ mod tests {
         assert!(!blocked.acp_allowed, "policy denies this agent");
 
         // Unrestricted leaves both true, so the default path is unchanged.
-        let entries = build_custom_agent_infos(&custom, &acp, &unrestricted());
+        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &unrestricted());
         assert!(entries.iter().all(|e| e.acp_capable && e.acp_allowed));
     }
 
@@ -2212,6 +2257,7 @@ mod tests {
     fn custom_agent_entries_use_safe_placeholders() {
         let entries = build_custom_agent_infos(
             &custom_agents(&[("remote-claude", "ssh -t prod.example claude")]),
+            &HashMap::new(),
             &HashMap::new(),
             &unrestricted(),
         );
@@ -2233,6 +2279,7 @@ mod tests {
         let entries = build_custom_agent_infos(
             &custom_agents(&[("remote-agent", "ssh -t prod.example claude")]),
             &HashMap::new(),
+            &HashMap::new(),
             &unrestricted(),
         );
 
@@ -2247,6 +2294,7 @@ mod tests {
     fn serialized_custom_agent_response_contains_no_command_or_detect_as_data() {
         let entries = build_custom_agent_infos(
             &custom_agents(&[("remote-agent", "ssh -t prod.example claude")]),
+            &HashMap::new(),
             &HashMap::new(),
             &unrestricted(),
         );
@@ -2277,6 +2325,7 @@ mod tests {
                 ("remote-codex", "ssh -t prod.example codex"),
             ]),
             &HashMap::new(),
+            &HashMap::new(),
             &unrestricted(),
         );
 
@@ -2294,6 +2343,7 @@ mod tests {
                 ("middle", "middle-cmd"),
             ]),
             &HashMap::new(),
+            &HashMap::new(),
             &unrestricted(),
         );
 
@@ -2309,12 +2359,37 @@ mod tests {
             // An entry whose command is malformed must not flip capability on.
             ("broken", "ocp run \"unterminated"),
         ]);
-        let entries = build_custom_agent_infos(&custom, &acp, &unrestricted());
+        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &unrestricted());
 
         let oc_sp = entries.iter().find(|e| e.name == "oc-sp").unwrap();
         assert!(oc_sp.acp_capable, "agent with a valid acp cmd is capable");
         let plain = entries.iter().find(|e| e.name == "plain").unwrap();
         assert!(!plain.acp_capable, "agent with no acp cmd is tmux-only");
+    }
+
+    #[test]
+    fn custom_agent_acp_capable_via_detect_as_inheritance() {
+        // A wrapper that inherits a registry-backed base (claude) is
+        // structured-capable through the base adapter, with no agent_acp_cmd.
+        // A wrapper inheriting a terminal-only base (cursor) stays tmux-only.
+        let custom = custom_agents(&[
+            ("lenovo-claude", "CLAUDE_CONFIG_DIR=/work claude"),
+            ("my-cursor", "agent"),
+        ]);
+        let detect_as = custom_agents(&[("lenovo-claude", "claude"), ("my-cursor", "cursor")]);
+        let entries =
+            build_custom_agent_infos(&custom, &HashMap::new(), &detect_as, &unrestricted());
+
+        let lenovo = entries.iter().find(|e| e.name == "lenovo-claude").unwrap();
+        assert!(
+            lenovo.acp_capable,
+            "wrapper inheriting claude is acp-capable via the base adapter"
+        );
+        let cursor = entries.iter().find(|e| e.name == "my-cursor").unwrap();
+        assert!(
+            !cursor.acp_capable,
+            "wrapper inheriting a terminal-only base stays tmux-only"
+        );
     }
 
     #[test]
@@ -2356,6 +2431,7 @@ mod tests {
         let entries = build_custom_agent_infos(
             &custom_agents(&[("oc-sp", "ocp run sp")]),
             &custom_agents(&[("oc-sp", "ocp run sp acp")]),
+            &HashMap::new(),
             &unrestricted(),
         );
         let value = serde_json::to_value(&entries).unwrap();

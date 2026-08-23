@@ -2,10 +2,10 @@
 //! CLI's "Do you want to proceed?" style prompt) by sending the exact
 //! keystrokes a human would type, without attaching to the session.
 //!
-//! Always offers the same three choices regardless of what's actually on
-//! screen: AoE never parses pane content to detect or validate a pending
-//! prompt (see `AgentDef.permission_response`); the user has already seen
-//! the prompt before pressing the shortcut that opens this dialog.
+//! AoE never parses pane content to detect or validate a pending prompt
+//! (see `AgentDef.permission_response`); the user has already seen the
+//! prompt before pressing the shortcut that opens this dialog. The Allow
+//! Always choice is offered only when the agent's mapping has one.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
@@ -14,22 +14,34 @@ use ratatui::widgets::*;
 use super::DialogResult;
 use crate::tui::styles::{has_min_contrast, Theme};
 
-/// WCAG AA-large threshold (matches `remote_home::render::selected_row_style`).
-const FOCUSED_CHOICE_CONTRAST_RATIO: f32 = 3.0;
+/// WCAG contrast floor for the focused choice's foreground against the
+/// dialog's background. `2.5` is the tightest a builtin clears
+/// (catppuccin-latte, at 2.64); a custom theme with a duller `accent` falls
+/// back to `theme.text` instead of rendering an illegible focused default.
+const MIN_FOCUSED_CONTRAST_RATIO: f32 = 2.5;
 
-/// Style for the focused choice, backed by `theme.selection` instead of a
-/// terminal-level `.reversed()` swap. Falls back to `theme.text` when
-/// `theme.accent` wouldn't be legible against the selection background.
+/// Style for the focused choice: `theme.accent` bold on the dialog's own
+/// background, the same fg-only treatment `components::buttons::render_yes_no`
+/// gives its focused button. `theme.selection` is a background surface token
+/// (see DESIGN.md); as a foreground it sits within ~1.7:1 of every builtin
+/// theme's background, so the focused choice would read as the dimmest item
+/// on the row. Unfocused choices drop to `theme.dimmed` so focus is carried
+/// by the brightness gap, not by a background block.
 fn focused_choice_style(theme: &Theme) -> Style {
-    let fg = if has_min_contrast(theme.accent, theme.selection, FOCUSED_CHOICE_CONTRAST_RATIO) {
+    let fg = if has_min_contrast(theme.accent, theme.background, MIN_FOCUSED_CONTRAST_RATIO) {
         theme.accent
     } else {
         theme.text
     };
-    Style::default().fg(fg).bg(theme.selection).bold()
+    Style::default().fg(fg).bold()
 }
 
-/// Which of the three static choices the user picked.
+/// Style for the choices that are not focused.
+fn unfocused_choice_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.dimmed)
+}
+
+/// Which choice the user picked; not every agent offers `AllowAlways`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionResponseChoice {
     Allow,
@@ -39,41 +51,58 @@ pub enum PermissionResponseChoice {
 
 pub struct PermissionResponseDialog {
     session_title: String,
-    /// Index of the focused choice: 0=Allow, 1=Allow Always, 2=Deny.
+    choices: Vec<(&'static str, PermissionResponseChoice)>,
+    /// Index of the focused choice within `choices`.
     focused: usize,
+    /// Whether `choices` includes `AllowAlways`; computed once in `new`
+    /// instead of re-scanning `choices` from `handle_key` and `render`.
+    supports_allow_always: bool,
 }
 
-const CHOICES: [(&str, PermissionResponseChoice); 3] = [
+const ALL_CHOICES: [(&str, PermissionResponseChoice); 3] = [
     ("Allow", PermissionResponseChoice::Allow),
     ("Allow Always", PermissionResponseChoice::AllowAlways),
     ("Deny", PermissionResponseChoice::Deny),
 ];
 
 impl PermissionResponseDialog {
-    pub fn new(session_title: &str) -> Self {
+    pub fn new(
+        session_title: &str,
+        allow_always: Option<&'static [crate::agents::KeyToken]>,
+    ) -> Self {
+        let supports_allow_always = allow_always.is_some();
+        let choices = ALL_CHOICES
+            .into_iter()
+            .filter(|(_, choice)| {
+                supports_allow_always || *choice != PermissionResponseChoice::AllowAlways
+            })
+            .collect();
         Self {
             session_title: session_title.to_string(),
+            choices,
             focused: 0,
+            supports_allow_always,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<PermissionResponseChoice> {
         match key.code {
             KeyCode::Esc => DialogResult::Cancel,
-            KeyCode::Enter => DialogResult::Submit(CHOICES[self.focused].1),
+            KeyCode::Enter => DialogResult::Submit(self.choices[self.focused].1),
             KeyCode::Left | KeyCode::Up => {
-                self.focused = (self.focused + CHOICES.len() - 1) % CHOICES.len();
+                self.focused = (self.focused + self.choices.len() - 1) % self.choices.len();
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                self.focused = (self.focused + 1) % CHOICES.len();
+                self.focused = (self.focused + 1) % self.choices.len();
                 DialogResult::Continue
             }
-            // Mirrors structured_view's a/A/d mnemonics (src/tui/structured_view/input.rs)
-            // for the same three decisions, so the shortcut is consistent whether the
-            // user is inside the structured view or answering from the sidebar.
+            // a/d mirror structured_view/input.rs; A offered only when the
+            // agent has allow_always.
             KeyCode::Char('a') => DialogResult::Submit(PermissionResponseChoice::Allow),
-            KeyCode::Char('A') => DialogResult::Submit(PermissionResponseChoice::AllowAlways),
+            KeyCode::Char('A') if self.supports_allow_always => {
+                DialogResult::Submit(PermissionResponseChoice::AllowAlways)
+            }
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 DialogResult::Submit(PermissionResponseChoice::Deny)
             }
@@ -119,14 +148,14 @@ impl PermissionResponseDialog {
         frame.render_widget(header, chunks[0]);
 
         let mut spans = Vec::new();
-        for (i, (label, _)) in CHOICES.iter().enumerate() {
+        for (i, (label, _)) in self.choices.iter().enumerate() {
             if i > 0 {
                 spans.push(Span::raw("   "));
             }
             let style = if i == self.focused {
                 focused_choice_style(theme)
             } else {
-                Style::default().fg(theme.text)
+                unfocused_choice_style(theme)
             };
             spans.push(Span::styled(format!("[{}]", label), style));
         }
@@ -135,9 +164,14 @@ impl PermissionResponseDialog {
             chunks[1],
         );
 
+        let mut hint = String::from("a=allow");
+        if self.supports_allow_always {
+            hint.push_str("  A=always");
+        }
+        hint.push_str("  d=deny  Esc=cancel");
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "a=allow  A=always  d=deny  Esc=cancel",
+                hint,
                 Style::default().fg(theme.dimmed),
             )))
             .alignment(Alignment::Center),
@@ -151,13 +185,19 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
 
+    /// Non-empty stand-in for a real agent's `allow_always` mapping. `Some(&[])`
+    /// would also satisfy `.is_some()` but reads as "supported with zero
+    /// keystrokes", a footgun if copy-pasted into a real `AgentDef`.
+    const ALLOW_ALWAYS: Option<&[crate::agents::KeyToken]> =
+        Some(&[crate::agents::KeyToken::Literal("2")]);
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     #[test]
     fn enter_submits_focused_default_allow() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         let result = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             result,
@@ -167,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_submits_allow_directly() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         let result = dialog.handle_key(key(KeyCode::Char('a')));
         assert!(matches!(
             result,
@@ -177,7 +217,7 @@ mod tests {
 
     #[test]
     fn shift_a_submits_allow_always_directly() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         let result = dialog.handle_key(key(KeyCode::Char('A')));
         assert!(matches!(
             result,
@@ -187,7 +227,7 @@ mod tests {
 
     #[test]
     fn d_submits_deny_directly() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         let result = dialog.handle_key(key(KeyCode::Char('d')));
         assert!(matches!(
             result,
@@ -197,7 +237,7 @@ mod tests {
 
     #[test]
     fn right_cycles_focus_and_enter_submits_it() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         dialog.handle_key(key(KeyCode::Right));
         let result = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(
@@ -208,7 +248,7 @@ mod tests {
 
     #[test]
     fn left_wraps_focus_backward() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         dialog.handle_key(key(KeyCode::Left));
         let result = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(
@@ -219,39 +259,68 @@ mod tests {
 
     #[test]
     fn esc_cancels() {
-        let mut dialog = PermissionResponseDialog::new("test");
+        let mut dialog = PermissionResponseDialog::new("test", ALLOW_ALWAYS);
         let result = dialog.handle_key(key(KeyCode::Esc));
         assert!(matches!(result, DialogResult::Cancel));
     }
 
+    /// The focused choice paints a foreground on the dialog's own background,
+    /// so its color has to be a foreground token. Every builtin's `accent`
+    /// clears 2.5:1 against that theme's background (catppuccin-latte is the
+    /// tightest at 2.64); a background surface token such as `theme.selection`
+    /// lands between 1.10:1 and 1.71:1 and would fail here.
     #[test]
-    fn focused_choice_style_uses_themed_background_not_reversed() {
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+    fn focused_choice_fg_stays_legible_on_every_builtin_background() {
+        for name in crate::tui::styles::builtin_theme_names() {
+            let theme = crate::tui::styles::load_theme(name);
+            let style = focused_choice_style(&theme);
 
-        let style = focused_choice_style(&theme);
-
-        assert_eq!(style.bg, Some(theme.selection));
-        assert!(!style
-            .add_modifier
-            .contains(ratatui::style::Modifier::REVERSED));
+            let fg = style.fg.expect("focused choice must set a foreground");
+            assert!(
+                crate::tui::styles::has_min_contrast(
+                    fg,
+                    theme.background,
+                    MIN_FOCUSED_CONTRAST_RATIO
+                ),
+                "{name}: focused choice fg is illegible on the theme background"
+            );
+            assert_eq!(style.bg, None, "{name}: focused choice must not set a bg");
+            assert!(
+                style.add_modifier.contains(ratatui::style::Modifier::BOLD),
+                "{name}: focused choice must be bold"
+            );
+            assert_ne!(
+                unfocused_choice_style(&theme).fg,
+                style.fg,
+                "{name}: focused and unfocused choices must differ"
+            );
+        }
     }
 
-    #[test]
-    fn focused_choice_style_keeps_accent_when_contrast_is_sufficient() {
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-
-        let style = focused_choice_style(&theme);
-
-        assert_eq!(style.fg, Some(theme.accent));
-    }
-
+    /// A custom theme's `accent` isn't validated for contrast on load; if
+    /// it's too close to the background, the focused choice falls back to
+    /// `theme.text` rather than rendering illegible.
     #[test]
     fn focused_choice_style_falls_back_to_text_for_low_contrast_accent() {
         let mut theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        theme.accent = theme.selection;
+        theme.accent = theme.background;
 
         let style = focused_choice_style(&theme);
 
         assert_eq!(style.fg, Some(theme.text));
+    }
+
+    #[test]
+    fn allow_always_unsupported_is_skipped_and_shift_a_is_noop() {
+        let mut dialog = PermissionResponseDialog::new("test", None);
+        assert_eq!(dialog.choices.len(), 2);
+        let result = dialog.handle_key(key(KeyCode::Char('A')));
+        assert!(matches!(result, DialogResult::Continue));
+        dialog.handle_key(key(KeyCode::Right));
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            result,
+            DialogResult::Submit(PermissionResponseChoice::Deny)
+        ));
     }
 }

@@ -2,7 +2,16 @@
 
 use crate::session::Status;
 
+use regex::Regex;
+use std::sync::OnceLock;
+
 use super::utils::strip_ansi;
+
+/// Lowercase omp banner footer, shared with pane-error summarization.
+pub(crate) const OMP_BANNER_DISMISSAL_ANCHOR: &str = "dismissed when you send your next message";
+/// Lowercase omp terminal retry markers, shared with pane-error summarization.
+pub(crate) const OMP_TERMINAL_RETRY_MARKERS: &[&str] =
+    &["error: retry budget exhausted", "error: retry failed after"];
 
 const SPINNER_CHARS: &[&str] = &[
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠘", "⠣", "⠆", "⠳", "⠰", "⠞", "⣻",
@@ -80,10 +89,30 @@ fn matches_input_prompt(non_empty_lines: &[&str], take_n: usize, tool_prompts: &
     false
 }
 
-pub fn detect_status_from_content(content: &str, tool: &str) -> Status {
+/// Rules-aware pane detection for `profile`'s session. Configured declarative
+/// rules outrank the built-in detector: they are the only detection path for a
+/// custom agent that is not the same binary as any built-in, and an explicit
+/// override when the user writes rules for a built-in name. Rules are looked up
+/// per `(profile, tool)`, so a session consults only its own profile's rules.
+pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
     // Strip ANSI escape codes before passing to detectors. capture-pane is
     // called with -e (to preserve colors for the TUI preview), but color codes
     // interspersed in text like "esc interrupt" break plain substring matches.
+    let clean = strip_ansi(content);
+    if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
+        return status;
+    }
+    crate::agents::get_agent(tool)
+        .map(|a| (a.detect_status)(&clean))
+        .unwrap_or(Status::Idle)
+}
+
+/// Rules-free pane detection: strip ANSI, then the built-in detector only, no
+/// status-rule registry consult. Used by callers that are keyed to the
+/// built-in / alias identity rather than to a session's profile (see
+/// `reconcile_waiting_hook`), so their behavior is independent of any
+/// configured `[[agents.<name>.status_rules]]`.
+pub fn detect_status_from_content(content: &str, tool: &str) -> Status {
     let clean = strip_ansi(content);
     crate::agents::get_agent(tool)
         .map(|a| (a.detect_status)(&clean))
@@ -130,7 +159,7 @@ pub fn detect_claude_status(content: &str) -> Status {
         // this pane fallback (hooks disabled, or the sandbox hook-dir
         // bind-mount failed) would otherwise match the spinner and report
         // Running the whole time it is blocked. See #1913.
-        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_lower) {
+        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_joined, recent_lower) {
             tracing::trace!(target: "tmux.status", "claude pane detector: Waiting ({rule})");
             return Status::Waiting;
         }
@@ -167,9 +196,16 @@ fn with_claude_recent_pane<T>(raw_content: &str, f: impl FnOnce(&[&str], &str, &
 /// Which blocking-prompt rule matches the recent pane lines, if any. The rule
 /// name feeds status-decision tracing so a wrong-state report can be resolved
 /// by grepping debug.log for which detector fired.
-fn claude_blocking_prompt_rule(recent: &[&str], recent_lower: &str) -> Option<&'static str> {
+fn claude_blocking_prompt_rule(
+    recent: &[&str],
+    recent_joined: &str,
+    recent_lower: &str,
+) -> Option<&'static str> {
     if claude_has_approval_prompt(recent, recent_lower) {
         return Some("approval_prompt");
+    }
+    if claude_has_folder_trust_prompt(recent, recent_joined, recent_lower) {
+        return Some("folder_trust_prompt");
     }
     if claude_has_ask_user_question(recent) {
         return Some("ask_user_question");
@@ -468,7 +504,7 @@ fn claude_line_is_input_box_chrome(line: &str) -> bool {
 /// Idle the moment the user pre-types their next prompt.
 pub(crate) fn claude_pane_is_ambiguous_typed_prompt(raw_content: &str) -> bool {
     with_claude_recent_pane(raw_content, |recent, recent_joined, recent_lower| {
-        claude_blocking_prompt_rule(recent, recent_lower).is_none()
+        claude_blocking_prompt_rule(recent, recent_joined, recent_lower).is_none()
             && !claude_pane_has_running_signal(recent, recent_joined, recent_lower)
             && matches!(
                 claude_typed_prompt_verdict(recent),
@@ -482,7 +518,10 @@ pub(crate) fn claude_pane_is_ambiguous_typed_prompt(raw_content: &str) -> bool {
 /// a yes/no question ("Do you want to proceed?", "Do you want to make this
 /// edit to <file>?", "Would you like to proceed?") with a numbered choice
 /// menu. Requiring both keeps an assistant-authored numbered list from being
-/// mistaken for a prompt. `recent_lower` is the lowercased join of `recent`.
+/// mistaken for a prompt. It does NOT cover every prompt Claude blocks on:
+/// the first-run folder-trust check and `AskUserQuestion` carry none of these
+/// phrasings and have their own rules. `recent_lower` is the lowercased join
+/// of `recent`.
 fn claude_has_approval_prompt(recent: &[&str], recent_lower: &str) -> bool {
     let has_question = recent_lower.contains("do you want to")
         || recent_lower.contains("would you like to proceed");
@@ -490,6 +529,116 @@ fn claude_has_approval_prompt(recent: &[&str], recent_lower: &str) -> bool {
         && recent
             .iter()
             .any(|line| claude_line_is_numbered_choice(line))
+}
+
+/// The first-run folder-trust prompt: `Accessing workspace:` over
+/// `Quick safety check: Is this a project you created or one you trust?`, the
+/// `1. Yes, I trust this folder` / `2. No, exit` menu, and an
+/// `Enter to confirm` footer. It is not a tool permission, so it phrases its
+/// question without either stock opener and read Idle, which kept a session
+/// parked on a first launch out of the waiting count.
+///
+/// Three requirements, because a substring pair is not enough here. Widths are
+/// measured against Claude Code 2.1.234, not derived:
+///
+/// 1. The question, matched on the whitespace-collapsed window. It holds one
+///    line down to a 69-column pane and wraps below that, and AoE produces the
+///    wrapping widths itself: the side-by-side preview pane is
+///    `viewport - list_width - 4`, so at the default `list_width` of 35 it
+///    needs a viewport of 108, and the stacked pane below `STACKED_BREAKPOINT`
+///    is `viewport - 4`, so it needs 73. Viewports up to 72 and 80..=107
+///    therefore wrap, which is most of the phone range in `responsive.rs`.
+///    `recent_lower` is a newline join, so a plain `contains` misses those.
+/// 2. The option label, anchored to a choice row *and its wrapped
+///    continuations* and required to start the option's own text. The label
+///    holds one line down to a 30-column pane, so the continuation join is
+///    what covers the narrow end. The row must carry no `>`, because
+///    `claude_line_is_numbered_choice` strips one and a markdown blockquote
+///    quoting this prompt would otherwise open a block.
+/// 3. No running signal on the pane. This rule reports Waiting, which outranks
+///    Running, so the collapse here is NOT covered by the safety argument in
+///    `claude_pane_has_running_signal` ("false joins only bias toward
+///    Running"). Without this conjunct a turn that merely reproduces the menu
+///    row and the question (a `cat` of a captured prompt, a `--nocapture`
+///    fixture dump, an unprefixed quote) flipped an actively generating pane
+///    to Waiting. The real dialog renders before any turn starts, so it never
+///    carries a spinner, a live token counter or the interrupt hint; requiring
+///    their absence costs the true positive nothing, and it is checked last so
+///    only a trust-shaped pane pays for it.
+fn claude_has_folder_trust_prompt(
+    recent: &[&str],
+    recent_joined: &str,
+    recent_lower: &str,
+) -> bool {
+    claude_has_trust_option_label(recent)
+        && collapse_ascii_whitespace(recent_lower)
+            .contains("is this a project you created or one you trust")
+        && !claude_pane_has_running_signal(recent, recent_joined, recent_lower)
+}
+
+/// How many lines a wrapped option label may occupy. It is 24 characters, and
+/// every viewport `responsive.rs` documents (~26 and up, so a 22-column
+/// stacked pane) wraps it onto two. Four is slack, not a measured bound;
+/// exactly where it fails depends on a wrap model this file has no evidence
+/// for. Kept at four because the cost of slack is a wider splice window, which
+/// the option-text requirement already bounds.
+const CLAUDE_TRUST_LABEL_WRAP_LINES: usize = 4;
+
+/// The trust prompt's option label, matched over the choice row *and its
+/// wrapped continuations*, and required to start the option's own text.
+///
+/// Two requirements, each closing a false positive measured on a pane that was
+/// echoing the prompt rather than showing it:
+///
+/// 1. The row must be a choice row with no `>` ahead of the number.
+///    Collapsing the whole window instead found the label in ordinary prose,
+///    and `claude_line_is_numbered_choice` tolerates a leading `>`, so a
+///    markdown blockquote quoting this prompt opened a block. Prefixed echoes
+///    (`grep -n`, a diff `+`, `cat -n` line numbers) fail here too, though
+///    that is a side effect of the choice-row shape and not an echo filter.
+/// 2. The label must START the option text. Without it, a numbered *prose*
+///    list matches when the label merely appears a line or two below the item.
+///
+/// What this still admits, each measured rather than argued: an unprefixed
+/// verbatim menu row (`cat`/`less`/a diff context line, whose one leading
+/// space `trim_start` eats), trailing prose after the label (`starts_with`),
+/// and a splice across the whole four-line block, which blank rows do not
+/// consume because `with_claude_recent_pane` drops empty lines before the
+/// window. All of them need the question phrase in the same window AND a pane
+/// with no running signal (requirement 3 in
+/// `claude_has_folder_trust_prompt`), so what is left is an idle pane
+/// displaying quoted prompt text, where Waiting is the cheap direction to be
+/// wrong in: the next capture of a real turn clears it.
+fn claude_has_trust_option_label(recent: &[&str]) -> bool {
+    recent.iter().enumerate().any(|(start, line)| {
+        let Some(option) = claude_trust_choice_option_text(line) else {
+            return false;
+        };
+        let next_choice = recent[start + 1..]
+            .iter()
+            .position(|l| claude_line_is_numbered_choice(l))
+            .map_or(recent.len(), |offset| start + 1 + offset);
+        let end = next_choice.min(start + CLAUDE_TRUST_LABEL_WRAP_LINES);
+        let joined = std::iter::once(option)
+            .chain(recent[start + 1..end].iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        collapse_ascii_whitespace(&joined).starts_with("yes, i trust this folder")
+    })
+}
+
+/// The option text of an unechoed numbered choice: `❯ 1. Yes` -> `Yes`.
+/// Only the `❯` cursor is tolerated ahead of the number. A `>` is not, because
+/// that is how a markdown blockquote and quoted terminal output render.
+fn claude_trust_choice_option_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('❯').map_or(trimmed, str::trim_start);
+    let mut chars = rest.chars();
+    if !matches!(chars.next(), Some('1'..='9')) || !matches!(chars.next(), Some('.')) {
+        return None;
+    }
+    Some(chars.as_str().trim_start())
 }
 
 /// Claude's `AskUserQuestion` tool renders an interactive selection UI: an
@@ -702,7 +851,7 @@ pub(crate) fn reconcile_claude_hook_status(
         return hook_status;
     }
     with_claude_recent_pane(raw_content, |recent, recent_joined, recent_lower| {
-        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_lower) {
+        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_joined, recent_lower) {
             tracing::debug!(target: "tmux.status",
                 "claude reconciler: hook Running downgraded to Waiting ({rule})");
             return Status::Waiting;
@@ -798,13 +947,18 @@ pub(crate) fn reconcile_waiting_hook(agent: &str, raw_content: &str) -> Status {
 /// counter only render on the spinner line itself, so a live turn that shows
 /// either also shows the anchored spinner shape.
 ///
+/// `claude_blocking_prompt_rule`'s folder-trust arm does consult
+/// `claude_pane_has_running_signal`, in the other direction: there it can only
+/// withhold a Waiting upgrade, which lands on the same bounded staleness this
+/// comment already accepts for a missed Running upgrade.
+///
 /// The caller gates this on the session having last been observed Running or
 /// Waiting: parked sessions (the dominant steady state) never pay the pane
 /// capture, and the reconciliation disarms once a genuine turn end is
 /// accepted.
 pub(crate) fn reconcile_claude_idle_hook_status(raw_content: &str) -> Status {
-    with_claude_recent_pane(raw_content, |recent, _recent_joined, recent_lower| {
-        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_lower) {
+    with_claude_recent_pane(raw_content, |recent, recent_joined, recent_lower| {
+        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_joined, recent_lower) {
             tracing::debug!(target: "tmux.status",
                 "claude reconciler: hook Idle upgraded to Waiting ({rule})");
             return Status::Waiting;
@@ -852,7 +1006,7 @@ pub(crate) fn claude_pane_marker_fingerprint(raw_content: &str) -> String {
         if claude_line_above_input_box(recent).is_some_and(claude_line_is_background_wait) {
             markers.push("bg_wait");
         }
-        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_lower) {
+        if let Some(rule) = claude_blocking_prompt_rule(recent, recent_joined, recent_lower) {
             markers.push(rule);
         }
         if recent.iter().any(|line| line.trim() == "❯") {
@@ -1743,13 +1897,21 @@ pub fn detect_pi_status(raw_content: &str) -> Status {
     Status::Idle
 }
 
-/// Oh My Pi status detection via its live footer.
+/// Oh My Pi status detection via its live pane output.
 ///
-/// OMP keeps a bordered prompt visible both while running and while idle. The
-/// active loader is the distinguishing signal: `Working… ⟦esc⟧` with a spinner
-/// sits immediately above the prompt. Restrict spinner matching to the final
-/// three non-empty lines so a completed turn's loader in scrollback cannot pin
-/// the session on Running.
+/// OMP keeps a bordered prompt visible both while running and while idle.
+/// Status is decided by the lowest pane signal, where position 1 is the
+/// bottom non-empty line: the live loader (`Working… ⟦esc⟧`), the retry
+/// countdown (`Retrying (N/M) in Ns…`), the pinned error banner (matched by
+/// its anchor line "Dismissed when you send your next message."), the
+/// terminal retry lines (`Error: Retry budget exhausted` / `Error: Retry
+/// failed after`), sub-agent retry labels (`retrying N/M …`, the rule-repair
+/// `Attempt N/M ·`), the approval prompt (`Allow tool: …`), and the
+/// `╭── π`/`╰─` prompt box. Each signal has a freshness window; beyond it the
+/// signal is ignored, so a completed turn's loader or a dismissed banner in
+/// scrollback cannot pin the session. The heuristic cannot see structured
+/// turn events; the structured error/retry path (herdr-style extension) is
+/// tracked in #3380.
 pub fn detect_omp_status(raw_content: &str) -> Status {
     let clean = strip_ansi(raw_content);
     let non_empty_lines: Vec<&str> = clean
@@ -1757,36 +1919,119 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
         .filter(|line| !line.trim().is_empty())
         .collect();
 
-    let footer: Vec<&str> = non_empty_lines
-        .iter()
-        .rev()
-        .take(3)
-        .rev()
-        .copied()
-        .collect();
+    // Each signal registers the position of its lowest matching line (1 =
+    // bottom, within its freshness window); the lowest position wins, ties
+    // broken by registration order (spinner > countdown > anchor > terminal
+    // lines > approval > labels).
+    let mut winner: Option<(usize, OmpSignal)> = None;
+    let mut consider = |pos: usize, signal: OmpSignal| {
+        if winner.is_none_or(|(wpos, _)| pos < wpos) {
+            winner = Some((pos, signal));
+        }
+    };
+
+    // Spinner: live loader, footer (last 3 non-empty lines) only.
+    let footer = tail_lines(&non_empty_lines, 3);
     let footer_lower = footer.join("\n").to_lowercase();
-    if has_any_spinner(&footer)
+    if has_any_spinner(footer)
         && (footer_lower.contains("working") || footer_lower.contains("⟦esc⟧"))
     {
-        return Status::Running;
+        let pos = footer
+            .iter()
+            .rev()
+            .position(|line| has_any_spinner(&[*line]))
+            .map_or(1, |i| i + 1);
+        consider(pos, OmpSignal::Spinner);
     }
 
-    let approval_footer: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(8)
-        .rev()
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
+    // Retry countdown: fixed live region above the prompt (window 6). (a)
+    // single-line match; (b) if none, the window joined with single spaces so
+    // a character-wrap cut between tokens still matches.
+    let window6 = tail_lines(&non_empty_lines, 6);
+    let mut countdown_pos = None;
+    for (i, line) in window6.iter().rev().enumerate() {
+        if countdown_a().is_match(&line.to_lowercase()) {
+            countdown_pos = Some(i + 1);
+            break;
+        }
+    }
+    if countdown_pos.is_none() {
+        let mut joined = String::new();
+        let mut line_ends = Vec::with_capacity(window6.len());
+        for (i, line) in window6.iter().enumerate() {
+            if i > 0 {
+                joined.push(' ');
+            }
+            joined.push_str(&line.to_lowercase());
+            line_ends.push(joined.len());
+        }
+        // The last (lowest) fragment wins, matching the lowest-signal rule.
+        if let Some(m) = countdown_b().find_iter(&joined).last() {
+            for (i, end) in line_ends.iter().enumerate() {
+                if m.end() <= *end {
+                    countdown_pos = Some(window6.len() - i);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(pos) = countdown_pos {
+        consider(pos, OmpSignal::Countdown);
+    }
+
+    // Pinned error banner anchor and terminal retry lines: window 6.
+    if let Some(pos) = lowest_matching_line(window6, |l| {
+        l.to_lowercase().contains(OMP_BANNER_DISMISSAL_ANCHOR)
+    }) {
+        consider(pos, OmpSignal::Anchor);
+    }
+    if let Some(pos) = lowest_matching_line(window6, |l| {
+        let l = l.to_lowercase();
+        OMP_TERMINAL_RETRY_MARKERS
+            .iter()
+            .any(|marker| l.contains(marker))
+    }) {
+        consider(pos, OmpSignal::TerminalLines);
+    }
+
+    // Approval prompt: window 8, all three substrings present.
+    let window8 = tail_lines(&non_empty_lines, 8);
+    let approval_footer = window8.join("\n").to_lowercase();
     if approval_footer.contains("allow tool:")
         && approval_footer.contains("approve")
         && approval_footer.contains("deny")
     {
-        return Status::Waiting;
+        // Position on `allow tool:` alone. `approve` / `deny` gate the
+        // prompt's presence but are too weak to place it: `approve` is a
+        // substring of omp's own "Plan approved." render and of any prose or
+        // composer draft the user types, and the composer line is position 1,
+        // so positioning on them let a granted approval outrank a live loader
+        // three lines above it.
+        if let Some(pos) =
+            lowest_matching_line(window8, |l| l.to_lowercase().contains("allow tool:"))
+        {
+            consider(pos, OmpSignal::Approval);
+        }
     }
 
+    // Sub-agent retry labels and rule-repair progress: window 12.
+    let window12 = tail_lines(&non_empty_lines, 12);
+    if let Some(pos) = lowest_matching_line(window12, |l| {
+        let l = l.to_lowercase();
+        label_re().is_match(&l) || attempt_re().is_match(&l)
+    }) {
+        consider(pos, OmpSignal::Labels);
+    }
+
+    if let Some((_, signal)) = winner {
+        return match signal {
+            OmpSignal::Spinner | OmpSignal::Countdown | OmpSignal::Labels => Status::Running,
+            OmpSignal::Anchor | OmpSignal::TerminalLines => Status::Error,
+            OmpSignal::Approval => Status::Waiting,
+        };
+    }
+
+    // Fallback: parked at the prompt.
     let has_header = footer
         .iter()
         .any(|line| line.trim_start().starts_with("╭── π"));
@@ -1798,6 +2043,63 @@ pub fn detect_omp_status(raw_content: &str) -> Status {
     }
 
     Status::Idle
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OmpSignal {
+    Spinner,
+    Countdown,
+    Anchor,
+    TerminalLines,
+    Approval,
+    Labels,
+}
+
+/// Last `n` non-empty lines in pane order (top-down), without allocating.
+fn tail_lines<'slice, 'line>(lines: &'slice [&'line str], n: usize) -> &'slice [&'line str] {
+    &lines[lines.len().saturating_sub(n)..]
+}
+
+/// Position (1 = bottom) of the lowest line matching `matches`, within
+/// `lines` (assumed to be in pane order).
+fn lowest_matching_line(lines: &[&str], matches: impl Fn(&str) -> bool) -> Option<usize> {
+    lines
+        .iter()
+        .rev()
+        .position(|line| matches(line))
+        .map(|i| i + 1)
+}
+
+fn countdown_a() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"retrying \(\d+/\d+\) in \d+s…").expect("static countdown regex"))
+}
+
+fn countdown_b() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"retrying\s+\(\d+/\d+\)\s+in\s+\d+\s*s\s*…").expect("static countdown regex")
+    })
+}
+
+fn label_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Exact grammar of omp's formatDuration (packages/utils/src/format.ts
+        // in the 17.3.4 source): Nms (fractional: the retry jitter leaves
+        // fractional milliseconds) / X.Ys (toFixed(1)) / Nm / NmNs / Nh /
+        // NhNm / Nd / NdNh, never more than two units, never decimals below
+        // the seconds level.
+        Regex::new(
+            r"retrying \d+/\d+ (in (\d+(\.\d+)?ms|\d+\.\d+s|\d+m(\d+s)?|\d+h(\d+m)?|\d+d(\d+h)?)|now):",
+        )
+        .expect("static label regex")
+    })
+}
+
+fn attempt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"attempt \d+/\d+ ·").expect("static attempt regex"))
 }
 
 /// Factory Droid CLI status detection via tmux pane parsing.
@@ -2590,6 +2892,270 @@ enter to select · esc to cancel";
         // turn's live spinner, so the fresh idle must read as Running.
         let pane = "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt";
         assert_eq!(reconcile_claude_idle_hook_status(pane), Status::Running);
+    }
+
+    /// Verbatim `tmux capture-pane -p` of a claude pane parked at the
+    /// folder-trust prompt, 2026-08-15. `aoe status` read `0 waiting` while
+    /// this was on screen.
+    const CLAUDE_FOLDER_TRUST_PROMPT: &str = "\
+ Accessing workspace:
+ /tmp/scratch/exp
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ \u{276f} 1. Yes, I trust this folder
+   2. No, exit
+";
+
+    /// The trust prompt's option label is menu text, so matching it as the
+    /// question would collapse the two-signal guard: an assistant quoting the
+    /// option while working renders both signals on one line.
+    const CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION: &str = "\
+ I found the folder-trust handling in src/tmux/status_detection.rs. The two
+ menu options Claude renders are:
+   1. Yes, I trust this folder
+   2. No, exit
+ The detector matches those against the numbered-choice helper.
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+";
+
+    #[test]
+    fn claude_assistant_quoting_the_trust_option_is_not_waiting() {
+        // Pinned, not implied. The fixture's spinner line failed to match for
+        // TWO independent reasons: it used ASCII dots rather than U+2026, and
+        // its frame char was U+2726, which is not in `CLAUDE_SPINNER_CHARS`.
+        // Both are fixed above. `Running` still did not rest on the interrupt
+        // hint alone - the live token counter is a second signal - so both are
+        // asserted here rather than left to the verdict. Raised by njbrake in
+        // review.
+        assert!(
+            CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION
+                .lines()
+                .any(claude_line_is_active_spinner),
+            "fixture must carry a live spinner",
+        );
+        assert!(
+            has_claude_live_token_counter(CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION),
+            "fixture must carry a live token counter",
+        );
+        assert_eq!(
+            detect_claude_status(CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION),
+            Status::Running
+        );
+    }
+
+    /// The same prompt as Claude wraps it once the pane is too narrow to hold
+    /// the question on one line. `recent_lower` is a newline join, so the
+    /// unwrapped `contains` misses here and the pane read `Idle` again - the
+    /// bug this whole change exists to fix, in the width band AoE's own
+    /// side-by-side preview produces. Raised by njbrake in review.
+    const CLAUDE_FOLDER_TRUST_PROMPT_WRAPPED: &str = "\
+ Accessing workspace:
+ /tmp/scratch/exp
+ Quick safety check: Is this a project you created or one you
+ trust? (Like your own code, a well-known open source project,
+ or work from your team). If not, take a moment to review what's
+ in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ \u{276f} 1. Yes, I trust this folder
+   2. No, exit
+";
+
+    /// The collapsed match joins across newlines, and unlike
+    /// `claude_pane_has_running_signal`'s collapse it biases toward Waiting,
+    /// which outranks Running. Without the option-label requirement these all
+    /// read `Waiting`; the last one is an actively generating turn.
+    #[test]
+    fn claude_wrapped_trust_question_in_prose_is_not_a_prompt() {
+        let quoted_across_a_break = "\
+\u{25cf} The detector asks: Is this a project you created or
+ one you trust? That phrase is the third arm.
+ 1. the first arm
+ 2. the second arm
+";
+        assert_eq!(detect_claude_status(quoted_across_a_break), Status::Idle);
+
+        let unrelated_lines_that_join = "\
+ Q: what is this
+ a project you created or one you trust is one you can vouch for.
+ 1. yes
+";
+        assert_eq!(
+            detect_claude_status(unrelated_lines_that_join),
+            Status::Idle
+        );
+
+        let while_generating = "\
+\u{25cf} The detector asks: Is this a project you created or
+ one you trust? That phrase is the third arm.
+ 1. the first arm
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(while_generating), Status::Running);
+    }
+
+    /// The prompt on an 18-column pane, i.e. the stacked preview at a
+    /// 22-column viewport (`responsive.rs` documents viewports down to ~26,
+    /// so this is below the documented floor and deliberately so). The option
+    /// label wraps too, which a label match anchored to a single
+    /// numbered-choice line misses. Abridged, not verbatim: the trailing prose
+    /// and the `Security guide` row are dropped to keep the fixture short.
+    const CLAUDE_FOLDER_TRUST_PROMPT_NARROW: &str = "\
+ Quick safety
+ check: Is this a
+ project you
+ created or one
+ you trust? (Like
+ your own code, a
+ well-known open
+ source project.)
+ \u{276f} 1. Yes, I trust
+   this folder
+   2. No, exit
+";
+
+    #[test]
+    fn claude_folder_trust_prompt_narrow_is_waiting() {
+        assert_eq!(
+            detect_claude_status(CLAUDE_FOLDER_TRUST_PROMPT_NARROW),
+            Status::Waiting
+        );
+    }
+
+    /// The label match is anchored to the choice block, not the whole window.
+    /// Window-wide collapsing found the label in ordinary prose, and because a
+    /// blocking rule outranks the running signal these all reported `Waiting`
+    /// on an actively generating turn.
+    #[test]
+    fn claude_trust_label_in_prose_is_not_a_prompt() {
+        let label_in_prose = "\
+\u{25cf} The prompt asks: Is this a project you created or one you trust?
+ The highlighted option reads Yes, I trust this folder.
+ 1. the first arm
+ 2. the second arm
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(label_in_prose), Status::Running);
+
+        let label_spliced_from_two_lines = "\
+ \u{25cf} the answer the user gives is Yes,
+ I trust this folder more than the upstream mirror. Is this a project
+ you created or one you trust? was the wording.
+ 1. unrelated
+ \u{2736} Working\u{2026} (3s)
+   esc to interrupt
+";
+        assert_eq!(
+            detect_claude_status(label_spliced_from_two_lines),
+            Status::Running
+        );
+    }
+
+    /// A `cat -n` / `nl` echo of this file's own fixture. It is rejected by the
+    /// option-text requirement, not by anything that recognises the `  2812 `
+    /// prefix; the anchor row the block opens on is ` 1. an unrelated list
+    /// item`, whose text does not start with the label.
+    ///
+    /// The `>` blockquote and `grep -n` (`N:content`, no space) cases live in
+    /// `claude_trust_label_outside_a_menu_row_is_not_a_prompt`. Worth knowing
+    /// which rejects what: `claude_line_is_numbered_choice` STRIPS a leading
+    /// `>`, so a blockquote row is a valid numbered choice to it, and only
+    /// `claude_trust_choice_option_text` (which tolerates just `❯`) turns it
+    /// away.
+    #[test]
+    fn claude_echoed_trust_fixture_is_not_a_prompt() {
+        let echoed = "\
+  2812 \u{276f} 1. Yes, I trust this folder
+  2813   2. No, exit
+\u{25cf} That is the fixture. Is this a project you created or one you trust?
+ 1. an unrelated list item
+ \u{2736} Working\u{2026} (4s)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(echoed), Status::Running);
+    }
+
+    /// The three shapes a whole-window or bare-line anchor let through, each
+    /// an actively generating turn that reported `Waiting`.
+    #[test]
+    fn claude_trust_label_outside_a_menu_row_is_not_a_prompt() {
+        let blockquote = "\
+\u{25cf} Here is what the docs show:
+> 1. Yes, I trust this folder
+> 2. No, exit
+\u{25cf} And the question was: Is this a project you created or one you trust?
+ \u{273b} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(blockquote), Status::Running);
+
+        // Defended by requirement 2, not by any echo filter: the anchor row is
+        // ` 1. an unrelated list item`, whose option text fails `starts_with`.
+        let echoed_after_a_list = "\
+\u{25cf} That is the fixture. Is this a project you created or one you trust?
+ 1. an unrelated list item
+  2812 \u{276f} 1. Yes, I trust this folder
+  2813   2. No, exit
+ \u{273b} Working\u{2026} (4s)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(echoed_after_a_list), Status::Running);
+
+        let numbered_prose_plan = "\
+\u{25cf} The plan:
+ 1. read the prompt, which asks: Is this a project you created or one you trust?
+ the highlighted option is Yes, I trust this folder
+ and then we proceed.
+ \u{273b} Working\u{2026} (9s)
+   esc to interrupt
+";
+        assert_eq!(detect_claude_status(numbered_prose_plan), Status::Running);
+    }
+
+    #[test]
+    fn claude_folder_trust_prompt_wrapped_is_waiting() {
+        assert_eq!(
+            detect_claude_status(CLAUDE_FOLDER_TRUST_PROMPT_WRAPPED),
+            Status::Waiting
+        );
+    }
+
+    #[test]
+    fn claude_folder_trust_prompt_is_waiting() {
+        assert_eq!(
+            detect_claude_status(CLAUDE_FOLDER_TRUST_PROMPT),
+            Status::Waiting
+        );
+    }
+
+    /// The shapes the label anchor admits: an unprefixed verbatim menu row, a
+    /// `cat`-style echo indented under a tool result, a `--nocapture` dump of
+    /// this file's own fixtures, and trailing prose after the label. Each one
+    /// reproduces the whole prompt, so the label and the question both match;
+    /// the running signal is what keeps them Running.
+    #[test]
+    fn claude_echoed_trust_prompt_during_a_turn_is_not_waiting() {
+        let bodies = [
+            " \u{276f} 1. Yes, I trust this folder\n   2. No, exit",
+            "     \u{276f} 1. Yes, I trust this folder\n       2. No, exit",
+            "  \u{276f} 1. Yes, I trust this folder\n    2. No, exit\n     test result: FAILED",
+            " 1. Yes, I trust this folder is what you pick, and then\n 2. the session starts",
+        ];
+        for body in bodies {
+            let pane = format!(
+                "\u{25cf} The first-run dialog reads:\n \
+                 Quick safety check: Is this a project you created or one you trust?\n\
+                 {body}\n \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)\n   \
+                 esc to interrupt\n"
+            );
+            assert_eq!(detect_claude_status(&pane), Status::Running, "{body:?}");
+        }
     }
 
     #[test]
@@ -4608,6 +5174,393 @@ You can monitor progress with aoe session logs.\n\
     #[test]
     fn test_detect_omp_status_idle_without_prompt() {
         assert_eq!(detect_omp_status("plain command output"), Status::Idle);
+    }
+
+    #[test]
+    fn test_detect_omp_status_error_retry_table() {
+        // #3377: omp's pane heuristic must stop reporting Idle for provider
+        // errors and retries. Error comes from omp's pinned banner (matched by
+        // its dismissal footer) or the terminal retry lines; retries read
+        // Running via the countdown and the sub-agent labels. Positions are
+        // 1-based from the bottom; the lowest signal wins.
+        let prompt_box = "╭── π  > GPT-5.6 Sol ─╮\n╰─                   ─╯";
+        let br = "─".repeat(24);
+        let banner = |msg: &str| {
+            format!(
+                "{br}\n ✖ {msg}\n Dismissed when you send your next message.\n{br}\n{prompt_box}"
+            )
+        };
+        let cases: &[(&str, String, Status)] = &[
+            // US1: rate limit / provider errors -> Error (banner anchor).
+            (
+                "banner 429",
+                banner("429 Too Many Requests (rate limited). Retry after 30s."),
+                Status::Error,
+            ),
+            (
+                "banner overloaded",
+                banner("Provider returned error: overloaded"),
+                Status::Error,
+            ),
+            ("banner rate limit", banner("Rate limit exceeded"), Status::Error),
+            (
+                "banner 503",
+                banner("503 Service Unavailable"),
+                Status::Error,
+            ),
+            ("banner 500", banner("500 Internal Server Error"), Status::Error),
+            (
+                "banner websocket",
+                banner("websocket closed before response completion"),
+                Status::Error,
+            ),
+            ("banner refused", banner("Connection refused"), Status::Error),
+            (
+                "banner fetch failed",
+                banner("fetch failed: socket hang up"),
+                Status::Error,
+            ),
+            ("banner timed out", banner("timed out after 30s"), Status::Error),
+            ("banner terminated", banner("terminated by upstream"), Status::Error),
+            ("banner retry delay", banner("retry delay exceeded"), Status::Error),
+            // Out-of-corpus errors still pin via the banner anchor alone.
+            (
+                "banner content filter",
+                banner("Output blocked by content filtering policy"),
+                Status::Error,
+            ),
+            ("banner unknown", banner("Unknown error"), Status::Error),
+            // Alternate glyph theme (default unicode theme uses U+2718).
+            (
+                "banner alt glyph",
+                format!(
+                    "{br}\n ✘ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{br}\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            // Terminal retry lines (live form, no banner on this path). The
+            // budget-exhausted line is the attested terminal render; the
+            // failed-after line is defensive (omp 17.3.4 routes it through
+            // showPinnedError -> banner, covered by the anchor).
+            (
+                "terminal lines",
+                format!(
+                    " Error: Retry budget exhausted after 10 retries: Unable to connect. Is the computer able to access the url?\n Error: Retry failed after 10 attempts: Unable to connect. Is the computer able to access the url?\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            // Banner with the retry-failed message (anchor is the signal).
+            (
+                "banner retry failed",
+                format!(
+                    "✖ Retry failed after 3 attempts: 429 Too Many Requests (rate limited).\n Dismissed when you send your next message.\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            // Banner without the prompt box: the anchor alone suffices.
+            (
+                "banner no box",
+                format!(
+                    "{br}\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{br}"
+                ),
+                Status::Error,
+            ),
+            // Anchor at the window bound (pos 6) -> Error; past it (pos 7)
+            // the fallback prompt box wins.
+            (
+                "anchor pos 6 bound",
+                format!(
+                    " Dismissed when you send your next message.\n l1\n l2\n l3\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "anchor pos 7 out",
+                format!(
+                    " Dismissed when you send your next message.\n l1\n l2\n l3\n l4\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            // US2: retry in progress -> Running.
+            (
+                "countdown",
+                format!("⠋ Retrying (2/3) in 30s… (esc to cancel)\n{prompt_box}"),
+                Status::Running,
+            ),
+            // No spinner frame and no esc glyph: isolates the countdown check.
+            (
+                "countdown no frame",
+                format!("Retrying (2/3) in 30s…\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Countdown coexists with a pinned banner (preserved-turn retry).
+            (
+                "countdown with banner",
+                format!(
+                    "{br}\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{br}\n⠋ Retrying (2/3) in 30s… (esc to cancel)\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            // Character wrap cutting between tokens is re-joined via (b).
+            (
+                "countdown wrapped",
+                format!("⠋ Retrying (2/3)\nin 30s… (esc to cancel)\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Countdown at the window bound (pos 6).
+            (
+                "countdown pos 6 bound",
+                format!(
+                    "⠋ Retrying (2/3) in 30s… (esc to cancel)\n l1\n l2\n l3\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label now",
+                format!(
+                    "└─ retrying 2/3 now: 429 Too Many Requests (rate limited). Retry after 30s.\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 5.0s",
+                format!(
+                    "retrying 2/3 in 5.0s: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 1m5s",
+                format!(
+                    "retrying 2/3 in 1m5s: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 500ms",
+                format!(
+                    "retrying 2/3 in 500ms: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            // Fractional ms: the retry jitter leaves a fractional delayMs.
+            (
+                "label 876.5ms",
+                format!(
+                    "retrying 2/3 in 876.5ms: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 2m",
+                format!(
+                    "retrying 2/3 in 2m: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 2h",
+                format!(
+                    "retrying 2/3 in 2h: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 1h30m",
+                format!(
+                    "retrying 2/3 in 1h30m: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 1d",
+                format!(
+                    "retrying 2/3 in 1d: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "label 1d5h",
+                format!(
+                    "retrying 2/3 in 1d5h: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "rule repair attempt",
+                format!("Attempt 2/3 · generating…\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Wrap cut between the countdown number and its unit (R8).
+            (
+                "countdown cut 30|s",
+                format!("⠋ Retrying (2/3) in 30\ns… (esc to cancel)\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Wrap cut between the unit and the ellipsis.
+            (
+                "countdown cut s|ellipsis",
+                format!("⠋ Retrying (2/3) in 30s\n… (esc to cancel)\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Tie at equal position: terminal lines outrank labels.
+            (
+                "tie terminal over label",
+                format!(
+                    "retrying 1/3 now: Error: Retry failed after 2 attempts.\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            // US3: ordinary tool output never pins a healthy session.
+            (
+                "curl timed out",
+                format!(
+                    "curl: (28) Operation timed out after 30000 milliseconds\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "ssh refused",
+                format!(
+                    "ssh: connect to host 10.0.0.1 port 22: Connection refused\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "terminated by user",
+                format!("The agent was terminated by the user.\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "retry-after header",
+                format!("Retry-After: 30\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "attempt prose",
+                format!("I will attempt 2/3 of the cases\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "retrying prose",
+                format!(
+                    "The tool kept retrying 2/3 of the files before giving up.\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "retrying next batch",
+                format!("I will be retrying 2/3 in the next batch\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "stop retrying intervals",
+                format!("Stop retrying (2/3) in 5s intervals!\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "retry failed no prefix",
+                format!(
+                    "The tool reported retry failed after 3 attempts\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "retrying my tests",
+                format!("I keep retrying 2/3 in my tests: still failing\n{prompt_box}"),
+                Status::Waiting,
+            ),
+            (
+                "sub agent gave up",
+                format!(
+                    "auto-retry gave up after 3 attempts: 429 Too Many Requests (rate limited).\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            // Accepted: prose indistinguishable from the real label render
+            // (family R3, bounded) reads Running by design.
+            (
+                "label prose accepted",
+                format!("I'm retrying 2/3 now: the API timed out.\n{prompt_box}"),
+                Status::Running,
+            ),
+            // Precedences: the lowest signal wins.
+            (
+                "stale approval over fresh banner",
+                format!(
+                    "Allow tool: bash\nApprove\nDeny\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "approval out of window",
+                format!(
+                    "Allow tool: bash\nApprove\nDeny\n l1\n l2\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "terminal lines below approval",
+                format!(
+                    " Error: Retry budget exhausted after 10 retries: …\nAllow tool: bash\nApprove\nDeny\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "approval in window over banner",
+                format!(
+                    "Allow tool: bash\nApprove\nDeny\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n Dismissed when you send your next message.\n{br}\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "live countdown over approval",
+                format!(
+                    "Allow tool: bash\nApprove\nDeny\n⠋ Retrying (2/3) in 30s… (esc to cancel)\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "stale countdown under approval",
+                format!(
+                    "⠋ Retrying (2/3) in 30s… (esc to cancel)\nAllow tool: bash\nApprove\nDeny\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            // A granted approval still in window 8 must not outrank the live
+            // loader just because the composer draft below it contains
+            // "approve"/"deny" (`test_detect_omp_status_running_over_stale
+            // _approval` guards only the empty-composer form).
+            (
+                "live loader over granted approval, composer draft",
+                "Allow tool: bash\nApprove\nDeny\n⠋ Working… ⟦esc⟧\n╭── π  > GPT-5.6 Sol ─╮\n╰─ deny that         ─╯".to_string(),
+                Status::Running,
+            ),
+            (
+                "anchor over label",
+                format!(
+                    "retrying 2/3 now: 429…\n ✖ 429 Too Many Requests (rate limited).\n Dismissed when you send your next message.\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "approval over label",
+                format!(
+                    "retrying 2/3 now: 429…\nAllow tool: bash\nApprove\nDeny\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+            (
+                "stale terminal lines out of window",
+                format!(
+                    " Error: Retry failed after 10 attempts: …\n OK\n Done.\n Next\n Final\n{prompt_box}"
+                ),
+                Status::Waiting,
+            ),
+        ];
+        for (name, pane, expected) in cases {
+            assert_eq!(detect_omp_status(pane), *expected, "case: {name}");
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ import { PluginsSettings } from "./settings/PluginsSettings";
 import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
 import { SettingsHeader } from "./settings/SettingsHeader";
+import { StructuredViewDisplaySettings } from "./settings/StructuredViewDisplaySettings";
 import { ProfilesSection } from "./profiles/ProfilesSection";
 import { SECTION_TO_TAB, type SettingsSearchHit } from "./settings/settingsSearchIndex";
 
@@ -815,12 +816,14 @@ export function SettingsView({
             {/* Tour anchor for the per-agent defaults step (#2631). Anchored on
                 this top-of-tab intro, not the defaults widget itself, so
                 react-joyride never has to scroll a far-down, async-growing
-                target into view (which made it loop and never advance). */}
+                target into view (which made it loop and never advance). Keep it
+                first in the tab for the same reason. */}
             <p className="text-xs text-text-dim" {...tourAnchor(TOUR_ANCHORS.settingsAgentDefaults)}>
               Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much
               history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply
               when a session renders in the structured view instead of a raw terminal.
             </p>
+            <StructuredViewDisplaySettings />
             <SchemaSection
               section="acp"
               schema={schema}
@@ -908,8 +911,9 @@ export function SettingsView({
           )}
         </nav>
 
-        {/* Content area */}
-        <div className="flex-1 overflow-y-auto">
+        {/* Content area. Owns its bottom home-indicator clearance now that the
+            App root no longer reserves it (see index.css .safe-area-inset). */}
+        <div className="flex-1 overflow-y-auto" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
           {/* Skills renders its own two-pane layout and needs the full window
               width; every other tab keeps a generous but capped width so
               label-to-control gaps don't stretch across an ultrawide monitor. */}

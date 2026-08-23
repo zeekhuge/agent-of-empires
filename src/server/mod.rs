@@ -247,6 +247,12 @@ pub struct CleanupDefaultsCache {
 
 pub const CLEANUP_DEFAULTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long attachment bytes buffered for a queued prompt live before the
+/// hourly sweep reclaims them (Q5 in the server-side prompt queue design). A
+/// queued prompt normally drains within seconds; this only catches bytes
+/// stranded by a session that never becomes idle again.
+const PENDING_ATTACHMENT_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 impl CleanupDefaultsCache {
     pub fn stale(&self) -> bool {
         self.refreshed_at.elapsed() >= CLEANUP_DEFAULTS_TTL
@@ -392,6 +398,14 @@ pub struct AppState {
     /// transitions to `Status::Error` for up to 8 seconds while the agent
     /// is still settling. Periodically GC'd by a background task.
     pub recently_restarted: crate::session::recovery::RecentlyRestarted,
+    /// Bumped once per committed session removal, after the row is gone from
+    /// both `sessions.json` and `instances`. A reloader reads it before its
+    /// disk read and hands the value back to
+    /// `reload_state_instances_from_disk`, which drops the reload when the
+    /// value moved: the disk snapshot it is carrying predates a delete, so
+    /// folding it in would resurrect the removed row. See invariant 8 on that
+    /// function.
+    pub delete_epoch: std::sync::atomic::AtomicU64,
     /// Ids whose startup-recovery cascade is scheduled but not yet complete.
     /// Phase A seeds it; each Phase B worker drains its id on completion. The
     /// background refresher walks it to keep queued candidates' marks in
@@ -403,9 +417,12 @@ pub struct AppState {
     /// timestamp so we re-resolve after config changes (see
     /// `CLEANUP_DEFAULTS_TTL`).
     pub cleanup_defaults_cache: RwLock<CleanupDefaultsCache>,
-    /// Cached remote owner per repo path. Remote owners don't change, so
-    /// entries live for the lifetime of the process.
-    pub remote_owner_cache: RwLock<std::collections::HashMap<String, Option<String>>>,
+    /// Cached (owner, host-scoped key) per repo path. Remote owners don't
+    /// change, so entries live for the lifetime of the process. The key
+    /// ("owner@host") lets the web org axis bucket by host-scoped identity
+    /// without merging same-named owners on different hosts; `remote_owner`
+    /// stays the plain owner for display.
+    pub remote_owner_cache: RwLock<std::collections::HashMap<String, Option<(String, String)>>>,
     /// Short-TTL cache of `compute_changed_files` keyed by `(repo_path,
     /// base_branch)`, shared by the file-list and per-file diff endpoints so a
     /// burst of file switches reuses one branch scan. See `ChangedFilesEntry`.
@@ -441,6 +458,11 @@ pub struct AppState {
     /// rather than 1.
     #[cfg(feature = "serve")]
     pub acp_event_store: Arc<crate::acp::event_store::EventStore>,
+    /// Live control-state projection per session, folded at the publish choke
+    /// point and shared with `ChannelSink`. Prompt dispatch reads it instead
+    /// of replaying the log on every POST; see `crate::acp::control_cache`.
+    #[cfg(feature = "serve")]
+    pub acp_control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
     /// Owns the per-session ACP agent subprocesses.
     #[cfg(feature = "serve")]
     pub acp_supervisor:
@@ -453,11 +475,12 @@ pub struct AppState {
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
     pub plugin_jobs: Arc<crate::server::api::plugins::PluginJobRegistry>,
-    /// Epoch-millis timestamp of the most recent authenticated API request.
-    /// Updated by auth middleware on every successful auth. The push consumer
-    /// checks this to suppress notifications when someone is actively using
-    /// the web dashboard (on any device).
-    pub last_web_activity: std::sync::atomic::AtomicI64,
+    /// Per-browser foreground dashboard presence. Entries are keyed by a hash
+    /// of the device-binding secret and expire when the browser stops sending
+    /// its visibility heartbeat. Push suppression must not treat ordinary
+    /// polling or a backgrounded PWA as evidence that somebody is looking at
+    /// the dashboard.
+    pub web_presence: std::sync::Mutex<std::collections::HashMap<[u8; 32], i64>>,
     /// Packed sleep-inhibit reconciler snapshot for read-only status reporting:
     /// bit `SLEEP_INHIBIT_SNAPSHOT_ENABLED` is the
     /// `prevent_sleep_when_active` toggle as the reconciler last read it, bit
@@ -611,24 +634,25 @@ impl AppState {
             .clone()
     }
 
-    /// Record that an authenticated web client just made a request.
-    pub fn touch_web_activity(&self) {
-        self.last_web_activity.store(
-            crate::util::now_ms() as i64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    /// Record whether one browser is currently foregrounded. Browser identity
+    /// is derived from its device-binding secret, never retained in plaintext.
+    pub fn set_web_presence(&self, client: [u8; 32], active: bool) {
+        let mut presence = self.web_presence.lock().expect("web_presence poisoned");
+        if active {
+            presence.insert(client, crate::util::now_ms() as i64);
+        } else {
+            presence.remove(&client);
+        }
     }
 
-    /// Returns true if an authenticated web request arrived within `threshold`.
+    /// Returns true if any dashboard recently reported itself visible and
+    /// focused. Stale entries are swept here, on the only read path.
     pub fn web_active_within(&self, threshold: std::time::Duration) -> bool {
-        let last = self
-            .last_web_activity
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        let elapsed_ms = crate::util::now_ms() as i64 - last;
-        elapsed_ms >= 0 && (elapsed_ms as u64) < threshold.as_millis() as u64
+        let now = crate::util::now_ms() as i64;
+        let max_age = threshold.as_millis() as i64;
+        let mut presence = self.web_presence.lock().expect("web_presence poisoned");
+        presence.retain(|_, last| now.saturating_sub(*last) < max_age);
+        !presence.is_empty()
     }
 }
 
@@ -854,6 +878,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         )
     };
     #[cfg(feature = "serve")]
+    let acp_control_cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+    #[cfg(feature = "serve")]
     let acp_supervisor = {
         // Approval pushes are dispatched from `acp_event_listener`,
         // which subscribes to the broadcast that ChannelSink::publish
@@ -862,6 +888,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink {
             tx: acp_events_tx.clone(),
             event_store: acp_event_store.clone(),
+            control_cache: acp_control_cache.clone(),
         });
         let supervisor = std::sync::Arc::new(crate::acp::supervisor::Supervisor::with_capacity(
             sink,
@@ -1196,6 +1223,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
         recently_restarted: crate::session::recovery::new_recently_restarted(),
+        delete_epoch: std::sync::atomic::AtomicU64::new(0),
         recovery_pending: crate::session::recovery::new_recovery_pending(),
         cleanup_defaults_cache: RwLock::new(CleanupDefaultsCache {
             // Seed with an already-stale timestamp so the first request
@@ -1211,6 +1239,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         #[cfg(feature = "serve")]
         acp_event_store: acp_event_store.clone(),
         #[cfg(feature = "serve")]
+        acp_control_cache: acp_control_cache.clone(),
+        #[cfg(feature = "serve")]
         acp_supervisor: acp_supervisor.clone(),
         #[cfg(feature = "serve")]
         plugin_host: plugin_host.clone(),
@@ -1218,7 +1248,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         push: push_state,
         push_enabled,
         web_config: config.web.clone(),
-        last_web_activity: std::sync::atomic::AtomicI64::new(0),
+        web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -1314,6 +1344,19 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                     tokio::select! {
                         _ = interval.tick() => {
                             crate::server::api::purge_expired_trash(&sweep_state).await;
+                            // Q5: reclaim attachment bytes buffered for a queued
+                            // prompt that never drained (a session that never went
+                            // idle again). Removal/clear/drain/session-delete drop
+                            // these already, so this only catches the stranded tail.
+                            let store = sweep_state.acp_event_store.clone();
+                            let pruned = tokio::task::spawn_blocking(move || {
+                                store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
+                            })
+                            .await
+                            .unwrap_or(0);
+                            if pruned > 0 {
+                                tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
+                            }
                         }
                         _ = shutdown.cancelled() => break,
                     }
@@ -1650,6 +1693,9 @@ fn build_router(state: Arc<AppState>) -> Router {
     use axum::routing::{delete, get, patch, post, put};
 
     let app = Router::new()
+        // Explicit browser visibility heartbeat. Ordinary API requests do not
+        // imply the dashboard is foregrounded, so they must not suppress push.
+        .route("/api/presence", post(api::post_dashboard_presence))
         // Sessions
         .route(
             "/api/sessions",
@@ -1977,6 +2023,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/acp/enable", post(api::acp_enable))
         .route("/api/sessions/{id}/acp/disable", post(api::acp_disable))
         .route(
+            "/api/sessions/{id}/queue",
+            post(api::queue_enqueue)
+                .get(api::queue_list)
+                .delete(api::queue_clear),
+        )
+        .route(
+            "/api/sessions/{id}/queue/{promptId}",
+            patch(api::queue_edit).delete(api::queue_remove),
+        )
+        .route(
             "/api/sessions/{id}/acp/approvals/{nonce}",
             post(api::resolve_approval),
         )
@@ -2015,11 +2071,68 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Placeholder logged in place of a route template when axum matched no
+/// route: the SPA fallback, and the 405 that fallback returns for a
+/// non-GET method. A request whose *path* matched a registered route still
+/// carries its template even when the method router rejects it, because
+/// axum matches on path before it dispatches on method. The raw URI is never
+/// substituted here: it is attacker- or user-controlled text, and the whole
+/// point of [`log_route`] is that only strings we wrote ourselves reach the
+/// log file.
+const UNMATCHED_ROUTE: &str = "<unmatched>";
+
+/// Route template for a request, for logging only.
+///
+/// Deliberately never the raw URI. `aoe serve` puts the auth token in the
+/// URL's query string, path segments carry session ids, and `debug.log` is a
+/// file users paste into issue reports. `MatchedPath` is the template we
+/// registered in [`build_router`] (`/api/sessions/{id}/acp/replay`), a
+/// compile-time constant with no request data in it, so logging it cannot
+/// leak a token or an id no matter what the client sent. Axum fills the
+/// extension during routing, before any `Router::layer` middleware runs.
+fn log_route(request: &axum::extract::Request) -> &str {
+    request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or(UNMATCHED_ROUTE, |m| m.as_str())
+}
+
+/// Longest client-supplied `X-Request-Id` we are willing to echo. A
+/// correlation token needs far less; anything longer is a caller padding
+/// every one of its log lines.
+const MAX_CLIENT_REQUEST_ID: usize = 64;
+
+/// Whether a client-supplied `X-Request-Id` can be reused verbatim.
+///
+/// Held to the same rule as [`log_route`]. `request_id` is a field of the
+/// completion event, so it renders under the default `show_spans = false`
+/// formatter, and `HeaderValue::to_str` accepts any visible ASCII, spaces
+/// and `=` included. An unfiltered value therefore lets an unauthenticated
+/// caller (the event fires outside the auth layer) forge `status=` and
+/// `path=` pairs on the very line #3402 added for triage, or pad every 4xx
+/// line to churn the file through rotation. Anything outside a bounded
+/// token charset is replaced by a generated uuid.
+fn is_log_safe_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CLIENT_REQUEST_ID
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Middleware that wraps every request in an `http.request` span with a
 /// generated or echoed `X-Request-Id`, then emits one completion event at
 /// the level matching the response status. Logs fired inside the request
 /// (auth middleware, route handlers, downstream `tracing` events) inherit
 /// the span fields, so a single grep on `request_id` reconstructs the call.
+///
+/// The completion event repeats `request_id`, `method`, and `path` as its
+/// own fields rather than relying on the span: `[logging].show_spans` is
+/// `false` by default, which drops the span prefix from the rendered line
+/// and used to leave `completed status=500 latency_ms=0` with nothing to
+/// identify the request (#3402). For the same reason the event is emitted
+/// outside the span, so enabling `show_spans` prints each field once
+/// instead of twice.
 ///
 /// Successful completions (2xx/3xx) emit at `debug`, not `info`: the web
 /// UI polls `/api/sessions` every ~2s, so an info-level success log here
@@ -2034,30 +2147,44 @@ async fn http_request_span(
         .headers()
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
+        .filter(|v| is_log_safe_request_id(v))
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let route = log_route(&request).to_string();
     let span = tracing::debug_span!(
         target: "http.request",
         "http_request",
         request_id = %rid,
         method = %method,
-        path = %path,
+        path = %route,
     );
     let start = std::time::Instant::now();
-    let mut response = next.run(request).instrument(span.clone()).await;
+    let mut response = next.run(request).instrument(span).await;
     let latency_ms = start.elapsed().as_millis() as u64;
     let status = response.status().as_u16();
-    span.in_scope(|| {
-        if status >= 500 {
-            tracing::error!(target: "http.request", status, latency_ms, "completed");
-        } else if status >= 400 {
-            tracing::warn!(target: "http.request", status, latency_ms, "completed");
-        } else {
-            tracing::debug!(target: "http.request", status, latency_ms, "completed");
-        }
-    });
+    // `tracing` resolves the level at compile time, so the branches cannot
+    // share one call site; the macro keeps the field list written once.
+    macro_rules! completed {
+        ($level:ident) => {
+            tracing::$level!(
+                target: "http.request",
+                request_id = %rid,
+                method = %method,
+                path = %route,
+                status,
+                latency_ms,
+                "completed"
+            )
+        };
+    }
+    if status >= 500 {
+        completed!(error);
+    } else if status >= 400 {
+        completed!(warn);
+    } else {
+        completed!(debug);
+    }
     if let Ok(value) = rid.parse() {
         response.headers_mut().insert("x-request-id", value);
     }
@@ -2413,6 +2540,12 @@ const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/force_end_turn"),
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
+    // Server-owned prompt queue: deferred prompting into a session the caller
+    // already sees, so it is classified exactly like `acp/prompt` above.
+    ("POST", "/api/sessions/{id}/queue"),
+    ("DELETE", "/api/sessions/{id}/queue"),
+    ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
+    ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
     ("PATCH", "/api/profiles/{name}/settings"),
     ("PATCH", "/api/theme"),
@@ -2421,6 +2554,8 @@ const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/telemetry/consent"),
     ("POST", "/api/telemetry/seen"),
     ("POST", "/api/telemetry/structured-interaction"),
+    // Ephemeral foreground-presence heartbeat. Does not mutate user data.
+    ("POST", "/api/presence"),
     // Per-device UI preferences / client log.
     ("PATCH", "/api/app-state/web-ui-state"),
     ("POST", "/api/app-state/dismiss-update"),
@@ -2874,23 +3009,42 @@ fn is_valid_token_format(token: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c.is_ascii_lowercase())
 }
 
-/// Load an existing auth token from disk if it's less than 24 hours old,
-/// otherwise generate a fresh one and persist it.
+/// Load an existing auth token from disk if it was last used less than 24
+/// hours ago, otherwise generate a fresh one and persist it.
+///
+/// "Last used" is the file's mtime, which we refresh on every reuse. The age
+/// window is therefore idle-based: a server that is restarted at least once a
+/// day keeps the same token indefinitely, and only a token untouched for 24h
+/// rotates. This is deliberate. A token change forces the rotation-prune path
+/// (`retain_owners`) to drop push subscriptions bound to the now-stale hash,
+/// so if the window were measured from creation, every restart after the first
+/// day would rotate the token and silently kill push notifications until each
+/// device re-subscribed (#3386). Rotation while the server runs continuously
+/// is still driven by the scheduled rotation loop, not by this function.
 async fn load_or_generate_token() -> anyhow::Result<String> {
     let app_dir = crate::session::get_app_dir()?;
-    let token_path = app_dir.join("serve.token");
+    let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+    Ok(load_or_generate_token_at(&app_dir.join("serve.token"), max_age).await)
+}
 
-    // Try to reuse existing token if fresh enough
+async fn load_or_generate_token_at(
+    token_path: &std::path::Path,
+    max_age: std::time::Duration,
+) -> String {
+    // Try to reuse existing token if it was used recently enough.
     if let Ok(metadata) = tokio::fs::metadata(&token_path).await {
         if let Ok(modified) = metadata.modified() {
             let age = std::time::SystemTime::now()
                 .duration_since(modified)
                 .unwrap_or_default();
-            if age < std::time::Duration::from_secs(24 * 60 * 60) {
+            if age < max_age {
                 if let Ok(token) = tokio::fs::read_to_string(&token_path).await {
                     let token = token.trim().to_string();
                     if !token.is_empty() && is_valid_token_format(&token) {
-                        return Ok(token);
+                        // Refresh the mtime so this reuse resets the idle
+                        // window; the token stays stable across restarts.
+                        write_secret_file(token_path, &token).await;
+                        return token;
                     }
                 }
             }
@@ -2898,8 +3052,8 @@ async fn load_or_generate_token() -> anyhow::Result<String> {
     }
 
     let token = generate_token();
-    write_secret_file(&token_path, &token).await;
-    Ok(token)
+    write_secret_file(token_path, &token).await;
+    token
 }
 
 /// Load sessions from all profiles, matching the TUI's "all profiles" view.
@@ -2996,7 +3150,7 @@ fn apply_tick_status_decisions(
     instances: &mut [Instance],
     prev: &std::collections::HashMap<String, crate::session::Status>,
     suppressed_ids: &std::collections::HashSet<String>,
-    pane_metadata: &std::collections::HashMap<String, crate::tmux::PaneMetadata>,
+    pane_metadata: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
 ) {
     for inst in instances.iter_mut() {
         if suppressed_ids.contains(&inst.id) {
@@ -3004,9 +3158,28 @@ fn apply_tick_status_decisions(
             continue;
         }
         inst.live_status_baseline = prev.get(&inst.id).copied();
+        // A trashed row remains in storage until its retention period ends,
+        // but it is no longer a live session. Do not turn its deliberately
+        // stopped pane into a synthetic Error, and do not emit a status event
+        // that the push consumer could notify about.
+        if inst.is_trashed() {
+            if let Some(live) = inst.live_status_baseline {
+                inst.status = live;
+            }
+            continue;
+        }
         if skip_tmux_decision_for_structured(inst) {
             continue;
         }
+        let Some(pane_metadata) = pane_metadata else {
+            // A failed batch probe says nothing about any individual pane.
+            // Keep the last live status instead of treating an empty metadata
+            // map as proof that every pane disappeared.
+            if let Some(live) = inst.live_status_baseline {
+                inst.status = live;
+            }
+            continue;
+        };
         let session_name = crate::tmux::resolve_agent_session_name_in(
             pane_metadata,
             &inst.id,
@@ -3123,6 +3296,19 @@ fn skip_tmux_decision_for_structured(inst: &mut Instance) -> bool {
 //    scrape can briefly carry the prior status; it self-corrects on
 //    the next 2s tick. Polling is canonical (invariant 6) so this is
 //    acceptable.
+// 8. Every caller must read `state.delete_epoch` BEFORE its disk read and
+//    pass that value as `read_epoch`. `fresh` is a snapshot of
+//    `sessions.json`, and `*current = merged` below replaces
+//    `state.instances` wholesale, so a delete that commits between the
+//    read and this call would otherwise be undone: the deleted row is
+//    still in `fresh` and comes straight back. The epoch check drops such
+//    a reload rather than resurrecting the row. Dropping ids missing from
+//    `prior_by_id` is NOT an alternative; that is also how a session
+//    created by another process (the CLI, a peer daemon) legitimately
+//    enters `state.instances`. The comparison happens under the
+//    `state.instances` write lock, and the delete bumps under that same
+//    lock, so the two are ordered against each other; comparing before
+//    taking the lock reopens the race one lock acquisition later.
 
 /// Reload `state.instances` by merging caller-supplied `fresh` against the
 /// prior in-memory snapshot per id, then reapplying the acp overlay.
@@ -3159,6 +3345,7 @@ pub(crate) async fn reload_state_instances_from_disk(
     fresh: Vec<Instance>,
     #[cfg(feature = "serve")] live_worker_records: Vec<LiveStructuredWorkerRecord>,
     status_source: StatusSource,
+    read_epoch: u64,
 ) {
     // Snapshot suppression here so a worker that unmarks between the
     // caller's input build and the per-id decision cannot combine a
@@ -3170,6 +3357,31 @@ pub(crate) async fn reload_state_instances_from_disk(
         crate::session::recovery::snapshot_recently_restarted(&state.recently_restarted);
 
     let mut current = state.instances.write().await;
+
+    // Invariant 8: `fresh` predates a committed delete, so folding it in would
+    // put the removed row back. Drop the whole reload rather than filter it:
+    // the next poll tick re-reads disk 2s from now and converges, and a delete
+    // is rare enough that losing one tick of status updates costs nothing.
+    //
+    // Read under the `instances` write lock, and before `drain_from` empties
+    // `current`, so this is atomic against the delete. Checking before taking
+    // the lock leaves a hole: a reload could pass the check, park on the lock,
+    // let a delete take the lock, remove the row and bump, then wake and write
+    // its stale snapshot over the removal. The delete bumps inside the same
+    // lock scope for the same reason. No memory ordering closes that gap; it
+    // is a check-then-act race, so the check has to happen under the lock that
+    // orders the two writers.
+    let current_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    if current_epoch != read_epoch {
+        tracing::debug!(
+            target: "server.file_watch",
+            read_epoch,
+            current_epoch,
+            "dropping a disk reload whose snapshot predates a session delete"
+        );
+        return;
+    }
+
     let prior_by_id = PriorById::drain_from(&mut current);
 
     let mut merged: Vec<Instance> = Vec::with_capacity(fresh.len());
@@ -3696,6 +3908,9 @@ async fn disk_watcher_consumer(state: Arc<AppState>) {
             _ = state.disk_changed.notified() => {}
         }
         let started = std::time::Instant::now();
+        // Invariant 8: read before the disk read, so a delete committing
+        // during it invalidates this snapshot.
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let file_watch_for_load = state.file_watch.clone();
         let loaded = match tokio::task::spawn_blocking(move || {
             load_all_instances(&file_watch_for_load)
@@ -3728,6 +3943,7 @@ async fn disk_watcher_consumer(state: Arc<AppState>) {
             fresh,
             live_worker_records,
             StatusSource::DiskOnly,
+            read_epoch,
         )
         .await;
         tracing::trace!(
@@ -4347,16 +4563,28 @@ async fn status_poll_loop(state: Arc<AppState>) {
         // lands) misreads that mismatch as a brand new transition and
         // restamps idle_entered_at/last_accessed_at. See #2690.
         let prev_for_poll = prev.clone();
+        // Invariant 8: read before `load_all_instances()` below. The tmux
+        // scrape that follows it can block for seconds when the tmux server is
+        // unreachable, which is exactly when a concurrent delete has time to
+        // land and this tick's snapshot goes stale.
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let updated = tokio::task::spawn_blocking(move || {
             let mut instances = load_all_instances(&file_watch_for_poll).unwrap_or_default();
             seed_unknown_tracking(&mut instances, &prev_unknown_tracking);
             crate::tmux::refresh_session_cache();
-            let pane_metadata = crate::tmux::batch_pane_metadata().unwrap_or_default();
+            let pane_metadata = crate::tmux::batch_pane_metadata();
+            if let Err(error) = &pane_metadata {
+                tracing::warn!(
+                    target: "server.status",
+                    %error,
+                    "holding tmux-backed statuses because pane metadata is unavailable",
+                );
+            }
             apply_tick_status_decisions(
                 &mut instances,
                 &prev_for_poll,
                 &suppressed_ids,
-                &pane_metadata,
+                pane_metadata.as_ref().ok(),
             );
             (instances, live_structured_worker_records())
         })
@@ -4420,6 +4648,7 @@ async fn status_poll_loop(state: Arc<AppState>) {
                 instances,
                 live_worker_records,
                 StatusSource::TmuxApplied,
+                read_epoch,
             )
             .await;
 
@@ -5509,7 +5738,7 @@ pub(crate) fn apply_status_intent(
 ) {
     let Some(intent) = intent else { return };
     // Genuine in-flight terminal states: never fight them.
-    if matches!(inst.status, Status::Deleting | Status::Creating) {
+    if inst.is_trashed() || matches!(inst.status, Status::Deleting | Status::Creating) {
         return;
     }
     let target = match intent {
@@ -5758,6 +5987,30 @@ pub(crate) fn derive_acp_status(event: &crate::acp::Event) -> Option<StatusInten
     }
 }
 
+type SessionIdentityBaseline = (Option<String>, Option<String>, Option<String>);
+
+/// Merge a drained instance's captured identity back into live state, but only
+/// the identity fields and only if they are unchanged since the baseline. The
+/// daemon needs this field-level, baseline-guarded merge because it drops the
+/// shared async lock across `spawn_blocking`, so the live instance may have
+/// been mutated meanwhile. The single-threaded TUI re-inserts the whole
+/// instance instead (see `apply_session_id_updates`); keep the two in sync.
+fn apply_drained_identity_if_unchanged(
+    live: &mut Instance,
+    drained: &Instance,
+    baseline: &SessionIdentityBaseline,
+) {
+    let (baseline_sid, baseline_marker, baseline_generation) = baseline;
+    if live.agent_session_id == *baseline_sid && live.omp_capture_generation == *baseline_generation
+    {
+        live.agent_session_id = drained.agent_session_id.clone();
+        live.omp_capture_generation = drained.omp_capture_generation.clone();
+        if live.resume_probe_failed_sid == *baseline_marker {
+            live.resume_probe_failed_sid = drained.resume_probe_failed_sid.clone();
+        }
+    }
+}
+
 async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
     // Drain poller observations into sessions.json so daemon-only sessions
     // persist post-`/clear` sids (#2291). Snapshot + spawn_blocking + reapply,
@@ -5765,30 +6018,60 @@ async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
     let snapshot = state.instances.read().await.clone();
     let file_watch = state.file_watch.clone();
     match tokio::task::spawn_blocking(move || {
+        let baseline: std::collections::HashMap<String, SessionIdentityBaseline> = snapshot
+            .iter()
+            .map(|inst| {
+                (
+                    inst.id.clone(),
+                    (
+                        inst.agent_session_id.clone(),
+                        inst.resume_probe_failed_sid.clone(),
+                        inst.omp_capture_generation.clone(),
+                    ),
+                )
+            })
+            .collect();
         let mut snapshot = snapshot;
+        // Preserve a final queued observation before replacing a stopped
+        // worker. Repair runs afterward and binds to any generation the drain
+        // just made durable.
         let outcome =
             crate::session::sync::drain_and_persist_session_ids(&mut snapshot, &file_watch);
-        (outcome, snapshot)
+        let repaired: std::collections::HashSet<String> = snapshot
+            .iter_mut()
+            .filter_map(|inst| {
+                inst.repair_session_id_poller_if_needed()
+                    .then(|| inst.id.clone())
+            })
+            .collect();
+        (outcome, snapshot, baseline, repaired)
     })
     .await
     {
-        Ok((outcome, mutated)) if outcome.touched() => {
-            // Reapply only for ids the helper actually touched, so a peer that
-            // wrote `agent_session_id` on the live state during spawn_blocking
-            // is not silently reverted.
+        Ok((outcome, mutated, baseline, repaired)) if outcome.touched() || !repaired.is_empty() => {
             let touched: std::collections::HashSet<&str> = outcome
                 .applied
                 .iter()
                 .chain(outcome.rolled_back.iter())
                 .map(String::as_str)
                 .collect();
-            if !touched.is_empty() {
-                let mut guard = state.instances.write().await;
-                for src in mutated.iter().filter(|i| touched.contains(i.id.as_str())) {
-                    if let Some(dst) = guard.iter_mut().find(|i| i.id == src.id) {
-                        dst.agent_session_id = src.agent_session_id.clone();
-                        dst.resume_probe_failed_sid = src.resume_probe_failed_sid.clone();
-                    }
+            let mut guard = state.instances.write().await;
+            for src in &mutated {
+                let Some(dst) = guard.iter_mut().find(|i| i.id == src.id) else {
+                    continue;
+                };
+                let Some(identity_baseline) = baseline.get(&src.id) else {
+                    continue;
+                };
+                if touched.contains(src.id.as_str()) {
+                    apply_drained_identity_if_unchanged(dst, src, identity_baseline);
+                }
+                if repaired.contains(&src.id)
+                    && dst.omp_capture_generation == src.omp_capture_generation
+                    && !dst.session_id_poller_is_running()
+                    && src.session_id_poller_is_running()
+                {
+                    dst.session_id_poller = src.session_id_poller.clone();
                 }
             }
         }
@@ -5813,7 +6096,6 @@ async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
 pub mod test_support {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicI64;
 
     /// Build a minimal `Arc<AppState>` for helper-equivalence tests. Most
     /// fields are seeded with empty / default values; only `instances`,
@@ -5853,9 +6135,11 @@ pub mod test_support {
         let event_store =
             Arc::new(crate::acp::event_store::EventStore::open(&acp_db, 100).expect("event store"));
         let acp_events_tx = broadcast::channel::<AcpBroadcastFrame>(8).0;
+        let acp_control_cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
         let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink {
             tx: acp_events_tx.clone(),
             event_store: event_store.clone(),
+            control_cache: acp_control_cache.clone(),
         });
         let supervisor =
             std::sync::Arc::new(crate::acp::supervisor::Supervisor::with_capacity(sink, 1));
@@ -5898,6 +6182,7 @@ pub mod test_support {
                 crate::session::conversation_summary::MAX_CONCURRENT,
             ),
             recently_restarted: crate::session::recovery::new_recently_restarted(),
+            delete_epoch: std::sync::atomic::AtomicU64::new(0),
             recovery_pending: crate::session::recovery::new_recovery_pending(),
             cleanup_defaults_cache: RwLock::new(CleanupDefaultsCache {
                 refreshed_at: std::time::Instant::now(),
@@ -5908,13 +6193,14 @@ pub mod test_support {
             status_tx: broadcast::channel(STATUS_CHANNEL_CAPACITY).0,
             acp_events_tx,
             acp_event_store: event_store,
+            acp_control_cache,
             acp_supervisor: supervisor,
             plugin_host: None,
             plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
             push: None,
             push_enabled: false,
             web_config: crate::session::config::WebConfig::default(),
-            last_web_activity: AtomicI64::new(0),
+            web_presence: std::sync::Mutex::new(HashMap::new()),
             sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
             telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
             telemetry_web_clients: FormFactorCounters::default(),
@@ -6003,11 +6289,13 @@ pub mod test_support {
         fresh: Vec<Instance>,
         live_worker_records: Vec<(crate::process::worker_registry::WorkerRecord, String)>,
     ) {
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         super::reload_state_instances_from_disk(
             state,
             fresh,
             live_worker_records,
             super::StatusSource::DiskOnly,
+            read_epoch,
         )
         .await
     }
@@ -6017,11 +6305,13 @@ pub mod test_support {
         fresh: Vec<Instance>,
         live_worker_records: Vec<(crate::process::worker_registry::WorkerRecord, String)>,
     ) {
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         super::reload_state_instances_from_disk(
             state,
             fresh,
             live_worker_records,
             super::StatusSource::TmuxApplied,
+            read_epoch,
         )
         .await
     }
@@ -6033,6 +6323,43 @@ mod tests {
 
     fn vecs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn drained_identity_reapply_honors_concurrent_generation_and_marker_writes() {
+        let baseline = (
+            Some("old-sid".to_string()),
+            Some("old-marker".to_string()),
+            Some("generation-a".to_string()),
+        );
+        let mut drained = Instance::new("session", "/tmp/project");
+        drained.agent_session_id = Some("captured-sid".to_string());
+        drained.resume_probe_failed_sid = None;
+        drained.omp_capture_generation = Some("generation-a".to_string());
+
+        let mut relaunched = Instance::new("session", "/tmp/project");
+        relaunched.agent_session_id = Some("old-sid".to_string());
+        relaunched.resume_probe_failed_sid = Some("old-marker".to_string());
+        relaunched.omp_capture_generation = Some("generation-b".to_string());
+        apply_drained_identity_if_unchanged(&mut relaunched, &drained, &baseline);
+        assert_eq!(
+            relaunched.omp_capture_generation.as_deref(),
+            Some("generation-b")
+        );
+        assert_eq!(relaunched.agent_session_id.as_deref(), Some("old-sid"));
+
+        let mut marker_changed = Instance::new("session", "/tmp/project");
+        marker_changed.agent_session_id = Some("old-sid".to_string());
+        marker_changed.resume_probe_failed_sid = Some("peer-marker".to_string());
+        marker_changed.omp_capture_generation = Some("generation-a".to_string());
+        apply_drained_identity_if_unchanged(&mut marker_changed, &drained, &baseline);
+        assert_eq!(
+            marker_changed.agent_session_id.as_deref(),
+            Some("captured-sid")
+        );
+        assert_eq!(
+            marker_changed.resume_probe_failed_sid.as_deref(),
+            Some("peer-marker")
+        );
     }
 
     /// `idempotency_locks` must not grow for the daemon's lifetime: keys are
@@ -6889,6 +7216,172 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
+    /// `MakeWriter` sink so the request-log test can read back exactly the
+    /// bytes a daemon would have appended to `debug.log`.
+    #[derive(Clone)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(src);
+            Ok(src.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #3402: the `http.request` completion line must identify the request.
+    /// It is rendered with the default `show_spans = false` formatter, which
+    /// drops span fields, so `request_id` / `method` / `path` have to be
+    /// fields of the event itself. `path` is the route template, never the
+    /// raw URI: `aoe serve` ships its auth token in the query string and
+    /// session ids sit in path segments, and neither may reach the log.
+    #[tokio::test]
+    async fn http_request_log_identifies_request_without_leaking_uri() {
+        use tower::ServiceExt;
+        const TOKEN: &str = "super-secret-token";
+        const SESSION: &str = "sess-9f3a";
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = LogSink(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .event_format(crate::logging::NoSpanFormat)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // (request URI, expected level, expected `path` field, expected status)
+        let cases = [
+            (
+                format!("/api/sessions/{SESSION}/acp/replay?token={TOKEN}"),
+                "ERROR",
+                "path=/api/sessions/{id}/acp/replay",
+                "status=500",
+            ),
+            (
+                format!("/api/sessions?token={TOKEN}"),
+                "DEBUG",
+                "path=/api/sessions",
+                "status=200",
+            ),
+            // No route matched, so there is no template to log and the raw
+            // URI must not be substituted for one.
+            (
+                format!("/nope/{SESSION}?token={TOKEN}"),
+                "WARN",
+                "path=<unmatched>",
+                "status=404",
+            ),
+        ];
+
+        // Drains the sink and returns the one `http.request` completion line,
+        // ignoring whatever else the request happened to log.
+        let take_line = || {
+            let mut sink = buf.lock().unwrap();
+            let log = String::from_utf8(sink.clone()).unwrap();
+            sink.clear();
+            log.lines()
+                .find(|l| l.contains("http.request"))
+                .unwrap_or_else(|| panic!("no http.request line in {log}"))
+                .to_string()
+        };
+
+        for (uri, level, path_field, status) in cases {
+            let app = axum::Router::new()
+                .route(
+                    "/api/sessions/{id}/acp/replay",
+                    axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+                )
+                .route("/api/sessions", axum::routing::get(|| async { "[]" }))
+                .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+                .layer(axum::middleware::from_fn(http_request_span));
+            let req = axum::http::Request::builder()
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap();
+
+            let line = take_line();
+            for expected in [level, path_field, status, "method=GET", "request_id="] {
+                assert!(
+                    line.contains(expected),
+                    "{uri}: want {expected:?}, got {line}"
+                );
+            }
+            for secret in [TOKEN, SESSION] {
+                assert!(
+                    !line.contains(secret),
+                    "{uri}: leaked {secret:?} into {line}"
+                );
+            }
+        }
+
+        // The cases above pin the middleware itself; this pins its position in
+        // the real stack, where a template exists only because axum routes the
+        // request before any `Router::layer` middleware runs. The token in the
+        // query string is wrong, so auth rejects it: exactly the 4xx a triager
+        // greps for, and the one request shape that carries a secret.
+        let state = test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            vecs(&["localhost"]),
+            vecs(&["http://localhost:8080"]),
+            Some("real-token".to_string()),
+        );
+        let req = axum::http::Request::builder()
+            .uri(format!("/api/sessions/{SESSION}/acp/replay?token={TOKEN}"))
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        test_support::build_router_for_test(state)
+            .oneshot(req)
+            .await
+            .unwrap();
+        let line = take_line();
+        assert!(
+            line.contains("path=/api/sessions/{id}/acp/replay"),
+            "real router: got {line}"
+        );
+        for secret in [TOKEN, SESSION] {
+            assert!(
+                !line.contains(secret),
+                "real router leaked {secret:?}: {line}"
+            );
+        }
+
+        // `request_id` is client-supplied, and it lands on the same line as
+        // `path`, so it is held to the same rule. `HeaderValue::to_str`
+        // admits spaces and `=`, so an unfiltered header forges fields on
+        // the line #3402 added for triage. (header value, echoed verbatim?)
+        let overlong = "x".repeat(MAX_CLIENT_REQUEST_ID + 1);
+        let ids: [(&str, bool); 3] = [
+            ("forged status=200 path=/pwned", false),
+            (overlong.as_str(), false),
+            // A uuid, which is what the dashboard's fetch interceptor sends.
+            ("6f1c2b7e-0f2a-4a1e-9d3c-2b8f5a0c7d11", true),
+        ];
+        for (header, echoed) in ids {
+            let app = axum::Router::new()
+                .route("/api/sessions", axum::routing::get(|| async { "[]" }))
+                .layer(axum::middleware::from_fn(http_request_span));
+            let req = axum::http::Request::builder()
+                .uri("/api/sessions")
+                .header("x-request-id", header)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap();
+            let line = take_line();
+            assert_eq!(
+                line.contains(&format!("request_id={header}")),
+                echoed,
+                "{header:?}: got {line}"
+            );
+            assert!(line.contains("request_id="), "no request id at all: {line}");
+        }
+    }
+
     #[tokio::test]
     async fn access_policy_runs_before_auth() {
         use tower::ServiceExt;
@@ -7198,7 +7691,7 @@ mod tests {
             &mut instances,
             &prev,
             &std::collections::HashSet::new(),
-            &std::collections::HashMap::new(),
+            Some(&std::collections::HashMap::new()),
         );
 
         assert_eq!(
@@ -7228,7 +7721,7 @@ mod tests {
             &mut instances,
             &prev,
             &std::collections::HashSet::new(),
-            &std::collections::HashMap::new(),
+            Some(&std::collections::HashMap::new()),
         );
 
         assert_eq!(instances[0].status, Status::Idle, "disk status stands");
@@ -7254,7 +7747,7 @@ mod tests {
             &mut instances,
             &prev,
             &std::collections::HashSet::from([id]),
-            &std::collections::HashMap::new(),
+            Some(&std::collections::HashMap::new()),
         );
 
         assert_eq!(instances[0].status, Status::Starting);
@@ -7263,6 +7756,30 @@ mod tests {
             vec![(0, Status::Error)],
             "a transition the tick does own must still be reported"
         );
+    }
+
+    #[test]
+    fn tick_holds_tmux_statuses_when_the_batch_probe_fails() {
+        for (disk, live) in [
+            (Status::Idle, Status::Running),
+            (Status::Unknown, Status::Error),
+        ] {
+            let mut inst = Instance::new("tmux-session", "/tmp/test");
+            inst.status = disk;
+            let id = inst.id.clone();
+            let prev = std::collections::HashMap::from([(id, live)]);
+            let mut instances = vec![inst];
+
+            apply_tick_status_decisions(
+                &mut instances,
+                &prev,
+                &std::collections::HashSet::new(),
+                None,
+            );
+
+            assert_eq!(instances[0].status, live, "disk status was {disk:?}");
+            assert_eq!(observed_transitions(&instances, &prev), vec![]);
+        }
     }
 
     #[test]
@@ -7537,6 +8054,7 @@ mod tests {
             .insert(
                 a1_id.clone(),
                 crate::session::PassiveStatusPatch {
+                    lifecycle_generation: 0,
                     status: Status::Idle,
                     idle_entered_at: None,
                     last_accessed_at: Some(new_ts),
@@ -7549,6 +8067,7 @@ mod tests {
             .insert(
                 b1_id.clone(),
                 crate::session::PassiveStatusPatch {
+                    lifecycle_generation: 0,
                     status: Status::Running,
                     idle_entered_at: None,
                     last_accessed_at: Some(new_ts),
@@ -8351,12 +8870,22 @@ mod tests {
         .await
         .expect("bootstrap wake must fire after init returns");
 
+        // Invariant 8: capture the epoch BEFORE the disk read, the order every
+        // production caller uses.
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let file_watch = state.file_watch.clone();
         let fresh = tokio::task::spawn_blocking(move || load_all_instances(&file_watch))
             .await
             .expect("join")
             .expect("load");
-        reload_state_instances_from_disk(&state, fresh, Vec::new(), StatusSource::DiskOnly).await;
+        reload_state_instances_from_disk(
+            &state,
+            fresh,
+            Vec::new(),
+            StatusSource::DiskOnly,
+            read_epoch,
+        )
+        .await;
 
         let instances = state.instances.read().await;
         let titles: Vec<&str> = instances.iter().map(|i| i.title.as_str()).collect();
@@ -8369,6 +8898,145 @@ mod tests {
             titles.contains(&"p2-mid-init"),
             "writes DURING init's iteration (the gap window) must be reconciled by the bootstrap wake; titles: {:?}",
             titles
+        );
+    }
+
+    // A reloader reads `sessions.json`, then does slow work (the poll loop's
+    // tmux scrape, which blocks for seconds when the tmux server is
+    // unreachable) before folding the snapshot into `state.instances`. A
+    // delete committing inside that window used to come straight back, because
+    // the merge rebuilds `state.instances` wholesale from the stale snapshot.
+    // Observed as a live Playwright failure: DELETE returned 200, the sidebar
+    // row went away, and the very next `GET /api/sessions` listed the session
+    // again with its pre-delete status. See invariant 8.
+    #[tokio::test]
+    async fn a_reload_predating_a_delete_does_not_resurrect_the_removed_row() {
+        let doomed = Instance::new("doomed", "/tmp/doomed");
+        let survivor = Instance::new("survivor", "/tmp/survivor");
+        // What a reloader read from disk before the delete landed.
+        let stale_snapshot = vec![doomed.clone(), survivor.clone()];
+        let read_epoch = 0;
+
+        let state = test_support::build_test_app_state(vec![survivor.clone()]);
+        // The delete already committed: `doomed` is gone from memory, and the
+        // epoch moved to say so.
+        state
+            .delete_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        reload_state_instances_from_disk(
+            &state,
+            stale_snapshot,
+            Vec::new(),
+            StatusSource::DiskOnly,
+            read_epoch,
+        )
+        .await;
+
+        let titles: Vec<String> = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .map(|i| i.title.clone())
+            .collect();
+        assert!(
+            !titles.contains(&"doomed".to_string()),
+            "a deleted session must not come back from a pre-delete snapshot: {titles:?}"
+        );
+        assert_eq!(titles, vec!["survivor".to_string()]);
+    }
+
+    // The epoch comparison has to be atomic against the delete, not merely
+    // ordered by `SeqCst`. Comparing before taking the `instances` write lock
+    // leaves a check-then-act race: a reload passes the check, parks on the
+    // lock, a delete takes the lock and removes the row, and the reload then
+    // wakes and writes its stale snapshot over the removal.
+    //
+    // This drives that exact interleaving. The test holds the write lock so
+    // the spawned reload is guaranteed to be parked on it, bumps the epoch
+    // while it waits (standing in for the delete), then releases. On a
+    // current-thread runtime the ordering is deterministic, not timing
+    // dependent.
+    #[tokio::test]
+    async fn a_reload_parked_on_the_instances_lock_still_sees_a_delete_that_won_the_race() {
+        let doomed = Instance::new("doomed", "/tmp/doomed");
+        let survivor = Instance::new("survivor", "/tmp/survivor");
+        let stale_snapshot = vec![doomed.clone(), survivor.clone()];
+
+        let state = test_support::build_test_app_state(vec![survivor.clone()]);
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Hold the lock the reload needs, so it cannot get past it.
+        let guard = state.instances.write().await;
+
+        let reload_state = Arc::clone(&state);
+        let reload = tokio::spawn(async move {
+            reload_state_instances_from_disk(
+                &reload_state,
+                stale_snapshot,
+                Vec::new(),
+                StatusSource::DiskOnly,
+                read_epoch,
+            )
+            .await;
+        });
+
+        // Let the spawned task run until it parks on the write lock.
+        tokio::task::yield_now().await;
+
+        // The delete commits while the reload is parked: row out, epoch up.
+        // Both happen before the lock is released, mirroring the real purge.
+        state
+            .delete_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+
+        reload.await.expect("reload task");
+
+        let titles: Vec<String> = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .map(|i| i.title.clone())
+            .collect();
+        assert!(
+            !titles.contains(&"doomed".to_string()),
+            "a reload that was already waiting on the lock when the delete landed must still drop: {titles:?}"
+        );
+    }
+
+    // The guard must not be implemented by dropping ids missing from the prior
+    // in-memory map: that is also how a session created by another process
+    // (the CLI, a peer daemon) legitimately arrives. Only a moved epoch means
+    // "this snapshot predates a delete".
+    #[tokio::test]
+    async fn a_reload_at_the_current_epoch_still_adopts_externally_created_rows() {
+        let known = Instance::new("known", "/tmp/known");
+        let created_elsewhere = Instance::new("created-elsewhere", "/tmp/elsewhere");
+        let state = test_support::build_test_app_state(vec![known.clone()]);
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
+
+        reload_state_instances_from_disk(
+            &state,
+            vec![known, created_elsewhere],
+            Vec::new(),
+            StatusSource::DiskOnly,
+            read_epoch,
+        )
+        .await;
+
+        let titles: Vec<String> = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .map(|i| i.title.clone())
+            .collect();
+        assert!(
+            titles.contains(&"created-elsewhere".to_string()),
+            "a row this daemon has never seen must still be adopted: {titles:?}"
         );
     }
 
@@ -8411,12 +9079,22 @@ mod tests {
         .await
         .expect("bootstrap wake must fire after init returns");
 
+        // Invariant 8: capture the epoch BEFORE the disk read, the order every
+        // production caller uses.
+        let read_epoch = state.delete_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let file_watch = state.file_watch.clone();
         let fresh = tokio::task::spawn_blocking(move || load_all_instances(&file_watch))
             .await
             .expect("join")
             .expect("load");
-        reload_state_instances_from_disk(&state, fresh, Vec::new(), StatusSource::DiskOnly).await;
+        reload_state_instances_from_disk(
+            &state,
+            fresh,
+            Vec::new(),
+            StatusSource::DiskOnly,
+            read_epoch,
+        )
+        .await;
 
         let instances = state.instances.read().await;
         assert!(
@@ -8532,6 +9210,7 @@ mod tests {
         };
         assert_eq!(
             derive_acp_status(&Event::UserPromptSent {
+                prompt_id: None,
                 text: "hi".into(),
                 attachments: Vec::new(),
             }),
@@ -8728,6 +9407,22 @@ mod tests {
 
     #[cfg(feature = "serve")]
     #[test]
+    fn trailing_acp_event_cannot_change_a_trashed_session_status() {
+        let mut inst = stopped_structured_instance();
+        inst.status = Status::Running;
+        inst.trash();
+
+        apply(&mut inst, StatusIntent::Set(Status::Error));
+
+        assert_eq!(
+            inst.status,
+            Status::Running,
+            "trash teardown must not become a user-facing error transition"
+        );
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
     fn agent_activity_wakes_an_idle_session_after_a_fired_wakeup() {
         // A session that paused on ScheduleWakeup sits Idle. When the wake
         // fires the turn resumes agent-side with activity events (no
@@ -8796,6 +9491,7 @@ mod tests {
                 &id,
                 1,
                 &Event::UserPromptSent {
+                    prompt_id: None,
                     text: "go".into(),
                     attachments: Vec::new(),
                 },
@@ -9001,6 +9697,52 @@ mod tests {
         mgr.rotate().await;
         let after = mgr.current_token().await;
         assert_ne!(before, after);
+    }
+
+    #[tokio::test]
+    async fn load_or_generate_token_is_stable_across_restarts_but_rotates_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.token");
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+
+        // First start generates and persists a token.
+        let first = load_or_generate_token_at(&path, day).await;
+        assert!(is_valid_token_format(&first));
+
+        // A restart within the window reuses the token AND refreshes its mtime,
+        // so the idle clock is measured from last use, not creation. Backdate
+        // the file to simulate a day-old server; the restart must reuse the
+        // token and reset its age near zero. Before #3386 the mtime was set
+        // only at creation, so a day-old token rotated on the very next restart
+        // and silently killed push. (Use a generous window here so the reuse
+        // path runs regardless of how precisely the sandbox fs honors the
+        // backdate; the rotation case below is asserted deterministically.)
+        let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(23 * 60 * 60);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(backdated)
+            .unwrap();
+        let reused = load_or_generate_token_at(&path, day * 100).await;
+        assert_eq!(
+            reused, first,
+            "a restart within the window must reuse the token"
+        );
+        let age = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(
+            age < std::time::Duration::from_secs(60),
+            "reuse must refresh the mtime, got age {age:?}"
+        );
+
+        // A token older than the window rotates. Drive this with a zero-length
+        // window so any existing file counts as stale, independent of the
+        // filesystem's mtime precision: the next start must generate a fresh one.
+        let rotated = load_or_generate_token_at(&path, std::time::Duration::ZERO).await;
+        assert_ne!(rotated, first, "a token idle past the window rotates");
     }
 
     #[tokio::test]
