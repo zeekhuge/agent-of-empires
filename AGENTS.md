@@ -18,17 +18,11 @@ the code alone would not give you.
 
 ## Build, Test, and Development Commands
 
-**Use nightly.** AoE builds reliably only on nightly on this machine;
-stable builds have been flaky in practice. The `latest` worktree pins
-nightly via `rust-toolchain.toml`, so plain `cargo build` /
-`cargo build --release` already selects it. If you are in another
-worktree (e.g. `main/`) and want the same behavior, run
-`cargo +nightly build --release`. Don't switch to stable here without
-confirming the release build still passes.
+**Use nightly. Always build with `--features serve` for anything that ships to `~/bin/aoe`.** AoE builds reliably only on nightly on this machine; stable builds have been flaky in practice. The web dashboard (`aoe serve` and the browser UI) is gated behind the `serve` feature, and the deployed binary **must** include it, otherwise `aoe serve` errors with *"unrecognized subcommand 'serve'"* and the browser dashboard is unreachable. Plain `cargo build --release` (without `--features serve`) builds a binary that cannot run the web UI and is therefore not what you want on this machine. The `latest` worktree pins nightly via `rust-toolchain.toml`, so plain `cargo build` / `cargo build --release` already selects the right toolchain; you only need `+nightly` in another worktree.
 
-- `cargo build` / `cargo build --release`: TUI-only (release binary at `target/release/aoe`).
-- `cargo build --profile dev-release`: optimized local builds without LTO; faster compile. Lands on the release namespace (app dir, tmux prefix, serve port), so it shares state with an installed release `aoe`. Use `--release` only when producing a shipping binary.
-- `cargo build --features serve`: includes the web dashboard (needs Node.js + npm).
+- `cargo build --release --features serve`: **the canonical release command** on this machine. TUI + web dashboard, lands at `target/release/aoe`. Needs Node.js + npm on `$PATH` (the build runs `npm install && npm run build` in `web/` via `build.rs`); without Node, the build fails with a `build script failed` error from `agent-of-empires-serve`.
+- `cargo build --release`: TUI-only. Do not ship this to `~/bin/aoe`; `aoe serve` will not exist in the resulting binary. Useful only for fast iteration when you are not touching the web dashboard.
+- `cargo build --profile dev-release --features serve`: optimized local builds without LTO; faster compile. Lands on the release namespace (app dir, tmux prefix, serve port), so it shares state with an installed release `aoe`. Use `--release` only when producing a shipping binary.
 - `cargo test`: unit + integration tests (some skip if `tmux` unavailable).
 - `cargo fmt` + `cargo clippy`: run before pushing; fix clippy warnings unless there's a strong reason not to.
 - Debug logging: `AGENT_OF_EMPIRES_DEBUG=1 cargo run` (writes `debug.log` in app data dir).
@@ -38,11 +32,7 @@ confirming the release build still passes.
 
 ### Web Dashboard
 
-Build it with `cargo build --features serve` (needs Node.js + npm); a plain
-`cargo build` is TUI-only and needs no JS tooling. Build/run/dev-server recipes,
-the oxfmt-not-prettier CI gate, and the Playwright + Vitest suites are in
-`web/AGENTS.md` (loaded via its `web/CLAUDE.md` symlink when you work under
-`web/`).
+Build the dashboard into the binary with `--features serve` (see the canonical command above); without that flag the binary is TUI-only. The build runs `npm install && npm run build` in `web/` and bundles the assets into the resulting binary; an existing `web/dist/` is not required. The `cargo xtask dev` recipe (Unix) builds the serve binary and runs `aoe serve` (8081) plus the Vite dev server (5173, HMR) side-by-side. Build/run/dev-server recipes, the oxfmt-not-prettier CI gate, and the Playwright + Vitest suites are in `web/AGENTS.md` (loaded via its `web/CLAUDE.md` symlink when you work under `web/`).
 
 ## Settings & Configuration
 
@@ -258,11 +248,19 @@ holds.
   there; its tip carries local customizations on top of an upstream
   release tag.
 - `~/bin/aoe` -> `~/projects/agent-of-empires/latest/target/release/aoe`.
-  Do not point this at anything else.
+  Do not point this at anything else. The binary at this path must be
+  built with `--features serve` (see the canonical build command at the
+  top of this file); otherwise `aoe serve` and the web dashboard are
+  unavailable from the deployed binary.
 - `latest/rust-toolchain.toml` pins the toolchain to `nightly`. This is
   not a stylistic choice; stable builds have failed on this machine
   while nightly succeeds. Do not run `cargo build --release` against
   stable here.
+- The web dashboard is mandatory on this machine, so Node.js and npm
+  must be on `$PATH` before building. The build runs `npm install &&
+  npm run build` in `web/` via `build.rs`; without Node, the
+  `agent-of-empires-serve` build script fails and the resulting binary
+  has no web UI even though the build ostensibly succeeded.
 - The bare repo at `~/projects/agent-of-empires/.bare/` holds the
   `latest` branch and all upstream refs/tags. Other worktrees
   (`main/`, `aoe-for-i3/`, topic-branch worktrees) live alongside but
@@ -307,14 +305,19 @@ When upstream tags a new release (e.g. `v1.15.0`):
 3. **Rebuild and reinstall.** The symlink already points at
    `latest/target/release/aoe`, so a successful release build is all
    that's needed. The `rust-toolchain.toml` pin selects nightly for
-   you; do not pass `+stable`:
+   you; do not pass `+stable`. The web dashboard is mandatory here,
+   so always pass `--features serve`:
    ```sh
-   cargo build --release
+   cargo build --release --features serve
    aoe --version    # should report the new version string
+   aoe serve --help # should list the serve subcommand; if 'unrecognized subcommand',
+                    # the binary was built without --features serve
    ```
-   If `cargo build --release` fails partway, do not retry with
-   `cargo +stable build --release`. The nightly pin is the only
-   working configuration; debug the failure or revert the merge.
+   If `cargo build --release --features serve` fails partway, do not
+   retry with `cargo +stable build --release`. The nightly pin is the
+   only working configuration; debug the failure or revert the merge.
+   If the build script fails because `npm` is missing, install Node
+   first, then rebuild -- the failure is not a Rust toolchain problem.
 4. **Smoke-test.** `aoe` from a shell, attach a session, confirm the
    web dashboard comes up under `aoe serve --host 0.0.0.0`.
 
@@ -333,6 +336,11 @@ over".
   symlink.
 - Do not edit `latest/` and skip the rebuild. The symlink serves the
   binary on disk; an unbuilt edit is invisible to `aoe`.
+- Do not run `cargo build --release` (without `--features serve`) on
+  `latest/`. The resulting binary will be TUI-only and `aoe serve`
+  will fail with *"unrecognized subcommand 'serve'"*. If you need a
+  TUI-only build for fast iteration, build it in a scratch worktree,
+  not in `latest/`.
 - Do not push the `latest` branch. It is local-only; the customizations
   are not for upstream.
 
