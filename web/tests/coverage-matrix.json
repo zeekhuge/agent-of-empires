@@ -2636,6 +2636,13 @@
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
+      "id": "story.sidebar-profile-filter",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/sidebar-profile-filter.spec.ts"],
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/sidebarProfileFilter.ts"]
+    },
+    {
       "id": "story.sidebar-fold-group",
       "kind": "mocked-playwright",
       "risk": "low",

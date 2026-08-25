@@ -25,6 +25,15 @@ export interface MockSessionInput {
    *  most specs need only set `remote_owner`. Set explicitly to test
    *  same-named owners on different hosts staying in separate buckets. */
   remote_owner_key?: string | null;
+  /** Resolved configuration profile name (e.g. "default", "work",
+   *  "personal"). Defaults to "default" so existing specs that ignore
+   *  profiles keep working; the sidebar profile-filter story overrides
+   *  this to exercise distinct chip values. */
+  profile?: string;
+  /** Backend agent tool key ("claude", "codex", ...). Defaults to "claude";
+   *  kept separate from `profile` so a test can mix profiles and tools
+   *  freely without coupling them. */
+  tool?: string;
 }
 
 type MockSession = MockSessionInput & { created_at: string };
@@ -48,7 +57,7 @@ function sessionResponse(s: MockSession) {
     // session was added without one; empty buckets as Ungrouped on the
     // group axis. The repo axis never reads it.
     group_path: s.group ?? "",
-    tool: "claude",
+    tool: s.tool ?? "claude",
     status: "Idle",
     yolo_mode: false,
     created_at: s.created_at,
@@ -59,7 +68,7 @@ function sessionResponse(s: MockSession) {
     main_repo_path: null,
     is_sandboxed: false,
     has_terminal: true,
-    profile: "default",
+    profile: s.profile ?? "default",
     workspace_repos: [],
     remote_owner: s.remote_owner ?? null,
     remote_owner_key:

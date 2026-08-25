@@ -133,6 +133,12 @@ import { SessionGroupModal } from "./SessionGroupModal";
 import { SidebarSortPicker } from "./SidebarSortPicker";
 import { Tooltip } from "./Tooltip";
 import { PluginRowLine } from "./plugin/PluginSlots";
+import {
+  distinctProfiles,
+  loadProfileFilter,
+  saveProfileFilter,
+  type ProfileFilterSelection,
+} from "../lib/sidebarProfileFilter";
 
 const SIDEBAR_WIDTH_KEY = "aoe-sidebar-width";
 const SUNK_EXPANDED_KEY = "aoe-sidebar-sunk-expanded";
@@ -3152,6 +3158,18 @@ export function WorkspaceSidebar({
   const pluginSortActive =
     pluginSortRef != null &&
     pluginSorts.some((s) => s.pluginId === pluginSortRef.pluginId && s.entryId === pluginSortRef.entryId);
+  // Profile filter chip selection. Hydrated from localStorage so the user's
+  // last narrow survives a reload; compact mode drops the active selection
+  // without erasing it (mirrors the text-query handling) so toggling the
+  // slim rail off restores exactly what the user had. See
+  // lib/sidebarProfileFilter.ts for the persistence contract. Declared
+  // before `dragDisabled` so that gate can read its size directly.
+  const [profileFilter, setProfileFilter] = useState<ProfileFilterSelection>(() => loadProfileFilter());
+  // Compact-mode bypass for the profile filter: while the slim rail hides
+  // the chips, treat any selection as empty so a hidden filter never
+  // silently narrows the list. The on-disk selection is left untouched so
+  // leaving compact restores the chip state exactly.
+  const activeProfileFilter = compact ? new Set<string>() : profileFilter;
   // Selected facet values keyed by `${pluginId}\0${entryId}`; ephemeral, like
   // the plugin entries themselves. A selection for a facet that vanishes from
   // the snapshot is simply ignored: `activeFacets` below only reads live
@@ -3187,8 +3205,16 @@ export function WorkspaceSidebar({
   // A facet filter narrows the visible rows, but handleDragEnd rebuilds order
   // from the full group list, so a drag inside a filtered subset could move
   // hidden rows and persist an order the user never saw. Gate reorder off while
-  // facets are active, like the computed sort modes. See #2401.
-  const dragDisabled = !!readOnly || sortMode === "lastActivity" || pluginSortActive || activeFacets.length > 0;
+  // facets are active, like the computed sort modes. The profile filter has
+  // the same projection problem (the chip-narrowed list is a partial view of
+  // the underlying groups), so an active selection disables drag too. See
+  // #2401.
+  const dragDisabled =
+    !!readOnly ||
+    sortMode === "lastActivity" ||
+    pluginSortActive ||
+    activeFacets.length > 0 ||
+    activeProfileFilter.size > 0;
   // Reorder (group drag + row drag) is also off whenever any visible group
   // forbids it, which is the whole user-group axis: groups have no manual
   // order in v1. Gating here keeps the shared DndContext from firing a
@@ -3320,6 +3346,13 @@ export function WorkspaceSidebar({
     return out;
   }, [groups]);
 
+  // Distinct profiles currently in use across all workspaces. Derived from
+  // the unfiltered list so a chip never disappears mid-filter (the user
+  // would lose access to the toggle for that profile). Sorted by
+  // `distinctProfiles` so the chip row order is stable regardless of the
+  // server's session ordering.
+  const availableProfiles = useMemo(() => distinctProfiles(allWorkspaces), [allWorkspaces]);
+
   // Optimistic triage overlay + single-id PATCH wiring, lifted out of
   // SessionRow so single-row and (in #1724) bulk actions share one source of
   // truth. Triage always targets the workspace's primary session.
@@ -3330,11 +3363,20 @@ export function WorkspaceSidebar({
   const isNested = axis === "repo+group";
   const isOrgAxis = axis === "org";
 
+  // Profile filter predicate. A row survives when no profile is selected,
+  // or any of its sessions' `profile` matches one of the selected names.
+  // Multiple selected profiles are ORed within the dimension; the result
+  // ANDs with the text query and plugin facets so the three filters compose
+  // like classic faceted search.
+  const profileMatches = (ws: Workspace) =>
+    activeProfileFilter.size === 0 || ws.sessions.some((s) => activeProfileFilter.has(s.profile));
+
   // A row survives the text query when there is none, or it matches the
   // workspace/group name; a plugin facet filter (#2401) is ANDed on top, so an
   // active facet narrows rows even with an empty text query. `hasFilter` gates
-  // whether the list is filtered at all.
-  const hasFilter = !!q || activeFacets.length > 0;
+  // whether the list is filtered at all. The profile filter joins the same
+  // AND chain so its active count participates in `hasFilter`.
+  const hasFilter = !!q || activeFacets.length > 0 || activeProfileFilter.size > 0;
   const textMatches = (v: SidebarWorkspaceView, ...groupNames: string[]) =>
     !q || workspaceMatchesFilter(v.workspace, q) || groupNames.some((n) => n.toLowerCase().includes(q));
 
@@ -3342,7 +3384,9 @@ export function WorkspaceSidebar({
     ? groups
         .map((g) => ({
           ...g,
-          workspaces: g.workspaces.filter((v) => textMatches(v, g.displayName) && workspaceMatchesFacets(v.workspace)),
+          workspaces: g.workspaces.filter(
+            (v) => textMatches(v, g.displayName) && workspaceMatchesFacets(v.workspace) && profileMatches(v.workspace),
+          ),
         }))
         .filter((g) => g.workspaces.length > 0)
     : groups;
@@ -3358,7 +3402,10 @@ export function WorkspaceSidebar({
             .map((sg) => ({
               ...sg,
               workspaces: sg.workspaces.filter(
-                (v) => textMatches(v, sg.displayName, ng.repo.displayName) && workspaceMatchesFacets(v.workspace),
+                (v) =>
+                  textMatches(v, sg.displayName, ng.repo.displayName) &&
+                  workspaceMatchesFacets(v.workspace) &&
+                  profileMatches(v.workspace),
               ),
             }))
             .filter((sg) => sg.workspaces.length > 0),
@@ -3377,7 +3424,10 @@ export function WorkspaceSidebar({
             .map((r) => ({
               ...r,
               workspaces: r.workspaces.filter(
-                (v) => textMatches(v, r.displayName, og.org.displayName) && workspaceMatchesFacets(v.workspace),
+                (v) =>
+                  textMatches(v, r.displayName, og.org.displayName) &&
+                  workspaceMatchesFacets(v.workspace) &&
+                  profileMatches(v.workspace),
               ),
             }))
             .filter((r) => r.workspaces.length > 0),
@@ -3647,6 +3697,20 @@ export function WorkspaceSidebar({
     }
   };
 
+  // Toggle one profile in the persisted selection. A new Set is built on
+  // every change so the React state reference is always new (and the
+  // `useMemo` callers above re-derive); a side-effect save mirrors the
+  // pattern used by sort mode and the sunk-expanded toggle.
+  const toggleProfileFilter = useCallback((profile: string) => {
+    setProfileFilter((prev) => {
+      const next = new Set(prev);
+      if (next.has(profile)) next.delete(profile);
+      else next.add(profile);
+      saveProfileFilter(next);
+      return next;
+    });
+  }, []);
+
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     dragging.current = true;
@@ -3747,8 +3811,10 @@ export function WorkspaceSidebar({
               <Tooltip text="Filter">
                 <button
                   onClick={toggleFilter}
-                  className={`w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors ${
-                    filterOpen ? "text-text-secondary" : "text-text-dim hover:text-text-secondary"
+                  className={`relative w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors ${
+                    filterOpen || activeProfileFilter.size > 0 || !!filterQuery
+                      ? "text-text-secondary"
+                      : "text-text-dim hover:text-text-secondary"
                   }`}
                   aria-label="Filter sessions"
                 >
@@ -3764,6 +3830,9 @@ export function WorkspaceSidebar({
                   >
                     <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
                   </svg>
+                  {(activeProfileFilter.size > 0 || !!filterQuery) && (
+                    <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-brand-500" aria-hidden />
+                  )}
                 </button>
               </Tooltip>
               <Tooltip text={offline ? OFFLINE_TITLE : "New project session"}>
@@ -3826,7 +3895,7 @@ export function WorkspaceSidebar({
         </div>
 
         {filterPanelOpen && (
-          <div className="px-3 pb-2">
+          <div className="px-3 pb-2 flex flex-col gap-2">
             <input
               ref={filterRef}
               type="text"
@@ -3839,6 +3908,47 @@ export function WorkspaceSidebar({
               data-testid="sidebar-filter-input"
               className="w-full bg-surface-800 border border-surface-700 rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
             />
+            {availableProfiles.length > 0 && (
+              <div data-testid="sidebar-profile-filter" className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-text-dim">Profile</span>
+                  {activeProfileFilter.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileFilter(new Set());
+                        saveProfileFilter(new Set());
+                      }}
+                      className="text-[11px] text-text-dim hover:text-text-secondary cursor-pointer"
+                      data-testid="sidebar-profile-filter-clear"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {availableProfiles.map((profile) => {
+                    const on = activeProfileFilter.has(profile);
+                    return (
+                      <button
+                        key={profile}
+                        type="button"
+                        aria-pressed={on}
+                        data-testid={`sidebar-profile-filter-option-${profile}`}
+                        onClick={() => toggleProfileFilter(profile)}
+                        className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors ${
+                          on
+                            ? "bg-brand-500/15 text-brand-500 ring-1 ring-brand-500/40"
+                            : "bg-surface-700/40 text-text-secondary hover:bg-surface-700/70"
+                        }`}
+                      >
+                        {profile}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
