@@ -138,6 +138,18 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
         <span className="font-mono text-sm">{"\u2193"}</span>
         {arrowHint(downAxis)}
       </button>
+      <button type="button" aria-label="Arrow left" className={btnBase} onClick={() => send(ARROW_LEFT)}>
+        <span className="font-mono text-sm">{"\u2190"}</span>
+      </button>
+      <button type="button" aria-label="Arrow right" className={btnBase} onClick={() => send(ARROW_RIGHT)}>
+        <span className="font-mono text-sm">{"\u2192"}</span>
+      </button>
+      <button type="button" aria-label="Enter" className={btnBase} onClick={() => send("\r")}>
+        <span className="font-mono text-sm">{"\u23ce"}</span>
+      </button>
+      <button type="button" aria-label="Tab" className={btnBase} onClick={() => send("\t")}>
+        <span className="font-mono text-xs">Tab</span>
+      </button>
       <button type="button" aria-label="New" title="\\n" className={btnBase} onClick={() => send(leaderChord("n"))}>
         <span className="font-mono text-xs">{"\u005cn"}</span>
       </button>
@@ -150,6 +162,9 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
       >
         <span className="font-mono text-xs">{"\u005cl"}</span>
       </button>
+      <button type="button" aria-label="Escape" className={btnBase} onClick={() => send("\x1b")}>
+        <span className="font-mono text-sm">Esc</span>
+      </button>
       <button
         type="button"
         aria-label="Timeline"
@@ -158,9 +173,6 @@ export function MobileTerminalToolbar({ sendData, keyboardOpen, ctrlActive, onCt
         onClick={() => send(leaderChord("g"))}
       >
         <span className="font-mono text-xs">{"\u005cg"}</span>
-      </button>
-      <button type="button" aria-label="Escape" className={btnBase} onClick={() => send("\x1b")}>
-        <span className="font-mono text-sm">Esc</span>
       </button>
       <button
         type="button"
