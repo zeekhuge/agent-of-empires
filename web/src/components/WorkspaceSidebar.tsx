@@ -36,6 +36,8 @@ import { SessionRow } from "./sidebar/SessionRow";
 import { FacetPanel, SidebarToolbar } from "./sidebar/SidebarToolbar";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
+import { ProfileChipRow } from "./sidebar/ProfileChipRow";
+import { useProfileFilter } from "./sidebar/useProfileFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
 import { useSidebarWidth } from "./sidebar/useSidebarWidth";
 
@@ -103,17 +105,6 @@ export function WorkspaceSidebar(props: Props) {
     props.pluginSortRef != null &&
     pluginSorts.some((s) => s.pluginId === props.pluginSortRef!.pluginId && s.entryId === props.pluginSortRef!.entryId);
 
-  // Reorder rebuilds order from the full list, so it is off whenever the visible order is computed or filtered,
-  // and on axes (the user-group axis) whose groups cannot persist an order.
-  const reorderDisabled =
-    !!readOnly ||
-    props.sortMode === "lastActivity" ||
-    pluginSortActive ||
-    facets.activeFacets.length > 0 ||
-    groups.some((g) => !g.capabilities.reorder);
-  const dragSuppressRef = useRef<number>(0);
-  useSuppressClickAfterDrag(dragSuppressRef);
-
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [facetOpen, setFacetOpen] = useState(false);
@@ -122,18 +113,33 @@ export function WorkspaceSidebar(props: Props) {
   // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
   const activeFilterQuery = compact ? "" : filterQuery;
   const q = activeFilterQuery.trim().toLowerCase();
-  const hasFilter = !!q || facets.activeFacets.length > 0;
+
+  const allWorkspaces = useMemo(() => uniqueWorkspaces(groups), [groups]);
+  const profileFilter = useProfileFilter(allWorkspaces, compact);
+  const hasFilter = !!q || facets.activeFacets.length > 0 || profileFilter.activeSelection.size > 0;
+
+  // Reorder rebuilds order from the full list, so it is off whenever the visible order is computed or filtered,
+  // and on axes (the user-group axis) whose groups cannot persist an order.
+  const reorderDisabled =
+    !!readOnly ||
+    props.sortMode === "lastActivity" ||
+    pluginSortActive ||
+    facets.activeFacets.length > 0 ||
+    profileFilter.activeSelection.size > 0 ||
+    groups.some((g) => !g.capabilities.reorder);
+  const dragSuppressRef = useRef<number>(0);
+  useSuppressClickAfterDrag(dragSuppressRef);
 
   const { matchesFacets } = facets;
+  const { matchesProfile } = profileFilter;
   const [filteredGroups, filteredNested, filteredOrgGroups] = useMemo(() => {
     if (!hasFilter) return [groups, nestedGroups, orgGroups] as const;
-    const keep = makeRowFilter(q, matchesFacets);
+    const keep = makeRowFilter(q, (ws) => matchesFacets(ws) && matchesProfile(ws));
     return [filterFlat(groups, keep), filterNested(nestedGroups, keep), filterOrg(orgGroups, keep)] as const;
-  }, [hasFilter, q, matchesFacets, groups, nestedGroups, orgGroups]);
+  }, [hasFilter, q, matchesFacets, matchesProfile, groups, nestedGroups, orgGroups]);
   const isNested = axis === "repo+group";
   const isOrgAxis = axis === "org";
 
-  const allWorkspaces = useMemo(() => uniqueWorkspaces(groups), [groups]);
   const triage = useSidebarTriage(allWorkspaces);
   const orderedIds = useMemo(
     () => renderedOrder(filteredGroups, hasFilter, sunkExpanded),
@@ -244,6 +250,7 @@ export function WorkspaceSidebar(props: Props) {
           facetOpen={facetOpen}
           onToggleFacets={() => setFacetOpen((o) => !o)}
           filterOpen={filterOpen}
+          filterActive={profileFilter.activeSelection.size > 0}
           onToggleFilter={toggleFilter}
           offline={offline}
           onNew={props.onNew}
@@ -264,6 +271,12 @@ export function WorkspaceSidebar(props: Props) {
               placeholder="Filter by name, branch, agent..."
               data-testid="sidebar-filter-input"
               className="w-full bg-surface-800 border border-surface-700 rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+            />
+            <ProfileChipRow
+              profiles={profileFilter.availableProfiles}
+              selection={profileFilter.activeSelection}
+              onToggle={profileFilter.toggle}
+              onClear={profileFilter.clear}
             />
           </div>
         )}

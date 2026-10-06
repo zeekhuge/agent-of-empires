@@ -47,6 +47,7 @@ export function SidebarToolbar({
   facetOpen,
   onToggleFacets,
   filterOpen,
+  filterActive,
   onToggleFilter,
   offline,
   onNew,
@@ -66,6 +67,7 @@ export function SidebarToolbar({
   facetOpen: boolean;
   onToggleFacets: () => void;
   filterOpen: boolean;
+  filterActive: boolean;
   onToggleFilter: () => void;
   offline: boolean;
   onNew: () => void;
@@ -121,12 +123,15 @@ export function SidebarToolbar({
           <Tooltip text="Filter">
             <button
               onClick={onToggleFilter}
-              className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(filterOpen, "text-text-secondary")}`}
+              className={`relative ${TOOLBAR_BUTTON} ${TOOLBAR_TINT(filterOpen, "text-text-secondary")}`}
               aria-label="Filter sessions"
             >
               <StrokeIcon size={14} strokeWidth="2">
                 <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
               </StrokeIcon>
+              {filterActive && (
+                <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-brand-500" aria-hidden />
+              )}
             </button>
           </Tooltip>
           <Tooltip text={offline ? OFFLINE_TITLE : "New project session"}>
