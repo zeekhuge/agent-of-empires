@@ -1,5 +1,4 @@
-//! `start_with_size_opts` must return `LaunchSidOutcome::Skipped` when the
-//! tmux session already exists, short-circuiting before `apply_session_flags`.
+//! Native session ID acquisition and launch lifecycle regressions.
 
 use agent_of_empires::session::{GroupTree, Instance, LaunchSidOutcome, Status, Storage};
 use agent_of_empires::tmux;
@@ -41,6 +40,13 @@ impl Drop for EnvRestore {
             None => std::env::remove_var(self.0),
         }
     }
+}
+
+fn acknowledge_agent_hooks() {
+    agent_of_empires::session::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge agent hooks in isolated test home");
 }
 
 fn tmux_available() -> bool {
@@ -106,6 +112,7 @@ fn start_with_size_opts_relaunches_a_dead_pane() {
         return;
     }
     let temp = setup_temp_home();
+    acknowledge_agent_hooks();
     let workdir = temp.path().join("workdir");
     std::fs::create_dir_all(&workdir).expect("create workdir");
 
@@ -174,6 +181,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
         return;
     }
     let temp = setup_temp_home();
+    acknowledge_agent_hooks();
     // The transcript probe reads this dir; an empty one is what makes the
     // stored sid launch fresh-pinned rather than with `--resume`. Restored on
     // drop: unlike `HOME`, this var is not part of `setup_temp_home`'s set, so
@@ -185,18 +193,49 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
     // Print the line in red: `capture_pane` captures with `-e`, so an agent
     // whose error is styled (every real one is) would otherwise splice raw SGR
     // sequences into the persisted `last_error`.
-    let agent = temp.path().join("id-taken-agent");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("create test bin directory");
+    let agent = bin.join("claude");
     std::fs::write(
         &agent,
         "#!/bin/sh\nprintf '\\033[31mError: Session ID is already in use.\\033[0m\\n'\nexit 1\n",
     )
     .expect("write agent");
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).expect("chmod agent");
+    std::fs::write(
+        temp.path().join(".profile"),
+        format!("export PATH={}:$PATH\n", bin.display()),
+    )
+    .expect("write test login profile");
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(|value| std::env::split_paths(value)),
+        ),
+    )
+    .expect("join test PATH");
+    let _path = EnvRestore::set("PATH", path);
+    let _shell = EnvRestore::set("SHELL", "/bin/sh");
 
     let mut inst = Instance::new("F1Pinned", workdir.to_str().unwrap());
     inst.tool = "claude".to_string();
-    inst.command = agent.to_string_lossy().to_string();
+    inst.command = "claude".to_string();
     inst.agent_session_id = Some(VALID_CLAUDE_UUID.to_string());
+    inst.agent_session_binding = Some(agent_of_empires::session::ConversationBinding {
+        session_id: VALID_CLAUDE_UUID.into(),
+        provenance: agent_of_empires::session::ConversationProvenance::Preallocated,
+        execution: Some(agent_of_empires::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec![temp.path().join(".claude")],
+            configuration: Vec::new(),
+            exported_default_store: false,
+            cwd: workdir.clone(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+        }),
+        transcript_path: None,
+    });
     let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
     let _cleanup = TmuxCleanup(&session_name);
 
@@ -226,6 +265,105 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
         wait_until(|| !tmux::Session::from_name(&session_name).exists()),
         "the corpse pane must be torn down so a later start is not a no-op"
     );
+}
+
+#[test]
+#[serial]
+fn fork_child_publication_confirms_preallocated_identity() {
+    if !tmux_available() {
+        return;
+    }
+    let temp = setup_temp_home();
+    acknowledge_agent_hooks();
+    let project = temp.path().join("project");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let aoe = env!("CARGO_BIN_EXE_aoe");
+    let claude = bin.join("claude");
+    let publish = temp.path().join("publish");
+    let published = temp.path().join("published");
+    std::fs::write(
+        &claude,
+        format!(
+            r#"#!/bin/sh
+sid=
+while [ "$#" -gt 0 ]; do if [ "$1" = --session-id ]; then shift; sid=$1; fi; shift; done
+[ -n "$sid" ] || exit 1
+while [ ! -e {} ]; do sleep 0.05; done
+printf '{{"session_id":"%s"}}\n' "$sid" | {} __extract-session-id || exit 1
+: > {}
+sleep 60
+"#,
+            shell_words::quote(publish.to_str().unwrap()),
+            shell_words::quote(aoe),
+            shell_words::quote(published.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cli = |args: &[&str]| {
+        let output = Command::new(aoe)
+            .args(["--profile", "default"])
+            .args(args)
+            .current_dir(&project)
+            .env("PATH", &path)
+            .env("SHELL", "/bin/bash")
+            .env("TMPDIR", temp.path())
+            .env("AOE_TMUX_SOCKET", tmux_socket())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    cli(&["profile", "create", "default"]);
+    cli(&[
+        "add",
+        project.to_str().unwrap(),
+        "--tool",
+        "claude",
+        "-t",
+        "parent",
+    ]);
+    cli(&["session", "set-session-id", "parent", VALID_CLAUDE_UUID]);
+    cli(&["add", "--fork-from", "parent", "-t", "child"]);
+    let storage = Storage::open_unwatched("default").unwrap();
+    let child = storage
+        .load()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.title == "child")
+        .unwrap();
+    let session_name = tmux::Session::generate_name(&child.id, &child.title);
+    let _cleanup = TmuxCleanup(&session_name);
+    let child_sid = child.agent_session_id.clone();
+    cli(&["session", "start", "child"]);
+    std::fs::write(&publish, "").unwrap();
+    assert!(
+        wait_until(|| published.is_file()),
+        "native publication did not complete"
+    );
+    cli(&["session", "stop", "child"]);
+    assert!(
+        storage.load().unwrap().iter().any(|row| {
+            row.id == child.id
+                && row.agent_session_id == child_sid
+                && row.agent_session_binding.as_ref().is_some_and(|binding| {
+                    binding.provenance
+                        == agent_of_empires::session::ConversationProvenance::Observed
+                })
+        }),
+        "qualified same-SID publication must confirm the fork child"
+    );
+    cli(&["add", "--fork-from", "child", "-t", "grandchild"]);
 }
 
 fn launch_count(path: &std::path::Path) -> usize {

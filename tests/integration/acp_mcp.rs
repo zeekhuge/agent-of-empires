@@ -13,7 +13,7 @@ use agent_of_empires::acp::acp_client::{AcpClient, SpawnConfig};
 use agent_of_empires::acp::agent_registry::AgentSpec;
 use agent_of_empires::acp::mcp_config;
 use agent_of_empires::acp::state::AcpSessionId;
-use agent_of_empires::session::mcp_model::{self, McpLayer, McpProvenance};
+use agent_of_empires::session::mcp::mcp_model::{self, McpLayer, McpProvenance};
 
 use crate::common::{shim_path, shim_ready};
 
@@ -22,10 +22,14 @@ use crate::common::{shim_path, shim_ready};
 fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnConfig {
     let shim = shim_path();
     SpawnConfig {
+        wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: "node".into(),
+            command: crate::common::shim_node()
+                .expect("shim prerequisite")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![shim.to_string_lossy().to_string()],
             description: "test shim".into(),
             env_allowlist: None,
@@ -38,15 +42,19 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         )],
         host_environment: vec![],
         default_effort: None,
+        default_effort_explicit: false,
         default_mode: None,
+        default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        generation: 0,
         artifact_dir: None,
         sandbox_info: None,
         source_profile: None,
         mcp_servers: Vec::new(),
+        claude_store_pin: None,
     }
 }
 
@@ -56,7 +64,9 @@ fn read_record(path: &std::path::Path) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(s) = std::fs::read_to_string(path) {
-            return s;
+            if serde_json::from_str::<serde_json::Value>(&s).is_ok() {
+                return s;
+            }
         }
         if std::time::Instant::now() >= deadline {
             panic!("shim never wrote {}", path.display());
@@ -66,6 +76,7 @@ fn read_record(path: &std::path::Path) -> String {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn configured_mcp_servers_reach_new_session() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");
@@ -104,6 +115,7 @@ async fn configured_mcp_servers_reach_new_session() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn native_and_global_merge_reaches_new_session() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");
@@ -189,6 +201,7 @@ async fn native_and_global_merge_reaches_new_session() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn disabled_codex_server_does_not_reach_new_session() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");
@@ -238,6 +251,7 @@ enabled = false
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn no_config_forwards_empty_list() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");

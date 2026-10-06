@@ -1,24 +1,20 @@
-import { useEffect, useState } from "react";
-import type { ProjectInfo } from "../../../lib/types";
-import { fetchBranches, fetchProjects, type BranchInfo } from "../../../lib/api";
+import { useState } from "react";
+import { useBranchSuggestions } from "./branchSuggestions";
+import { ProjectSearchList } from "./ProjectSearchList";
+import { useProjectPicker } from "./projectPicker";
 
 interface Props {
   primaryPath: string;
   selectedPaths: string[];
   onChange: (paths: string[]) => void;
-  /** Base branch per repo path. Empty or missing means the repo falls back to
-   *  the session-wide base branch. See #3329. */
+  /** Per repo base branch; missing falls back to the session base branch. */
   repoBases: Record<string, string>;
   onRepoBasesChange: (bases: Record<string, string>) => void;
-  /** False while attaching to an existing branch, when no branch is created
-   *  and a base has nothing to apply to. */
+  /** False when attaching to an existing branch. */
   basesEnabled: boolean;
 }
 
-/// Base-branch typeahead for one extra repo. The branch list comes from that
-/// repo's own path, so a workspace member offers its own epic branches rather
-/// than the launch repo's. Free text is accepted: a ref that exists only on a
-/// remote still resolves at worktree creation. See #3329.
+/** Base-branch typeahead listing branches from this repo's own path; free text is accepted. */
 function RepoBaseInput({
   repoPath,
   label,
@@ -30,22 +26,8 @@ function RepoBaseInput({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const [branches, setBranches] = useState<BranchInfo[] | null>(null);
   const [focused, setFocused] = useState(false);
-
-  useEffect(() => {
-    if (!focused || branches !== null) return;
-    let cancelled = false;
-    fetchBranches(repoPath, true).then((rows) => {
-      if (!cancelled) setBranches(rows ?? []);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [focused, branches, repoPath]);
-
-  const query = value.trim().toLowerCase();
-  const suggestions = (branches ?? []).filter((b) => !query || b.name.toLowerCase().includes(query)).slice(0, 6);
+  const { suggestions } = useBranchSuggestions(repoPath, focused, value, 6);
 
   return (
     <div className="relative flex-1 min-w-0">
@@ -95,16 +77,12 @@ export function ExtraReposPicker({
   onRepoBasesChange,
   basesEnabled,
 }: Props) {
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [loading, setLoading] = useState(true);
   const [freeText, setFreeText] = useState("");
 
-  useEffect(() => {
-    fetchProjects().then((p) => {
-      setProjects(p);
-      setLoading(false);
-    });
-  }, []);
+  // The builder rejects duplicate repo names.
+  const { loading, saved, recent, query, setQuery, filteredSaved, filteredRecent, hasAnyProjects } = useProjectPicker([
+    primaryPath,
+  ]);
 
   const setRepoBase = (path: string, base: string) => {
     const next = { ...repoBases };
@@ -112,10 +90,6 @@ export function ExtraReposPicker({
     else delete next[path];
     onRepoBasesChange(next);
   };
-
-  // Hide the primary repo from the picker so users can't accidentally
-  // duplicate it (the builder rejects duplicate repo names).
-  const pickable = projects.filter((p) => p.path !== primaryPath);
 
   const isSelected = (path: string) => selectedPaths.includes(path);
 
@@ -144,7 +118,7 @@ export function ExtraReposPicker({
   };
 
   return (
-    <div>
+    <div data-testid="extra-repos-picker">
       <div className="flex items-center justify-between mb-2">
         <h3 className="text-sm font-medium text-text-primary">Extra repos (optional)</h3>
         <span className="text-[11px] text-text-dim">
@@ -159,8 +133,9 @@ export function ExtraReposPicker({
       {selectedPaths.length > 0 && (
         <div className="flex flex-col gap-1.5 mb-3">
           {selectedPaths.map((path) => {
-            const known = projects.find((p) => p.path === path);
-            const label = known?.name || path.split("/").filter(Boolean).pop() || path;
+            const known = saved.find((p) => p.path === path);
+            const recentMatch = recent.find((r) => r.path === path);
+            const label = known?.name || recentMatch?.displayName || path.split("/").filter(Boolean).pop() || path;
             return (
               <div key={path} className="flex items-center gap-1.5">
                 <span
@@ -191,34 +166,29 @@ export function ExtraReposPicker({
         </div>
       )}
 
-      {!loading && pickable.length > 0 && (
+      {!loading && (saved.length > 0 || recent.length > 0) && (
         <div className="mb-3">
-          <p className="text-[10px] uppercase tracking-wider text-text-dim mb-1.5">Registered projects</p>
-          <div className="flex flex-wrap gap-1.5">
-            {pickable.map((p) => (
-              <button
-                key={p.path}
-                type="button"
-                onClick={() => toggle(p.path)}
-                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] cursor-pointer transition-colors ${
-                  isSelected(p.path)
-                    ? "bg-brand-600/20 border border-brand-600/40 text-text-primary"
-                    : "bg-surface-900 border border-surface-700/40 text-text-secondary hover:border-surface-700"
-                }`}
-                title={p.path}
-              >
-                <span className="font-mono">{p.name}</span>
-                <span className="text-[9px] uppercase text-text-dim">{p.scope}</span>
-              </button>
-            ))}
-          </div>
+          <ProjectSearchList
+            query={query}
+            onQueryChange={setQuery}
+            filteredSaved={filteredSaved}
+            filteredRecent={filteredRecent}
+            isSelected={isSelected}
+            onSelect={toggle}
+          />
         </div>
       )}
 
-      {!loading && pickable.length === 0 && projects.length === 0 && (
+      {!loading && saved.length === 0 && recent.length === 0 && (
         <p className="text-[11px] text-text-dim mb-3">
-          No registered projects yet. Add one with{" "}
-          <code className="text-text-secondary">aoe project add &lt;path&gt;</code> or via the Projects page.
+          {hasAnyProjects ? (
+            "No other projects to add — the primary repo is the only one registered or recent."
+          ) : (
+            <>
+              No registered projects yet. Add one with{" "}
+              <code className="text-text-secondary">aoe project add &lt;path&gt;</code> or via the Projects page.
+            </>
+          )}
         </p>
       )}
 

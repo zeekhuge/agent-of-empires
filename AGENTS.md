@@ -1,20 +1,17 @@
 # Repository Guidelines
 
-> `CLAUDE.md` is a symlink to this file. Do not edit `CLAUDE.md` directly; edit `AGENTS.md` instead.
+> `CLAUDE.md` links to this file. Edit `AGENTS.md` only.
 
-## Project Structure & Module Organization
+## Where to look
 
-Most of the tree is self-describing; the entries below carry context that reading
-the code alone would not give you.
+- `src/process/`: OS process handling plus reusable worker supervision.
+- `src/events/`: durable topic event log used by ACP and plugins.
+- `src/migrations/`: versioned migrations for persisted data.
+- `tests/e2e/`: full-binary tests. See [E2E tests](#e2e-tests).
+- `aoe-plugin-api/`: public plugin manifest and capability types.
+- `docs/development/`: contributor and architecture references.
 
-- `src/process/`: OS-specific process handling (`macos.rs`, `linux.rs`) plus `worker.rs`, the protocol-agnostic worker-subprocess substrate (process-group signalling, liveness, on-disk worker paths) that the plugin host will reuse, and the ACP worker layer built on it that `src/acp/` consumes: `worker_registry.rs` (on-disk registry of detached ACP workers) and `runner.rs` (the `aoe __acp-runner` shim that owns an agent subprocess and outlives `aoe serve`).
-- `src/events/`: protocol-agnostic durable event-log storage core (topic-keyed SQLite seq log, retention, keyset scans, attachments); `src/acp/`'s `EventStore` is the first consumer.
-- `src/migrations/`: versioned data migrations for breaking changes (see below).
-- `tests/e2e/`: end-to-end tests exercising the full `aoe` binary (see E2E Tests below).
-- `docs/development/adding-agents.md`: guide for adding a new agent to AoE.
-- `docs/development/adding-settings.md`: guide for adding a setting via the single-source schema.
-- `aoe-plugin-api/`: plugin manifest and capability types (see `docs/development/internals/plugin-system.md`).
-- `contrib/`: community-maintained integration files (e.g., OpenClaw skill). Checked by `cargo xtask check-skill` in CI.
+## Commands
 
 ## Build, Test, and Development Commands
 
@@ -47,108 +44,113 @@ one edit, the `#[setting(...)]` annotation on the field:
 pub my_setting: bool,
 ```
 
-Everything else derives from that one declaration: the TUI rows, the web
-FormFields, the server-side PATCH validation, and profile/repo overrides. There
-is no `FieldKey`, `build_*_fields`, `apply_field_*`, or `*ConfigOverride` struct
-to extend, so don't add one.
+Debug builds use an isolated app directory, tmux socket and `aoe_dev_` session
+prefix, with `aoe serve` on port 8081. Release and `dev-release` builds use the
+installed app's namespace and port 8080. `AOE_TMUX_SOCKET` overrides the socket.
 
-**`docs/development/adding-settings.md` is the reference** for the full attribute
-list, choosing a section and widget, custom widgets, and what stays out of the
-schema. Read it before adding a setting rather than inferring the attributes.
+For web commands and tests, read `web/AGENTS.md`.
 
-## Coding Style & Naming Conventions
+Stay on one feature set per worktree. Each distinct combination of features is a
+separate build hash, so cargo keeps a full extra copy of the crate in `target/`
+for every one you run: plain `cargo test` and `cargo test --features web` cost
+roughly twice the disk of either alone. Pick the narrowest set that covers your
+change rather than running several to be thorough. `--all-targets` links all
+twenty-odd test binaries separately; keep it for a pre-push check, not routine
+iteration.
 
-- Let `cargo fmt` + `cargo clippy` decide; fix warnings.
-- **No dead code.** Never add `#[allow(dead_code)]` or write fields/functions that nothing reads. If a field isn't used yet, don't add it; if it stops being used, remove it.
-- **No emdashes or `--`** as separators in docs/comments; use commas, semicolons, or rephrase. The rule applies to human-authored prose only; auto-generated content inherits whatever its renderer emits, so leave those files alone.
-- Keep OS-specific logic in `src/process/{macos,linux}.rs`, not sprinkled `cfg` checks.
-- Don't preserve backwards compatibility by default; call it out when a change is breaking.
-- Comments: explain non-obvious "why"; skip section headers and comments that restate the code.
+## Code rules
 
-## Testing Guidelines
+- Let `cargo fmt` and `cargo clippy` decide style; fix warnings.
+- Do not add dead code or `#[allow(dead_code)]`.
+- Keep comments short and precise. Add one only when the code cannot clearly express a
+  non-obvious reason or invariant; do not restate code or preserve
+  implementation history.
+- Leave the comments around a change shorter than you found them: prune
+  narration, repeated rationale, and implementation history as you touch them.
+- Add standalone documentation only for a durable user workflow, public
+  contract, or cross-cutting invariant. Keep implementation details with the
+  code; do not add feature inventories, rollout history, or duplicate guides.
+- Link to one canonical source instead of restating it. Delete or update stale
+  documentation in the same change that makes it stale.
+- Do not use em dashes or `--` as prose separators in hand-written docs and
+  comments.
+- Keep OS-specific behavior in `src/process/{macos,linux}.rs`.
+- Breaking changes do not need compatibility shims unless explicitly requested.
 
-- Use unit tests in-module (`#[cfg(test)]`) for pure logic; use `tests/*.rs` for integration tests.
-- Tests must be deterministic and clean up after themselves (tmux tests should use unique names like `aoe_test_*` or `aoe_e2e_*`).
-- Avoid reading/writing real user state; prefer temp dirs (see `tempfile` usage in `src/session/storage.rs`).
-- New features touching TUI rendering, CLI subcommands, or session lifecycle should consider adding an e2e test.
+Settings are declared once on their `Config` field with `#[setting(...)]`.
+Read `docs/development/adding-settings.md` before adding one; do not create
+parallel field registries or override structs.
 
-### What a test costs
+## Tests
 
-A test is not free, and its dominant cost is usually not its runtime. The
-`#[cfg(test)]` code in `src/` is 33% of the crate's lines and **65% of the
-crate's compile time** (measured: 42s to rebuild the lib without test code,
-119s with, deps warm). That compile is paid by six Rust CI jobs on every PR,
-while the whole 5,700-test unit suite *executes* in 75s. So the thing to
-economize is test **code volume and test-fn count**, not assertions.
+Use in-module unit tests for pure logic and `tests/` for integration behavior.
+Tests must be deterministic, isolated from user state, and clean up resources.
+Use table cases inside one test when setup is shared. Do not test constants,
+derived implementations, trivial getters, or rendering without an asserted
+behavior.
 
-Rough cost per test at each tier, so the choice is informed:
+Do not use fixed sleeps to assume another task has progressed. Use a channel,
+barrier, or an observable predicate with a deadline. A deadline bounds failure;
+it does not establish completion. Before negative assertions, establish the
+causal precondition and retain the relevant observation window.
+Use paused Tokio time only when every clock affecting the assertion is Tokio,
+and still await completion after advancing it.
 
-| Tier | Cost per test | Notes |
-| --- | --- | --- |
-| Rust unit / Vitest | ~15-30ms run, plus compile weight | default choice |
-| Playwright mocked | ~6.3s | ~1.9s of it is one page load |
-| Playwright live | ~9s | spawns a real `aoe serve` |
-| Rust e2e | ~2s median, 10-28s for live-daemon ACP | strictly serial; adds to the critical path forever |
+Choose the cheapest test that can catch the regression. Rust unit tests and
+Vitest are preferred; browser and full-binary tests are for behavior that needs
+those environments. Test code is a major part of Rust compile time, so avoid
+duplicating cases across test functions.
 
-Pick the cheapest tier that can actually fail if the behavior breaks. A mocked
-Playwright test costs roughly 200x a Vitest test; reach for it only when the
-assertion needs a real browser (focus, keyboard, drag-drop, touch, viewport).
+### E2E tests
 
-### One test per behavior, not per input
+Run `cargo test --features e2e-tests --test e2e`; add `web` for dashboard
+coverage. New e2e tests use `#[parallel]`. Reserve `#[serial]` for tests
+that mutate process-global state. The harness already isolates HOME,
+tmux sockets, and session names. Tests auto-skip unavailable external tools.
 
-Input permutations belong in a table inside one test, not in a test per case.
-Each extra `#[test]` fn is a symbol, a codegen unit contribution, and compile
-time; each extra table row is one line. This is the house style:
+Use `RECORD_E2E=1` to record local review artifacts. See `tests/e2e/harness.rs`
+for the harness API.
 
-```rust
-#[test]
-fn test_format_tmux_prefix() {
-    let cases = [("C-a", "Ctrl+a"), ("M-x", "Alt+x"), ("", "Ctrl+b")];
-    for (input, expected) in cases {
-        assert_eq!(format_tmux_prefix(input), expected, "{input:?}");
-    }
-}
-```
+## Pull requests
 
-Keep a case's explanatory comment as a comment on its row; the assertion count
-should not drop when you consolidate. Split a case back out into its own test
-only when it needs different setup (a guard, `#[serial]`, an env var).
+- Branch prefixes: `feature/`, `fix/`, `docs/`, `refactor/`.
+- Use conventional commit and PR titles.
+- Follow `.github/pull_request_template.md`; include what changed, why, tests,
+  and screenshots or recordings for UI changes.
+- Before review, run `cargo fmt`, `cargo clippy`, and `cargo test`, adding
+  `--features web` when relevant.
+- For `web/` changes also run its format, lint, type, and applicable test checks
+  from `web/AGENTS.md`, including the coverage matrix requirement.
 
-### Don't write these
+Codecov gates web changes at 75% patch coverage and prevents a project drop
+beyond its threshold. Do not add tautological tests merely to move coverage.
+Rust-only changes carry the web flag forward.
 
-Coverage percentage is a diagnostic, not a target. Do not add a test whose only
-effect is to move the number:
+Do not change git configuration without explicit approval. Adding a contributor
+fork remote for review is the only exception.
 
-- **Constants and default values.** `assert_eq!(SOME_CONST, 5)` and
-  `assert_eq!(Config::default().flag, false)` restate the declaration; they
-  fail only when someone deliberately edits both. A test that pins a
-  *relationship* between constants (`PONG_IDLE_TIMEOUT > PING_INTERVAL`) or an
-  invariant across a table (migrations are sequential) is worth keeping, because
-  it fails when someone changes one side and forgets the other.
-- **Derived impls.** `Debug`, `Clone`, `PartialEq`, and serde round-trips on a
-  plain data struct test the derive macro, not our code. Test `Display` only
-  when the string is a user-facing contract.
-- **One test per enum variant** over a total `match`. The compiler already
-  proves exhaustiveness; use a table for the variants whose mapping is
-  non-obvious.
-- **"Renders without crashing"** smoke tests for a component that a behavior
-  test in the same file already mounts.
-- **Getters and setters** with no logic in them.
+## Stored data and generated content
 
-If a change genuinely does not warrant a new test, say so in the PR description
-rather than adding a tautological one to satisfy `codecov/patch`. Reviewers
-should treat "added a test that cannot fail" as a review comment.
+Persisted schema or path changes require a migration in `src/migrations/`; see
+`docs/development/adding-a-migration.md`. Do not add inline compatibility paths.
 
-### E2E Tests
+`docs/cli/reference.md` is generated from clap help via `cargo xtask gen-docs`.
+Edit the CLI source and regenerate it. Documentation content lives in `docs/`;
+the website consumes it. Follow `docs/development/adding-a-website-page.md` for
+new pages.
 
-Full-binary e2e tests live in `tests/e2e/`, exercising `aoe` through tmux (TUI) and as a subprocess (CLI). Run with `cargo test --features e2e-tests --test e2e` (add `-- --nocapture` for screen dumps on failure). The e2e target is gated behind the `e2e-tests` feature so CI can run the serve suite as parallel shards (one runs everything except e2e, one runs e2e only); `cargo test --features serve` skips e2e, and naming the target without the feature errors loudly instead of skipping. Run the full serve suite locally with `cargo test --features serve,e2e-tests`.
+Every non-Rust, non-TOML asset embedded with `include_*` must be added to
+`commonArgs.src` in `flake.nix`; CI checks this with
+`scripts/check-nix-embedded-assets.py`.
 
-The harness (`tests/e2e/harness.rs`) exposes `TuiTestHarness` with `spawn_tui()`/`spawn(args)`, `send_keys(keys)`/`type_text(text)`, `wait_for(text)` (10s timeout), `capture_screen()`/`assert_screen_contains(text)`, and `run_cli(args)`. TUI tests auto-skip without tmux; Docker tests use `#[ignore]`.
+Runtime state belongs in the platform app directory, never in commits. Use
+ignored paths for experiments.
 
-**Use `#[parallel]`, not `#[serial]`, on a new e2e test.** Isolation does not come from serialization: the harness gives each test its own tempdir `$HOME`, its own tmux socket and session name, and passes `HOME` / `XDG_CONFIG_HOME` / `AOE_TMUX_SOCKET` explicitly on every `Command` it spawns. The suite runs at `--test-threads=3` in CI (336s serial -> 114s), and the work is latency-bound on polling tmux panes rather than CPU-bound, so extra concurrency is close to free.
+Read `DESIGN.md` before visual changes.
 
-`#[serial]` (default key) is reserved for the few tests that mutate **process-global** state, which today means `HomeGuard` callers (`filewatch_tui_*`) and `update_command.rs` (`set_var("AOE_UPDATE_BASE_URL")`). `serial_test` guarantees a default-key `#[serial]` test never overlaps a default-key `#[parallel]` one, and that guarantee is what makes the `unsafe` env mutation in `HomeGuard` sound. If a test needs an isolated `$HOME` only for its *subprocesses*, it does not need `HomeGuard` or `#[serial]` at all. A named `#[serial(key)]` group (e.g. `file_watch`) only excludes other tests sharing that key, so it is not a substitute.
+## Skills
 
+<<<<<<< HEAD
 Agent-view live-daemon e2e (`tests/e2e/acp_focus_isolation_e2e.rs`) stands up a real `aoe serve --daemon` and attaches the native TUI structured view against it. It reuses the shared Node fake-ACP agent (`web/tests/helpers/fakeAcpAgent.mjs`) to drive a deterministic pending approval, so it needs `--features serve` and Node on `PATH` (it auto-skips via `require_node!` otherwise). The harness installs the fake as the `claude` / `claude-agent-acp` / `aoe-agent` shims (`install_acp_shim`), roots `$HOME` under `/tmp` (`new_in_tmp`, keeping the worker unix socket under the macOS `sun_path` limit), and stops the worker plus daemon on `Drop` (`stop_daemon_on_drop`).
 
 Recording (for PR reviews): `RECORD_E2E=1 cargo test --features e2e-tests --test e2e -- --nocapture` locally (needs `asciinema` + `agg`, outputs to `target/e2e-recordings/`), or add the `needs-recording` label in CI.
@@ -363,3 +365,6 @@ Key routing rules:
 - Architecture review → invoke plan-eng-review
 - Save progress, checkpoint, resume → invoke checkpoint
 - Code quality, health check → invoke health
+=======
+When an available skill matches the request, invoke it before doing the work.
+>>>>>>> v1.17.1

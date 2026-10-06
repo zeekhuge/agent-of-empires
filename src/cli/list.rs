@@ -57,22 +57,19 @@ pub struct ListArgs {
     state: StateFilter,
 }
 
-/// Simple string tag describing whether a session is live/archived/trashed,
-/// exposed alongside `trashed_at`/`archived_at` in `--json` so a consumer
-/// keying on state does not have to reason about the timestamps itself.
-/// `live` and `trashed` are the [`SessionScope`] filter vocabulary; `archived`
-/// is an output-only third value, since `--state=archived` is not a filter the
-/// API offers either (an archived row is excluded by `live` and by `trashed`,
-/// and only shows under `all`).
-///
-/// Derived from [`Instance::effective_bucket`] so the `Trashed > Archived >
-/// Active` precedence has exactly one definition: an archived row that is then
-/// trashed keeps its `archived_at` but reports `trashed`.
 pub(super) fn state_tag(inst: &Instance) -> &'static str {
     match inst.effective_bucket() {
         SessionBucket::Trashed => "trashed",
         SessionBucket::Archived => "archived",
         SessionBucket::Active => "live",
+    }
+}
+
+pub(super) fn active_snoozed_until(inst: &Instance) -> Option<chrono::DateTime<chrono::Utc>> {
+    if inst.is_snoozed() {
+        inst.snoozed_until
+    } else {
+        None
     }
 }
 
@@ -86,26 +83,21 @@ struct SessionJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     command: String,
     profile: String,
-    /// One of `live`, `archived`, `trashed`; the natural way to distinguish a
-    /// trashed row from a failed one that #3350 was filed for.
     state: &'static str,
     created_at: chrono::DateTime<chrono::Utc>,
-    /// Set iff the session is currently in the trash. Together with
-    /// `archived_at`, lets a scripted consumer read the state without a
-    /// second `aoe session list-trash` shellout.
     #[serde(skip_serializing_if = "Option::is_none")]
     trashed_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Set iff the session is currently archived. Orthogonal to `trashed_at`
-    /// on the store: `trash()` deliberately leaves `archived_at` alone so a
-    /// restore is faithful, so both keys can be present at once and `state`
-    /// reports `trashed` in that case.
     #[serde(skip_serializing_if = "Option::is_none")]
     archived_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Empty for single-repo sessions; populated with one entry per repo
-    /// (including the primary) for sessions created with `--repo`/`--project`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snoozed_until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_at: Option<chrono::DateTime<chrono::Utc>>,
     workspace_repos: Vec<WorkspaceRepoJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree: Option<WorktreeJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -146,13 +138,14 @@ fn session_json(inst: &Instance, profile: &str) -> SessionJson {
         created_at: inst.created_at,
         trashed_at: inst.trashed_at,
         archived_at: inst.archived_at,
+        snoozed_until: active_snoozed_until(inst),
+        pinned_at: inst.pinned_at,
         workspace_repos: workspace_repos_for(inst),
         worktree: worktree_for(inst),
+        parent_session_id: inst.parent_session_id.clone(),
     }
 }
 
-/// Via `all_repos` so a session converted by `attach_project` (#3103) lists both
-/// repos here, exactly like one created multi-repo.
 fn workspace_repos_for(inst: &Instance) -> Vec<WorkspaceRepoJson> {
     inst.all_repos()
         .iter()
@@ -207,8 +200,53 @@ fn print_table_header(show_state: bool) {
     }
 }
 
-fn print_table_row(inst: &Instance, show_state: bool) {
-    let title = super::truncate(&inst.title, TABLE_COL_TITLE);
+fn nest_children<'a>(instances: &[&'a Instance]) -> Vec<(&'a Instance, usize)> {
+    fn place<'a>(
+        inst: &'a Instance,
+        depth: usize,
+        instances: &[&'a Instance],
+        placed: &mut std::collections::HashSet<&'a str>,
+        ordered: &mut Vec<(&'a Instance, usize)>,
+    ) {
+        if !placed.insert(inst.id.as_str()) {
+            return;
+        }
+        ordered.push((inst, depth));
+        for child in instances
+            .iter()
+            .filter(|c| c.parent_session_id.as_deref() == Some(inst.id.as_str()))
+        {
+            place(child, depth + 1, instances, placed, ordered);
+        }
+    }
+
+    let listed: std::collections::HashSet<&str> = instances.iter().map(|i| i.id.as_str()).collect();
+    let mut placed = std::collections::HashSet::new();
+    let mut ordered = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let under_listed_parent = inst
+            .parent_session_id
+            .as_deref()
+            .is_some_and(|p| p != inst.id && listed.contains(p));
+        if !under_listed_parent {
+            place(inst, 0, instances, &mut placed, &mut ordered);
+        }
+    }
+    for inst in instances {
+        place(inst, 0, instances, &mut placed, &mut ordered);
+    }
+    ordered
+}
+
+fn table_title(inst: &Instance, depth: usize) -> String {
+    match depth {
+        0 => inst.title.clone(),
+        _ => format!("{}└ {}", "  ".repeat(depth - 1), inst.title),
+    }
+}
+
+fn print_table_row(inst: &Instance, depth: usize, show_state: bool) {
+    let title = super::truncate(&table_title(inst, depth), TABLE_COL_TITLE);
     let group = super::truncate(&inst.group_path, TABLE_COL_GROUP);
     let path = super::truncate(&inst.project_path, TABLE_COL_PATH);
     let id_display = super::truncate_id(&inst.id, TABLE_COL_ID_DISPLAY);
@@ -239,12 +277,6 @@ fn print_table_row(inst: &Instance, show_state: bool) {
     }
 }
 
-/// Whether the human table should render the `STATE` column. Off for
-/// `--state=live` (every row is `live` and the column carries no
-/// information) and off when filtering to only `trashed` (same). Only
-/// meaningful under `all`, where rows are mixed and a scripted consumer
-/// or human reader benefits from distinguishing a live row from a trashed
-/// or archived one.
 fn table_shows_state(scope: SessionScope) -> bool {
     matches!(scope, SessionScope::All)
 }
@@ -263,11 +295,6 @@ pub async fn run(profile: &str, args: ListArgs) -> Result<()> {
         .filter(|inst| SessionScope::matches(Some(scope), inst))
         .collect();
 
-    // `--json` is answered before the empty-listing message: an empty result is
-    // `[]`, never human prose on stdout, matching `aoe ps --json` and `aoe group
-    // list --json`. `--state=live` makes this reachable with sessions present
-    // (a profile whose rows are all trashed), which is precisely the scripted
-    // consumer #3350 is about.
     if args.json {
         let sessions: Vec<SessionJson> = instances
             .iter()
@@ -285,8 +312,9 @@ pub async fn run(profile: &str, args: ListArgs) -> Result<()> {
     let show_state = table_shows_state(scope);
     println!("Profile: {}\n", storage.profile());
     print_table_header(show_state);
-    for inst in &instances {
-        print_table_row(inst, show_state);
+    let listed: Vec<&Instance> = instances.iter().collect();
+    for (inst, depth) in nest_children(&listed) {
+        print_table_row(inst, depth, show_state);
     }
     println!("\nTotal: {} sessions", instances.len());
 
@@ -336,8 +364,8 @@ async fn run_all_profiles(json: bool, scope: SessionScope) -> Result<()> {
 
                 println!("\n═══ Profile: {} ═══\n", profile_name);
                 print_table_header(show_state);
-                for inst in &instances {
-                    print_table_row(inst, show_state);
+                for (inst, depth) in nest_children(&instances) {
+                    print_table_row(inst, depth, show_state);
                 }
                 println!("({} sessions)", instances.len());
                 total_sessions += instances.len();
@@ -360,67 +388,177 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_tag_covers_the_three_states() {
-        let live = Instance::new("live", "/repo");
-        assert_eq!(state_tag(&live), "live");
+    fn nest_children_lists_each_child_under_its_listed_parent() {
+        let row = |title: &str, parent: Option<&str>| {
+            let mut inst = Instance::new(title, "/repo");
+            inst.parent_session_id = parent.map(str::to_string);
+            inst
+        };
+        let root = row("root", None);
+        let child = row("child", Some(&root.id));
+        let grandchild = row("grandchild", Some(&child.id));
+        let orphan = row("orphan", Some("not-listed"));
+        let other = row("other", None);
+        let mut loop_a = row("loop-a", None);
+        let loop_b = row("loop-b", Some(&loop_a.id));
+        loop_a.parent_session_id = Some(loop_b.id.clone());
 
-        let mut archived = Instance::new("archived", "/repo");
-        archived.archive();
-        assert_eq!(state_tag(&archived), "archived");
+        let listed = [
+            &grandchild,
+            &root,
+            &orphan,
+            &child,
+            &other,
+            &loop_a,
+            &loop_b,
+        ];
+        let titles: Vec<String> = nest_children(&listed)
+            .into_iter()
+            .map(|(inst, depth)| table_title(inst, depth))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "root",
+                "└ child",
+                "  └ grandchild",
+                "orphan",
+                "other",
+                "loop-a",
+                "└ loop-b",
+            ]
+        );
 
-        let mut trashed = Instance::new("trashed", "/repo");
-        trashed.trash();
-        assert_eq!(state_tag(&trashed), "trashed");
+        assert_eq!(
+            session_json(&child, "p").parent_session_id.as_deref(),
+            Some(root.id.as_str())
+        );
     }
 
-    /// #3350: the whole point of the JSON change. A consumer keying on
-    /// state needs the `state` string AND the timestamp to distinguish
-    /// a trashed session from a genuinely failed one without a second
-    /// `aoe session list-trash` shellout.
     #[test]
-    fn session_json_exposes_state_and_trashed_at_for_a_trashed_row() {
-        let mut inst = Instance::new("z", "/repo");
-        inst.trash();
-        let json = session_json(&inst, "p");
-        assert_eq!(json.state, "trashed");
-        assert!(json.trashed_at.is_some());
-        assert!(json.archived_at.is_none());
-    }
-
-    /// Companion for the follow-up comment on #3350: archived sessions
-    /// need the same treatment. The two states are semantically distinct
-    /// and both must be observable from a single `aoe list --json` call.
-    #[test]
-    fn session_json_exposes_state_and_archived_at_for_an_archived_row() {
-        let mut inst = Instance::new("z", "/repo");
-        inst.archive();
-        let json = session_json(&inst, "p");
-        assert_eq!(json.state, "archived");
-        assert!(json.archived_at.is_some());
-        assert!(json.trashed_at.is_none());
-    }
-
-    /// The default `state = "live"` and both timestamp fields being
-    /// `None` must not serialize any of the state-tracking keys as
-    /// `null`: consumers depending on `serde_if_none` semantics see no
-    /// difference from the pre-#3350 output. The `state` field is a
-    /// small addition and always serialized, so a v1.14.1 consumer that
-    /// parses JSON strictly will see one new key.
-    #[test]
-    fn session_json_omits_absent_timestamps_and_keeps_state_alive() {
-        let inst = Instance::new("z", "/repo");
-        let json = session_json(&inst, "p");
+    fn session_json_reports_state_and_only_the_timestamps_that_apply() {
+        let plain = Instance::new("z", "/repo");
+        assert_eq!(state_tag(&plain), "live");
+        let json = session_json(&plain, "p");
         assert_eq!(json.state, "live");
         let serialized = serde_json::to_string(&json).unwrap();
         assert!(!serialized.contains("trashed_at"));
         assert!(!serialized.contains("archived_at"));
         assert!(serialized.contains("\"state\":\"live\""));
+
+        let mut archived = Instance::new("z", "/repo");
+        archived.archive();
+        assert_eq!(state_tag(&archived), "archived");
+        let json = session_json(&archived, "p");
+        assert_eq!(json.state, "archived");
+        assert!(json.archived_at.is_some());
+        assert!(json.trashed_at.is_none());
+
+        let mut trashed = Instance::new("z", "/repo");
+        trashed.trash();
+        assert_eq!(state_tag(&trashed), "trashed");
+        let json = session_json(&trashed, "p");
+        assert_eq!(json.state, "trashed");
+        assert!(json.trashed_at.is_some());
+        assert!(json.archived_at.is_none());
     }
 
-    /// Backward-compat: `aoe list` (no `--state`) shows what it always
-    /// showed, i.e. every persisted session. Guards against a future
-    /// well-meaning refactor flipping the default to `live` and quietly
-    /// dropping trashed rows for anyone scripted against today's output.
+    #[test]
+    fn session_json_mirrors_the_api_snooze_and_pin_keys() {
+        let now = chrono::Utc::now();
+        let future = now + chrono::Duration::minutes(15);
+        let past = now - chrono::Duration::minutes(15);
+        let row = |f: &dyn Fn(&mut Instance)| {
+            let mut inst = Instance::new("z", "/repo");
+            f(&mut inst);
+            inst
+        };
+        let check = |label: &str, f: &dyn Fn(&mut Instance), snooze: bool, pin: bool, state| {
+            let value = serde_json::to_value(session_json(&row(f), "p")).unwrap();
+            let seen = (
+                value.get("snoozed_until").is_some(),
+                value.get("pinned_at").is_some(),
+                value["state"].as_str(),
+            );
+            assert_eq!(seen, (snooze, pin, Some(state)), "{label}: {value}");
+        };
+
+        check("plain row", &|_| {}, false, false, "live");
+        check(
+            "active snooze",
+            &|i| i.snoozed_until = Some(future),
+            true,
+            false,
+            "live",
+        );
+        check(
+            "expired snooze",
+            &|i| i.snoozed_until = Some(past),
+            false,
+            false,
+            "live",
+        );
+        check("pinned", &|i| i.pinned_at = Some(now), false, true, "live");
+        check(
+            "snoozed and archived",
+            &|i| {
+                i.archived_at = Some(now);
+                i.snoozed_until = Some(future);
+            },
+            true,
+            false,
+            "archived",
+        );
+        check(
+            "pinned and snoozed",
+            &|i| {
+                i.pinned_at = Some(now);
+                i.snoozed_until = Some(future);
+            },
+            true,
+            true,
+            "live",
+        );
+        check(
+            "trashed and snoozed",
+            &|i| {
+                i.snooze(30);
+                i.trash();
+            },
+            true,
+            false,
+            "trashed",
+        );
+        check(
+            "trashed and pinned",
+            &|i| {
+                i.pin();
+                i.trash();
+            },
+            false,
+            true,
+            "trashed",
+        );
+        check(
+            "pinned and archived",
+            &|i| {
+                i.archived_at = Some(now);
+                i.pinned_at = Some(now);
+            },
+            false,
+            true,
+            "archived",
+        );
+
+        let active =
+            serde_json::to_value(session_json(&row(&|i| i.snoozed_until = Some(future)), "p"))
+                .unwrap();
+        assert_eq!(
+            active["snoozed_until"],
+            serde_json::to_value(future).unwrap()
+        );
+    }
+
     #[test]
     fn default_state_is_all_for_backward_compat() {
         let default: SessionScope = StateFilter::All.into();
@@ -436,6 +574,52 @@ mod tests {
                 SessionScope::matches(Some(default), inst),
                 "default state=all must list every session"
             );
+        }
+    }
+
+    mod profile_guard {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+        use serial_test::serial;
+
+        fn dispatch_argv(argv: &[&str]) -> (String, super::super::ListArgs) {
+            let cli = Cli::try_parse_from(argv).expect("argv parses");
+            let profile = cli.profile.unwrap_or_default();
+            match cli.command {
+                Some(Commands::List(args)) => (profile, args),
+                _ => panic!("expected a list invocation"),
+            }
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn list_all_ignores_an_unknown_profile() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let profiles = crate::session::get_app_dir().unwrap().join("profiles");
+            std::fs::create_dir_all(profiles.join("real")).unwrap();
+
+            let (profile, args) =
+                dispatch_argv(&["aoe", "list", "--all", "--json", "-p", "ghost-profile"]);
+            super::super::run(&profile, args)
+                .await
+                .expect("`list --all` never consults --profile");
+            assert!(!profiles.join("ghost-profile").exists());
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn list_single_profile_refuses_an_unknown_profile() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let profiles = crate::session::get_app_dir().unwrap().join("profiles");
+            std::fs::create_dir_all(profiles.join("real")).unwrap();
+
+            let (profile, args) = dispatch_argv(&["aoe", "list", "--json", "-p", "ghost-profile"]);
+            let msg = super::super::run(&profile, args)
+                .await
+                .expect_err("unknown profile must refuse `list`")
+                .to_string();
+            assert!(msg.contains("does not exist"), "got: {msg}");
+            assert!(!profiles.join("ghost-profile").exists());
         }
     }
 }

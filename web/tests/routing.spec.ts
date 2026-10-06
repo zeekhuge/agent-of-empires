@@ -1,4 +1,21 @@
 import { test, expect } from "./helpers/mockedTest";
+import { sessionResponse } from "./helpers/sessions";
+
+function makeSession(id: string, projectPath = `/tmp/${id}`) {
+  return sessionResponse({
+    id,
+    project_path: projectPath,
+    group_path: "/tmp",
+    status: "Running",
+    has_managed_worktree: false,
+    cleanup_defaults: {},
+    remote_owner: null,
+    notify_on_waiting: null,
+    notify_on_idle: null,
+    notify_on_error: null,
+    claude_fullscreen: false,
+  });
+}
 
 const NEW_SESSION_PANE_NAME = /New session Pick a project, then launch a new session/i;
 
@@ -41,83 +58,55 @@ test.describe("URL routing", () => {
   });
 
   test("'/session/<id>' holds the loading shell while the sessions list is still in flight", async ({ page }) => {
-    // Hold the sessions list open for 1s before responding so the
-    // App.tsx render gate added for #1351 (the `!sessionsLoaded`
-    // branch) executes for long enough to be observable. Without the
-    // gate the dashboard fallback would render immediately and the
-    // dark-shell assertion below would fail. After the response lands
-    // the dashboard fallback takes over because the response carries
-    // no matching session.
-    await page.route("**/api/sessions", async (r) => {
-      if (r.request().method() === "POST") return r.fulfill({ status: 400 });
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      await r.fulfill({
-        json: { sessions: [], workspace_ordering: [] },
-      });
+    let releaseSessions!: () => void;
+    const sessionsPending = new Promise<void>((resolve) => {
+      releaseSessions = resolve;
+    });
+    let requested = false;
+    await page.route("**/api/sessions", async (route) => {
+      if (route.request().method() === "POST") return route.fulfill({ status: 400 });
+      requested = true;
+      await sessionsPending;
+      await route.fulfill({ json: { sessions: [], workspace_ordering: [] } });
     });
 
-    await page.goto("/session/loading-window");
-    // The minimal pre-auth shell is just a dark <div> with no text or
-    // role-bearing children, so the assertion negates the dashboard
-    // CTA which is what would otherwise render in this window.
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
-    // After the stubbed response lands the dashboard fallback takes
-    // over, since the response carries no matching session.
+    try {
+      await page.goto("/session/loading-window");
+      await expect.poll(() => requested).toBe(true);
+      // The shell must have passed the separate /about gate before this negative assertion.
+      await expect(page.locator("header")).toBeVisible();
+      await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
+    } finally {
+      releaseSessions();
+    }
     await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
     await expect(page).toHaveURL("/session/loading-window");
   });
 
   test("refresh on /session/<id> for a known session keeps the user on that session", async ({ page }) => {
-    // Stub the sessions list with a single known session, then visit
-    // /session/<id>, reload, and assert the dashboard fallback never
-    // shows. This pins #1351: before the fix the dashboard would flash
-    // on every refresh during the brief window where `useSessions` had
-    // not yet resolved its first fetch.
+    // The known session must resolve to its terminal on both navigations.
     await page.route("**/api/sessions", (r) => {
       if (r.request().method() === "POST") return r.fulfill({ status: 400 });
       return r.fulfill({
         json: {
-          sessions: [
-            {
-              id: "known-session",
-              title: "known-session",
-              project_path: "/tmp/known",
-              group_path: "/tmp",
-              tool: "claude",
-              status: "Running",
-              yolo_mode: false,
-              created_at: new Date().toISOString(),
-              last_accessed_at: null,
-              idle_entered_at: null,
-              last_error: null,
-              branch: null,
-              main_repo_path: null,
-              is_sandboxed: false,
-              has_managed_worktree: false,
-              has_terminal: true,
-              profile: "default",
-              cleanup_defaults: {},
-              remote_owner: null,
-              notify_on_waiting: null,
-              notify_on_idle: null,
-              notify_on_error: null,
-              claude_fullscreen: false,
-              workspace_repos: [],
-            },
-          ],
+          sessions: [makeSession("known-session", "/tmp/known")],
           workspace_ordering: [],
         },
       });
     });
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     await page.route("**/api/sessions/*/terminal", (r) => r.fulfill({ status: 200, body: "" }));
-    await page.routeWebSocket(/\/sessions\/.*\/(ws|acp-ws)$/, () => {});
+    await page.routeWebSocket(/\/sessions\/.*\/(?:live-ws|ws|acp-ws)(?:\?.*)?$/, () => {});
 
     await page.goto("/session/known-session");
+    await expect(page.locator('[data-term="agent"] [data-live-terminal]')).toBeVisible();
+    await expect(page.locator('[data-term="agent"] textarea')).toHaveCount(1);
     await expect(page).toHaveURL("/session/known-session");
     await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
 
     await page.reload();
+    await expect(page.locator('[data-term="agent"] [data-live-terminal]')).toBeVisible();
+    await expect(page.locator('[data-term="agent"] textarea')).toHaveCount(1);
     await expect(page).toHaveURL("/session/known-session");
     await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
   });
@@ -140,39 +129,10 @@ test.describe("URL routing", () => {
 
 const LAST_SESSION_KEY = "aoe-last-session-id";
 
-function makeSession(id: string) {
-  return {
-    id,
-    title: id,
-    project_path: `/tmp/${id}`,
-    group_path: "/tmp",
-    tool: "claude",
-    status: "Running",
-    yolo_mode: false,
-    created_at: new Date().toISOString(),
-    last_accessed_at: null,
-    idle_entered_at: null,
-    last_error: null,
-    branch: null,
-    main_repo_path: null,
-    is_sandboxed: false,
-    has_managed_worktree: false,
-    has_terminal: true,
-    profile: "default",
-    cleanup_defaults: {},
-    remote_owner: null,
-    notify_on_waiting: null,
-    notify_on_idle: null,
-    notify_on_error: null,
-    claude_fullscreen: false,
-    workspace_repos: [],
-  };
-}
-
 async function stubSessions(page: import("@playwright/test").Page, ids: string[]) {
   await page.route("**/api/sessions", (r) => {
     if (r.request().method() === "POST") return r.fulfill({ status: 400 });
-    return r.fulfill({ json: { sessions: ids.map(makeSession), workspace_ordering: [] } });
+    return r.fulfill({ json: { sessions: ids.map((id) => makeSession(id)), workspace_ordering: [] } });
   });
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await page.route("**/api/sessions/*/terminal", (r) => r.fulfill({ status: 200, body: "" }));

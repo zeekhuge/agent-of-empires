@@ -1,9 +1,4 @@
 //! Shared session stop logic.
-//!
-//! Stopping a session kills its tmux pane and, for sandboxed sessions, stops
-//! (but does not remove) the Docker container so it can be restarted on
-//! re-attach. `container.stop()` can block for up to the Docker stop grace
-//! period (~10s), so the TUI runs this off the UI thread via `StopPoller`.
 
 use crate::session::Instance;
 
@@ -82,6 +77,7 @@ mod tests {
 
     #[test]
     fn test_stop_result_preserves_session_id() {
+        let _app_guard = crate::session::test_support::isolate_app_dir();
         let instance = create_test_instance();
         let custom_id = "custom-session-id-123".to_string();
         let request = StopRequest {

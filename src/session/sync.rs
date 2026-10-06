@@ -22,10 +22,7 @@ use crate::file_watch::FileWatchService;
 use crate::session::capture::validated_session_id;
 use crate::session::poller::{SessionIdGuard, SessionIdObservation};
 use crate::session::storage::Storage;
-use crate::session::{
-    persist_omp_session_to_storage, persist_session_to_storage, Instance, ResumeIntent, SidWrite,
-    Status,
-};
+use crate::session::{persist_session_to_storage, Instance, ResumeIntent, SidWrite, Status};
 
 /// Per-tick result of [`drain_and_persist_session_ids`]. Lists touched
 /// instance IDs grouped by the persistence outcome so a caller holding an
@@ -33,8 +30,9 @@ use crate::session::{
 /// each affected entry from the slice.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SessionIdSyncOutcome {
-    /// Instances whose `agent_session_id` was updated to a poller-observed
-    /// value (CAS-Applied; `resume_probe_failed_sid` is also reset).
+    /// Instances whose poller observation durably changed the conversation,
+    /// confirmed an OMP pin, or stored a Pi transcript path. Sid updates also
+    /// reset `resume_probe_failed_sid`.
     pub(crate) applied: Vec<String>,
     /// Instances whose in-memory state was reloaded from disk after a
     /// CAS-Skipped persist (peer wrote a different sid first).
@@ -55,15 +53,15 @@ impl SessionIdSyncOutcome {
 struct Update {
     id: String,
     sid: String,
-    expected_prior: Option<String>,
+    expected_prior: crate::session::instance::ConversationState,
     profile: String,
-    guard: SessionIdGuard,
     observation: SessionIdObservation,
+    confirms_omp_pin: bool,
 }
 
 struct Rollback {
     id: String,
-    disk_sid: Option<String>,
+    conversation: crate::session::instance::ConversationState,
     disk_failed_sid: Option<String>,
     disk_omp_capture_generation: Option<String>,
 }
@@ -93,18 +91,21 @@ fn drain_and_persist_session_ids_inner(
 ) -> SessionIdSyncOutcome {
     let mut updates: Vec<Update> = Vec::with_capacity(instances.len());
     let mut filtered_ids: HashSet<String> = HashSet::with_capacity(instances.len());
+    let mut already_current: Vec<(String, SessionIdObservation)> = Vec::new();
 
-    // Frozen pre-update ownership snapshot. Collision checks must read this,
-    // never a map mutated mid-loop: with two pollers that transiently cross
-    // streams (A reports B's id while B reports A's), a dynamic map would
-    // accept or reject by slice iteration order. The snapshot rejects every
-    // cross-claim deterministically (see #2708).
-    let mut sid_owners: HashMap<String, String> = HashMap::with_capacity(instances.len());
+    let mut sid_owners: HashMap<
+        &str,
+        Vec<(&str, Option<crate::session::instance::ConversationKey<'_>>)>,
+    > = HashMap::with_capacity(instances.len());
     for inst in instances.iter() {
         if let Some(sid) = inst.agent_session_id.as_deref() {
-            sid_owners
-                .entry(sid.to_string())
-                .or_insert_with(|| inst.id.clone());
+            sid_owners.entry(sid).or_default().push((
+                inst.id.as_str(),
+                inst.agent_session_binding
+                    .as_ref()
+                    .filter(|binding| binding.session_id == sid)
+                    .and_then(crate::session::ConversationBinding::key),
+            ));
         }
     }
     for inst in instances.iter() {
@@ -117,6 +118,12 @@ fn drain_and_persist_session_ids_inner(
             filtered_ids.insert(inst.id.clone());
             continue;
         };
+        if observation.execution != inst.active_execution {
+            acknowledge_poller_observation(inst, &observation);
+            filtered_ids.insert(inst.id.clone());
+            continue;
+        }
+        let confirms_omp_pin = observation.confirms_omp_pin(&inst.resume_intent);
         // Unguarded and legacy filesystem scans from a stopped session can
         // belong to a peer sharing the cwd. A generation-typed OMP result is
         // bound to the exact old pane and must remain eligible for the
@@ -135,10 +142,9 @@ fn drain_and_persist_session_ids_inner(
             filtered_ids.insert(inst.id.clone());
             continue;
         }
-        // An explicit set-session-id pin is authoritative until the session
-        // itself launches (which promotes Use -> Default). While pinned, the
-        // poller must not overwrite it, even with an unowned fresher jsonl the
-        // collision guard below would otherwise wave through (#2708 invariant 1).
+        // While an explicit set-session-id pin is armed, the poller must not
+        // overwrite it with an unowned fresher jsonl that the collision guard
+        // below would otherwise wave through (#2708 invariant 1).
         if let ResumeIntent::Use(pinned) = &inst.resume_intent {
             if sid != *pinned {
                 tracing::debug!(
@@ -153,64 +159,100 @@ fn drain_and_persist_session_ids_inner(
                 continue;
             }
         }
-        // Never adopt an id another instance already owns: that is the
-        // same-cwd cross-assignment drift itself (#2708 symptom 1).
-        if let Some(owner) = sid_owners.get(sid.as_str()) {
-            if owner != &inst.id {
-                tracing::warn!(
+        // A guarded pin confirmation does not claim a new sid. Its disk CAS
+        // verifies that this row already owns it, so stale in-memory ownership
+        // and capture exclusions must not mask the launch confirmation.
+        if !confirms_omp_pin {
+            // Never adopt an id another instance already owns: that is the
+            // same-cwd cross-assignment drift itself (#2708 symptom 1).
+            if sid_owners.get(sid.as_str()).is_some_and(|owners| {
+                owners.iter().any(|(owner, key)| {
+                    *owner != inst.id.as_str()
+                        && match (*key, observation.conversation_key()) {
+                            (Some(peer), Some(captured)) => peer == captured,
+                            _ => true,
+                        }
+                })
+            }) {
+                acknowledge_poller_observation(inst, &observation);
+                filtered_ids.insert(inst.id.clone());
+                continue;
+            }
+            if inst.is_capture_excluded(&sid, observation.source.as_ref()) {
+                tracing::debug!(
                     target: "session.sync",
                     instance = %inst.id,
                     sid = %sid,
-                    owner = %owner,
-                    "Ignoring poller-reported sid already owned by another instance",
+                    "Ignoring poller-reported sid: in retroactive_capture_excludes",
                 );
                 acknowledge_poller_observation(inst, &observation);
                 filtered_ids.insert(inst.id.clone());
                 continue;
             }
         }
-        if inst.retroactive_capture_excludes.contains(&sid) {
-            tracing::debug!(
-                target: "session.sync",
-                instance = %inst.id,
-                sid = %sid,
-                "Ignoring poller-reported sid: in retroactive_capture_excludes",
-            );
-            acknowledge_poller_observation(inst, &observation);
-            filtered_ids.insert(inst.id.clone());
-            continue;
-        }
-        if inst.agent_session_id.as_deref() == Some(sid.as_str()) {
-            acknowledge_poller_observation(inst, &observation);
+        let same_binding = match (
+            observation.source.as_ref(),
+            inst.agent_session_binding.as_ref(),
+        ) {
+            (Some(source), Some(binding)) => {
+                binding.session_id == sid
+                    && binding.execution.as_ref() == Some(source)
+                    && binding.transcript_path == observation.transcript_path
+                    && binding.provenance == crate::session::ConversationProvenance::Observed
+            }
+            (None, binding) => binding.is_none_or(|binding| binding.execution.is_none()),
+            _ => false,
+        };
+        if inst.agent_session_id.as_deref() == Some(sid.as_str())
+            && same_binding
+            && !confirms_omp_pin
+        {
+            // The pane published the id this row already holds, so there is no sid to write.
+            already_current.push((inst.id.clone(), observation));
             continue;
         }
         updates.push(Update {
             id: inst.id.clone(),
             sid,
-            expected_prior: inst.agent_session_id.clone(),
+            expected_prior: inst.conversation_state(),
             profile: inst.source_profile.clone(),
-            guard: observation.guard.clone(),
             observation,
+            confirms_omp_pin,
         });
     }
 
-    // Reject, don't arbitrate: if two same-cwd peers both claim the same
-    // currently-unowned sid in one tick (neither is in the frozen snapshot, so
-    // the collision guard passed both), picking a winner by iteration order is
-    // silent misassignment. Drop every claimant and defer; the next tick sees
-    // the real owner's anchor advance and the collision guard resolves it (#2708).
-    let mut sid_claim_counts: HashMap<String, usize> = HashMap::with_capacity(updates.len());
+    drop(sid_owners);
+    let mut claims = HashMap::new();
+    let mut raw_claims = HashMap::new();
+    let mut unknown_claims = HashSet::new();
     for update in &updates {
-        *sid_claim_counts.entry(update.sid.clone()).or_insert(0) += 1;
+        if update.confirms_omp_pin {
+            continue;
+        }
+        let key = update.observation.conversation_key();
+        *claims.entry((update.sid.as_str(), key)).or_insert(0usize) += 1;
+        *raw_claims.entry(update.sid.as_str()).or_insert(0usize) += 1;
+        if key.is_none() {
+            unknown_claims.insert(update.sid.as_str());
+        }
     }
+    let collisions: HashSet<String> = updates
+        .iter()
+        .filter(|update| {
+            !update.confirms_omp_pin
+                && (claims
+                    .get(&(update.sid.as_str(), update.observation.conversation_key()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                    || (unknown_claims.contains(update.sid.as_str())
+                        && raw_claims.get(update.sid.as_str()).copied().unwrap_or(0) > 1))
+        })
+        .map(|update| update.id.clone())
+        .collect();
+    drop((claims, raw_claims, unknown_claims));
     updates.retain(|update| {
-        if sid_claim_counts.get(&update.sid).copied().unwrap_or(0) > 1 {
-            tracing::warn!(
-                target: "session.sync",
-                instance = %update.id,
-                sid = %update.sid,
-                "Ignoring poller-reported sid claimed by multiple instances this tick",
-            );
+        if collisions.contains(&update.id) {
             acknowledge_poller_observation_for(instances, &update.id, &update.observation);
             filtered_ids.insert(update.id.clone());
             false
@@ -219,16 +261,40 @@ fn drain_and_persist_session_ids_inner(
         }
     });
 
-    if updates.is_empty() && filtered_ids.is_empty() {
-        return SessionIdSyncOutcome::default();
+    let mut path_only_applied = Vec::new();
+    for (id, observation) in &already_current {
+        if let Some(inst) = instances.iter_mut().find(|i| i.id == *id) {
+            let observed_path = match &observation.guard {
+                SessionIdGuard::InstanceSidecar {
+                    transcript: Some(path),
+                } => Some(path.as_str()),
+                _ => None,
+            };
+            let path_changed =
+                observed_path.is_some_and(|path| inst.pi_session_path.as_deref() != Some(path));
+            // An unacknowledged path whose write failed is retried on the next drain.
+            if inst.persist_observed_pi_transcript(observation) {
+                if path_changed && inst.pi_session_path.as_deref() == observed_path {
+                    path_only_applied.push(id.clone());
+                }
+                acknowledge_poller_observation(inst, observation);
+            }
+        }
     }
 
-    let mut to_apply: Vec<(String, String)> = Vec::with_capacity(updates.len());
+    if updates.is_empty() && filtered_ids.is_empty() {
+        return SessionIdSyncOutcome {
+            applied: path_only_applied,
+            ..SessionIdSyncOutcome::default()
+        };
+    }
+
+    let mut to_apply: Vec<&Update> = Vec::with_capacity(updates.len());
     let mut to_rollback: Vec<Rollback> = Vec::with_capacity(updates.len());
 
     let mut capture_generations: Vec<(String, u64)> = Vec::with_capacity(updates.len());
     for update in &updates {
-        let ownership: anyhow::Result<_> = if lifecycle_already_locked {
+        let ownership: anyhow::Result<_> = if lifecycle_already_locked || update.confirms_omp_pin {
             Ok(None)
         } else {
             (|| {
@@ -261,31 +327,13 @@ fn drain_and_persist_session_ids_inner(
                 );
                 SidWrite::Failed
             }
-            Ok(_) => match &update.guard {
-                SessionIdGuard::Unguarded => persist_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    file_watch,
-                ),
-                SessionIdGuard::OmpLegacy => persist_omp_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    None,
-                    file_watch,
-                ),
-                SessionIdGuard::OmpGeneration(generation) => persist_omp_session_to_storage(
-                    &update.profile,
-                    &update.id,
-                    &update.sid,
-                    update.expected_prior.as_deref(),
-                    Some(generation),
-                    file_watch,
-                ),
-            },
+            Ok(_) => persist_session_to_storage(
+                &update.profile,
+                &update.id,
+                &update.observation,
+                &update.expected_prior,
+                file_watch,
+            ),
         };
         if let Ok(Some((storage, _lifecycle_lock, generation))) = ownership {
             let released = storage.update(|instances, _groups| {
@@ -321,20 +369,37 @@ fn drain_and_persist_session_ids_inner(
             }
         }
         match outcome {
+            // Acknowledged once its transcript path is stored, in the loop below.
             SidWrite::Applied => {
-                acknowledge_poller_observation_for(instances, &update.id, &update.observation);
-                to_apply.push((update.id.clone(), update.sid.clone()));
+                to_apply.push(update);
             }
-            SidWrite::Skipped => {
-                request_poller_retry(instances, &update.id);
-                if let Some(rb) = reload_skipped_from_disk(&update.profile, &update.id, file_watch)
+            SidWrite::Skipped | SidWrite::PinnedForeign => {
+                if let Some(mut rb) =
+                    reload_skipped_from_disk(&update.profile, &update.id, file_watch)
                 {
-                    if rb.disk_sid.as_deref() == Some(update.sid.as_str()) {
-                        acknowledge_poller_observation_for(
-                            instances,
-                            &update.id,
-                            &update.observation,
-                        );
+                    if !update.confirms_omp_pin
+                        && rb.conversation.session_id.as_deref() == Some(update.sid.as_str())
+                    {
+                        // A matching disk sid may still belong to a different execution.
+                        if let Some(inst) = instances.iter_mut().find(|i| i.id == update.id) {
+                            if inst.persist_observed_pi_transcript(&update.observation) {
+                                if matches!(
+                                    &update.observation.guard,
+                                    SessionIdGuard::InstanceSidecar {
+                                        transcript: Some(_)
+                                    }
+                                ) {
+                                    if let Some(current) = reload_skipped_from_disk(
+                                        &update.profile,
+                                        &update.id,
+                                        file_watch,
+                                    ) {
+                                        rb = current;
+                                    }
+                                }
+                                acknowledge_poller_observation(inst, &update.observation);
+                            }
+                        }
                     }
                     to_rollback.push(rb);
                 } else {
@@ -358,15 +423,31 @@ fn drain_and_persist_session_ids_inner(
         }
     }
 
-    for (id, sid) in &to_apply {
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == *id) {
-            inst.agent_session_id = Some(sid.clone());
-            inst.resume_probe_failed_sid = None;
+    for update in &to_apply {
+        if let Some(inst) = instances.iter_mut().find(|i| i.id == update.id) {
+            inst.apply_conversation_observation(&update.observation);
+            let confirms_omp_pin = &update.confirms_omp_pin;
+            if *confirms_omp_pin {
+                inst.resume_intent = ResumeIntent::Default;
+                inst.resume_binding = None;
+            } else {
+                inst.resume_probe_failed_sid = None;
+            }
+            // The conversation CAS also stores the path when both fields name the same file.
+            let path_committed_with_sid = matches!(
+                &update.observation.guard,
+                SessionIdGuard::InstanceSidecar {
+                    transcript: Some(path)
+                } if update.observation.pi_session_path.as_deref() == Some(path.as_str())
+            );
+            if path_committed_with_sid || inst.persist_observed_pi_transcript(&update.observation) {
+                acknowledge_poller_observation(inst, &update.observation);
+            }
         }
     }
     for rb in &to_rollback {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == rb.id) {
-            inst.agent_session_id = rb.disk_sid.clone();
+            inst.adopt_conversation_state(rb.conversation.clone());
             inst.resume_probe_failed_sid = rb.disk_failed_sid.clone();
             inst.omp_capture_generation = rb.disk_omp_capture_generation.clone();
         }
@@ -375,7 +456,10 @@ fn drain_and_persist_session_ids_inner(
     publish_tmux_env(instances, &to_apply, &to_rollback, &filtered_ids);
 
     SessionIdSyncOutcome {
-        applied: to_apply.into_iter().map(|(id, _)| id).collect(),
+        applied: path_only_applied
+            .into_iter()
+            .chain(to_apply.into_iter().map(|update| update.id.clone()))
+            .collect(),
         rolled_back: to_rollback.into_iter().map(|r| r.id).collect(),
         filtered: filtered_ids.into_iter().collect(),
     }
@@ -424,6 +508,16 @@ pub(crate) fn capture_launched_session_id_blocking(
     timeout: Duration,
     notify: bool,
 ) {
+    capture_launched_session_id_with_wait(inst, file_watch, timeout, notify, std::thread::sleep);
+}
+
+fn capture_launched_session_id_with_wait(
+    inst: &mut Instance,
+    file_watch: &Arc<FileWatchService>,
+    timeout: Duration,
+    notify: bool,
+    mut wait: impl FnMut(Duration),
+) {
     if inst.session_id_poller.is_none() {
         return;
     }
@@ -452,7 +546,7 @@ pub(crate) fn capture_launched_session_id_blocking(
             );
             notified = true;
         }
-        std::thread::sleep(CLI_CAPTURE_POLL_INTERVAL);
+        wait(CLI_CAPTURE_POLL_INTERVAL);
     }
 
     // Stop joins the producer and performs its final poll before this last
@@ -554,7 +648,7 @@ fn reload_skipped_from_disk(
     let disk_inst = disk_insts.iter().find(|i| i.id == id)?;
     Some(Rollback {
         id: id.to_string(),
-        disk_sid: disk_inst.agent_session_id.clone(),
+        conversation: disk_inst.conversation_state(),
         disk_failed_sid: disk_inst.resume_probe_failed_sid.clone(),
         disk_omp_capture_generation: disk_inst.omp_capture_generation.clone(),
     })
@@ -562,7 +656,7 @@ fn reload_skipped_from_disk(
 
 fn publish_tmux_env(
     instances: &[Instance],
-    to_apply: &[(String, String)],
+    to_apply: &[&Update],
     to_rollback: &[Rollback],
     filtered_ids: &HashSet<String>,
 ) {
@@ -572,7 +666,7 @@ fn publish_tmux_env(
 
     let touched_ids = to_apply
         .iter()
-        .map(|(id, _)| id.as_str())
+        .map(|update| update.id.as_str())
         .chain(to_rollback.iter().map(|r| r.id.as_str()))
         .chain(filtered_ids.iter().map(|s| s.as_str()));
 
@@ -625,7 +719,6 @@ fn publish_tmux_env(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,10 +732,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::{tempdir, TempDir};
 
-    /// Points `HOME` (and, on Linux/macOS, `XDG_CONFIG_HOME`) at `temp`
-    /// for the current test body. See [`crate::session::test_support`]:
-    /// the snapshot/restore is `EnvGuard`'s, so a non-UTF-8 prior value
-    /// round-trips instead of being dropped (#2751).
+    // Points `HOME` (and, on Linux/macOS, `XDG_CONFIG_HOME`) at `temp` for the current test body.
     fn storage_home_guard(temp: &TempDir) -> EnvGuard {
         let pairs: Vec<(&'static str, PathBuf)> = vec![
             ("HOME", temp.path().to_path_buf()),
@@ -685,7 +775,16 @@ mod tests {
 
     fn attach_poller_with_omp_update(inst: &mut Instance, sid: &str, generation: &str) {
         let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
-        poller.inject_test_omp_update(&inst.id, sid, generation);
+        let mut observation = crate::session::poller::SessionIdObservation::omp(
+            sid.to_owned(),
+            generation.to_owned(),
+        );
+        observation.execution = inst.active_execution.clone();
+        observation.source = inst
+            .active_execution
+            .as_ref()
+            .map(|active| active.binding.clone());
+        poller.inject_test_observation(&inst.id, observation);
         inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
     }
 
@@ -693,6 +792,159 @@ mod tests {
         let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
         poller.inject_test_omp_legacy_update(&inst.id, sid);
         inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
+    }
+
+    fn pinned_omp_instance(profile: &str, sid: &str, generation: &str) -> Instance {
+        let mut inst = Instance::new("omp-pin-title", "/tmp/x");
+        inst.source_profile = profile.to_string();
+        inst.tool = "omp".to_string();
+        inst.agent_session_id = Some(sid.to_string());
+        inst.resume_intent = ResumeIntent::Use(sid.to_string());
+        inst.omp_capture_generation = Some(generation.to_string());
+        let execution = crate::session::ExecutionBinding {
+            agent: "omp".into(),
+            stores: vec!["/native-omp-store".into()],
+            configuration: Vec::new(),
+            exported_default_store: false,
+            cwd: "/tmp/x".into(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+        };
+        let binding = crate::session::ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(execution.clone()),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        inst.agent_session_binding = Some(binding.clone());
+        inst.resume_binding = Some(crate::session::ConversationBinding {
+            provenance: crate::session::ConversationProvenance::Asserted,
+            ..binding
+        });
+        inst.active_execution = Some(crate::session::instance::ActiveExecution {
+            launch_id: uuid::Uuid::new_v4().to_string(),
+            binding: execution,
+            capture: None,
+            container: None,
+        });
+        inst
+    }
+
+    #[test]
+    #[serial]
+    fn exact_omp_generation_confirmation_consumes_pin_idempotently() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+        let profile = "sync-omp-pin-exact";
+        let sid = "019342ab-1234-7def-8901-abcdef012340";
+        let generation = "launch-exact";
+        let mut inst = pinned_omp_instance(profile, sid, generation);
+        seed_instance_on_disk(profile, &inst);
+        attach_poller_with_omp_update(&mut inst, sid, generation);
+
+        let file_watch = FileWatchService::noop();
+        let mut instances = vec![inst];
+        let outcome = drain_and_persist_session_ids(&mut instances, &file_watch);
+
+        assert_eq!(outcome.applied, vec![instances[0].id.clone()]);
+        assert_eq!(instances[0].resume_intent, ResumeIntent::Default);
+        let disk = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert_eq!(disk[0].resume_intent, ResumeIntent::Default);
+        let acknowledged = drain_and_persist_session_ids(&mut instances, &file_watch);
+        assert!(!acknowledged.touched());
+
+        attach_poller_with_omp_update(&mut instances[0], sid, generation);
+        let repeated = drain_and_persist_session_ids(&mut instances, &file_watch);
+        assert!(!repeated.touched());
+        let disk = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert_eq!(disk[0].resume_intent, ResumeIntent::Default);
+    }
+
+    #[test]
+    #[serial]
+    fn omp_pin_requires_binding_and_current_typed_generation() {
+        let sid = "019342ab-1234-7def-8901-abcdef012340";
+        for case in ["unbound", "stale", "legacy"] {
+            let temp = tempdir().unwrap();
+            let _guard = storage_home_guard(&temp);
+            let profile = "sync-omp-pin-negative";
+            let mut inst = pinned_omp_instance(profile, sid, "launch-current");
+            if case == "unbound" {
+                inst.agent_session_binding = None;
+                inst.resume_binding = None;
+                inst.active_execution = None;
+            }
+            let expected = inst.conversation_state();
+            seed_instance_on_disk(profile, &inst);
+            match case {
+                "legacy" => attach_poller_with_legacy_omp_update(&mut inst, sid),
+                "stale" => attach_poller_with_omp_update(&mut inst, sid, "launch-stale"),
+                _ => attach_poller_with_omp_update(&mut inst, sid, "launch-current"),
+            }
+            let mut instances = vec![inst];
+            let outcome = drain_and_persist_session_ids(&mut instances, &FileWatchService::noop());
+            assert!(outcome.applied.is_empty(), "{case}");
+            assert_eq!(instances[0].conversation_state(), expected, "{case}");
+            assert_eq!(
+                Storage::new_unwatched(profile).unwrap().load().unwrap()[0].conversation_state(),
+                expected,
+                "{case}"
+            );
+            assert_eq!(
+                instances[0].resume_intent,
+                ResumeIntent::Use(sid.into()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn omp_pin_confirmation_cas_loss_retries_sticky_observation() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+        let profile = "sync-omp-pin-retry";
+        let sid = "019342ab-1234-7def-8901-abcdef012345";
+        let generation = "launch-observed";
+        let mut inst = pinned_omp_instance(profile, sid, generation);
+        let original = inst.conversation_state();
+        seed_instance_on_disk(profile, &inst);
+        let storage = Storage::new_unwatched(profile).unwrap();
+        let peer_pin = "019342ab-1234-7def-8901-abcdef012348";
+        storage
+            .update(|instances, _groups| {
+                instances[0].omp_capture_generation = Some("peer-launch".to_string());
+                instances[0].resume_intent = ResumeIntent::Use(peer_pin.to_string());
+                instances[0].resume_binding.as_mut().unwrap().session_id = peer_pin.into();
+                Ok(())
+            })
+            .unwrap();
+        attach_poller_with_omp_update(&mut inst, sid, generation);
+
+        let file_watch = FileWatchService::noop();
+        let mut instances = vec![inst];
+        let lost = drain_and_persist_session_ids(&mut instances, &file_watch);
+        assert_eq!(lost.rolled_back, vec![instances[0].id.clone()]);
+        assert_eq!(
+            instances[0].resume_intent,
+            ResumeIntent::Use(peer_pin.to_string())
+        );
+
+        storage
+            .update(|disk, _groups| {
+                disk[0].omp_capture_generation = Some(generation.to_string());
+                disk[0].resume_intent = ResumeIntent::Use(sid.to_string());
+                disk[0].resume_binding = original.resume_binding.clone();
+                Ok(())
+            })
+            .unwrap();
+        instances[0].adopt_conversation_state(original);
+        instances[0].omp_capture_generation = Some(generation.into());
+        let retried = drain_and_persist_session_ids(&mut instances, &file_watch);
+        assert_eq!(retried.applied, vec![instances[0].id.clone()]);
+        assert_eq!(instances[0].resume_intent, ResumeIntent::Default);
+        let disk = storage.load().unwrap();
+        assert_eq!(disk[0].resume_intent, ResumeIntent::Default);
     }
 
     #[test]
@@ -846,7 +1098,9 @@ mod tests {
         inst.source_profile = profile.to_string();
         inst.agent_session_id = Some("original-sid".to_string());
         inst.retroactive_capture_excludes
-            .insert(excluded.to_string());
+            .insert(crate::session::ConversationBinding::unknown(
+                excluded.to_string(),
+            ));
         seed_instance_on_disk(profile, &inst);
 
         attach_poller_with_update(&mut inst, excluded);
@@ -938,8 +1192,6 @@ mod tests {
         inst.source_profile = "sync-pinned".to_string();
         inst.agent_session_id = Some(pin.to_string());
         inst.resume_intent = ResumeIntent::Use(pin.to_string());
-        // Idle (Instance::new default), so the stopped guard does not fire and
-        // the pin guard is what rejects the peer id.
         seed_instances_on_disk("sync-pinned", &[&inst]);
 
         attach_poller_with_update(&mut inst, peer);
@@ -986,13 +1238,6 @@ mod tests {
         let temp = tempdir().unwrap();
         let _guard = storage_home_guard(&temp);
 
-        // Cross-process shape (#2858): another aoe process (e.g. the serve
-        // daemon, while this process is the TUI) has already assigned
-        // `contested` to a peer ON DISK, but this process's in-memory slice
-        // predates that write, so every in-memory guard waves the claim
-        // through. The flock-scoped ownership check inside
-        // `persist_session_to_storage` must reject the write and the drain
-        // must roll the claimant back to its disk value.
         let contested = "019342ab-1234-7def-8901-eeeeeeeeeeee";
         let profile = "sync-diskowner";
 
@@ -1008,8 +1253,6 @@ mod tests {
         attach_poller_with_update(&mut claimant, contested);
 
         let file_watch = FileWatchService::noop();
-        // The slice deliberately omits `owner`: its assignment exists only on
-        // disk, as after a concurrent process's drain.
         let mut instances = vec![claimant];
         let outcome = drain_and_persist_session_ids(&mut instances, &file_watch);
 
@@ -1083,6 +1326,264 @@ mod tests {
         assert_eq!(loaded[0].agent_session_id.as_deref(), Some(fresh));
     }
 
+    // The sidecar names the pane, so a conversation started inside it with `/new` is this session's
+    // and replaces the anchor.
+    #[test]
+    #[serial]
+    fn pi_accepts_a_sidecar_retarget_and_keeps_its_poller() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+
+        let profile = "sync-pi-sidecar";
+        let mut inst = Instance::new("pi-sidecar-title", "/tmp/pi-sidecar");
+        inst.source_profile = profile.to_string();
+        inst.tool = "pi".to_string();
+        inst.agent_session_id = Some("pi-launch-conversation".to_string());
+        inst.mark_pi_extension_launched_for_test();
+        seed_instance_on_disk(profile, &inst);
+
+        let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
+        poller.inject_test_sidecar_update(&inst.id, "pi-new-conversation", None);
+        inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
+
+        let file_watch = FileWatchService::noop();
+        let mut instances = [inst];
+        drain_and_persist_session_ids(&mut instances, &file_watch);
+
+        assert_eq!(
+            instances[0].agent_session_id.as_deref(),
+            Some("pi-new-conversation"),
+            "an attributable observation must be adopted"
+        );
+        assert!(
+            instances[0].session_id_poller.is_some(),
+            "a sidecar poller keeps watching for the next switch"
+        );
+    }
+
+    // A captured transcript path stays pending until it is stored, whichever branch adopts its id.
+    #[test]
+    #[serial]
+    fn a_captured_pi_transcript_path_survives_a_failed_write_on_every_branch() {
+        use crate::session::instance::FAIL_PI_PATH_WRITES;
+        let old = "01a05234-8889-72e2-a7c9-7ebc27b25b78";
+        let new = "0192f7a1-4b3c-7d2e-9f10-aa1b2c3d4e5f";
+        let path =
+            format!("/home/u/.pi/agent/sessions/--proj--/2026-01-02T00-00-00-000Z_{new}.jsonl");
+        // (label, sid already on disk, first write fails)
+        for (label, disk_sid, fail_first) in [
+            ("applied new id", old, false),
+            ("applied new id, failed path write", old, true),
+            ("another writer stored the id", new, false),
+            ("another writer stored the id, failed path write", new, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let _guard = storage_home_guard(&temp);
+            let profile = "sync-pi-path-delivery";
+            let mut inst = Instance::new("pi-path-delivery", "/tmp/pi-path-delivery");
+            inst.source_profile = profile.to_string();
+            inst.tool = "pi".to_string();
+            inst.mark_pi_extension_launched_for_test();
+            let mut on_disk = inst.clone();
+            on_disk.agent_session_id = Some(disk_sid.to_string());
+            seed_instance_on_disk(profile, &on_disk);
+            inst.agent_session_id = Some(old.to_string());
+
+            // No sidecar exists: only the observation carries the path.
+            let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
+            poller.inject_test_sidecar_update(&inst.id, new, Some(&path));
+            inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
+            let file_watch = FileWatchService::noop();
+            let mut instances = [inst];
+            let stored = || Storage::new_unwatched(profile).unwrap().load().unwrap()[0].clone();
+
+            FAIL_PI_PATH_WRITES.with(|fail| fail.set(fail_first));
+            drain_and_persist_session_ids(&mut instances, &file_watch);
+            FAIL_PI_PATH_WRITES.with(|fail| fail.set(false));
+            assert_eq!(stored().agent_session_id.as_deref(), Some(new), "{label}");
+            if fail_first {
+                assert_eq!(stored().pi_session_path, None, "{label}");
+                // Recovery needs no new publication: the held observation is retried.
+                drain_and_persist_session_ids(&mut instances, &file_watch);
+            }
+            assert_eq!(
+                stored().pi_session_path.as_deref(),
+                Some(path.as_str()),
+                "{label}"
+            );
+            assert_eq!(
+                instances[0].pi_session_path.as_deref(),
+                Some(path.as_str()),
+                "{label}: the live snapshot must retain the durable path"
+            );
+            let poller = instances[0].session_id_poller.as_ref().unwrap();
+            assert!(
+                poller.lock().unwrap().latest_observation().is_none(),
+                "{label}: a stored path acknowledges its observation"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn pi_path_in_conversation_cas_needs_no_second_write_to_acknowledge() {
+        use crate::session::instance::FAIL_PI_PATH_WRITES;
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+        let profile = "sync-pi-path-in-cas";
+        let sid = "0192f7a1-4b3c-7d2e-9f10-aa1b2c3d4e5f";
+        let path = format!("/tmp/pi_{sid}.jsonl");
+        let mut inst = Instance::new("pi-path-in-cas", "/tmp/pi-path-in-cas");
+        inst.source_profile = profile.to_string();
+        inst.tool = "pi".to_string();
+        seed_instance_on_disk(profile, &inst);
+        let mut observation = crate::session::poller::SessionIdObservation::instance_sidecar(
+            sid.into(),
+            Some(path.clone()),
+        );
+        observation.pi_session_path = Some(path.clone());
+        let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
+        poller.inject_test_observation(&inst.id, observation);
+        inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
+
+        FAIL_PI_PATH_WRITES.with(|fail| fail.set(true));
+        let mut instances = [inst];
+        let outcome = drain_and_persist_session_ids(&mut instances, &FileWatchService::noop());
+        FAIL_PI_PATH_WRITES.with(|fail| fail.set(false));
+        assert_eq!(outcome.applied, vec![instances[0].id.clone()]);
+        let stored = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert_eq!(stored[0].pi_session_path.as_deref(), Some(path.as_str()));
+        assert!(instances[0]
+            .session_id_poller
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .latest_observation()
+            .is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn pi_transcript_does_not_follow_a_stale_same_sid_execution() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+        let profile = "sync-pi-stale-path";
+        let old = "01a05234-8889-72e2-a7c9-7ebc27b25b78";
+        let sid = "0192f7a1-4b3c-7d2e-9f10-aa1b2c3d4e5f";
+        let stale_path = format!("/tmp/old_{sid}.jsonl");
+        let peer_path = format!("/tmp/peer_{sid}.jsonl");
+        let mut inst = Instance::new("pi-stale-path", "/tmp/pi-stale-path");
+        inst.source_profile = profile.to_string();
+        inst.tool = "pi".to_string();
+        inst.agent_session_id = Some(old.into());
+        let execution = crate::session::instance::ActiveExecution {
+            launch_id: uuid::Uuid::new_v4().to_string(),
+            binding: crate::session::ExecutionBinding {
+                agent: "pi".into(),
+                stores: vec!["/tmp/pi-store".into()],
+                configuration: Vec::new(),
+                exported_default_store: false,
+                cwd: "/tmp/pi-stale-path".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+            },
+            capture: None,
+            container: None,
+        };
+        inst.active_execution = Some(execution.clone());
+        seed_instance_on_disk(profile, &inst);
+        let mut peer_execution = execution.clone();
+        peer_execution.launch_id = uuid::Uuid::new_v4().to_string();
+        peer_execution.binding.stores = vec!["/tmp/peer-pi-store".into()];
+        let storage = Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows[0].agent_session_id = Some(sid.into());
+                rows[0].active_execution = Some(peer_execution.clone());
+                rows[0].agent_session_binding = Some(crate::session::ConversationBinding {
+                    session_id: sid.into(),
+                    execution: Some(peer_execution.binding.clone()),
+                    provenance: crate::session::ConversationProvenance::Observed,
+                    transcript_path: None,
+                });
+                rows[0].pi_session_path = Some(peer_path.clone());
+                Ok(())
+            })
+            .unwrap();
+        let mut observation = crate::session::poller::SessionIdObservation::instance_sidecar(
+            sid.into(),
+            Some(stale_path),
+        );
+        observation.execution = Some(execution.clone());
+        observation.source = Some(execution.binding);
+        let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
+        poller.inject_test_observation(&inst.id, observation);
+        let old_poller = Arc::new(Mutex::new(poller));
+        inst.session_id_poller = Some(old_poller.clone());
+
+        let mut instances = [inst];
+        let outcome = drain_and_persist_session_ids(&mut instances, &FileWatchService::noop());
+        assert_eq!(outcome.rolled_back, vec![instances[0].id.clone()]);
+        assert_eq!(
+            instances[0].active_execution.as_ref(),
+            Some(&peer_execution)
+        );
+        assert!(instances[0].session_id_poller.is_none());
+        let stored = storage.load().unwrap();
+        assert_eq!(stored[0].active_execution, Some(peer_execution));
+        assert_eq!(
+            stored[0].pi_session_path.as_deref(),
+            Some(peer_path.as_str())
+        );
+        assert_eq!(
+            instances[0].pi_session_path.as_deref(),
+            Some(peer_path.as_str())
+        );
+        assert!(old_poller.lock().unwrap().latest_observation().is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn pi_records_its_transcript_path_when_the_observation_repeats_its_own_id() {
+        let (_hooks, _base, _hooks_tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+
+        let profile = "sync-pi-same-sid";
+        let sid = "01a05234-8889-72e2-a7c9-7ebc27b25b78";
+        let mut inst = Instance::new("pi-same-sid-title", "/tmp/pi-same-sid");
+        inst.source_profile = profile.to_string();
+        inst.tool = "pi".to_string();
+        inst.agent_session_id = Some(sid.to_string());
+        inst.mark_pi_extension_launched_for_test();
+        seed_instance_on_disk(profile, &inst);
+
+        let published = "/home/u/.pi/agent/sessions/--proj--/2026-01-01T00-00-00-000Z_01a05234-8889-72e2-a7c9-7ebc27b25b78.jsonl";
+        // The sidecar is already gone: only the observation carries the path.
+        let poller = SessionPoller::new(format!("test-tmux-{}", inst.id));
+        poller.inject_test_sidecar_update(&inst.id, sid, Some(published));
+        inst.session_id_poller = Some(Arc::new(Mutex::new(poller)));
+
+        let file_watch = FileWatchService::noop();
+        let mut instances = [inst];
+        let outcome = drain_and_persist_session_ids(&mut instances, &file_watch);
+        assert_eq!(outcome.applied, vec![instances[0].id.clone()]);
+        assert_eq!(instances[0].pi_session_path.as_deref(), Some(published));
+
+        assert_eq!(
+            instances[0].agent_session_id.as_deref(),
+            Some(sid),
+            "an observation that repeats the row's own id changes no sid"
+        );
+        let stored = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert_eq!(
+            stored[0].pi_session_path.as_deref(),
+            Some(published),
+            "the transcript path must be durable before any teardown runs"
+        );
+    }
+
     #[test]
     #[serial]
     fn cli_capture_drains_a_queued_correction_before_returning() {
@@ -1153,16 +1654,34 @@ mod tests {
         inst.session_id_poller = Some(poller.clone());
 
         let inst_id = inst.id.clone();
-        let injector = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            poller.lock().unwrap().inject_test_update(&inst_id, fresh);
-        });
-
+        let mut waited = false;
         let file_watch = FileWatchService::noop();
-        capture_launched_session_id_blocking(&mut inst, &file_watch, Duration::from_secs(5), false);
-        injector.join().unwrap();
+        capture_launched_session_id_with_wait(
+            &mut inst,
+            &file_watch,
+            Duration::from_secs(5),
+            false,
+            |_| {
+                assert!(
+                    !waited,
+                    "the late observation should satisfy the next drain"
+                );
+                waited = true;
+                poller.lock().unwrap().inject_test_update(&inst_id, fresh);
+            },
+        );
+        assert!(
+            waited,
+            "capture must reach its empty-mailbox wait before publication"
+        );
 
         assert_eq!(inst.agent_session_id.as_deref(), Some(fresh));
+        assert_eq!(
+            Storage::new_unwatched(profile).unwrap().load().unwrap()[0]
+                .agent_session_id
+                .as_deref(),
+            Some(fresh)
+        );
     }
 
     #[test]

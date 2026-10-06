@@ -23,23 +23,6 @@ where
     run(cwd, args, false)
 }
 
-/// [`run_git`] for callers that have already classified a non-zero exit as
-/// an expected, no-op outcome (`git worktree unlock` on an entry that is
-/// already unlocked, `git submodule deinit` on a checkout with nothing
-/// initialised). Identical apart from the failure log, which drops to DEBUG
-/// so the routine case stops competing with real warnings in `debug.log`.
-///
-/// Only for call sites that discard or already diagnose the failure
-/// themselves. A caller that turns a non-zero exit into an error keeps
-/// [`run_git`], so the WARN stays with the failure it explains.
-pub fn run_git_quiet<I, S>(cwd: &Path, args: I) -> std::io::Result<Output>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    run(cwd, args, true)
-}
-
 fn run<I, S>(cwd: &Path, args: I, quiet: bool) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -116,10 +99,8 @@ where
     run_timed(cwd, args, timeout, false)
 }
 
-/// [`run_git_with_timeout`] for callers that have already classified a
-/// non-zero exit as an expected, no-op outcome, mirroring the
-/// [`run_git`] / [`run_git_quiet`] pair. The timeout itself still logs at
-/// WARN: a killed child is never routine.
+/// [`run_git_with_timeout`] with DEBUG logging for expected non-zero exits.
+/// Timeouts still log at WARN.
 pub fn run_git_quiet_with_timeout<I, S>(
     cwd: &Path,
     args: I,
@@ -218,39 +199,39 @@ fn redact(arg: &OsStr) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use tracing_test::traced_test;
 
-    /// The same failing command is a WARN through `run_git` and a DEBUG
-    /// through `run_git_quiet`; the quiet variant must not drop the record
-    /// entirely, since the stderr summary is what makes a surprise
-    /// diagnosable.
-    #[traced_test]
+    /// The same failing command is a WARN through `run_git_with_timeout` and a
+    /// DEBUG through `run_git_quiet_with_timeout`; the quiet variant must not
+    /// drop the record entirely, since the stderr summary is what makes a
+    /// surprise diagnosable.
     #[test]
     fn run_git_quiet_demotes_expected_failure_to_debug() {
         let tmp = tempfile::tempdir().unwrap();
-        tracing::callsite::rebuild_interest_cache();
+        let logs = crate::session::test_support::LogCapture::start();
         // Not a repository, so `git worktree unlock` exits non-zero: the
         // shape `unlock_worktree` classifies as a harmless no-op.
         let args = ["worktree", "unlock", "/nonexistent"];
-        let loud = run_git(tmp.path(), args).expect("git should spawn");
-        let quiet = run_git_quiet(tmp.path(), args).expect("git should spawn");
+        let timeout = Duration::from_secs(30);
+        let loud = run_git_with_timeout(tmp.path(), args, timeout)
+            .expect("git should spawn")
+            .expect("git should not time out");
+        let quiet = run_git_quiet_with_timeout(tmp.path(), args, timeout)
+            .expect("git should spawn")
+            .expect("git should not time out");
         assert!(!loud.status.success());
         assert!(!quiet.status.success());
 
-        logs_assert(|lines: &[&str]| {
-            let failures = |level: &str| {
-                lines
-                    .iter()
-                    .filter(|l| l.contains(level) && l.contains("git command failed"))
-                    .count()
-            };
-            match (failures("WARN"), failures("DEBUG")) {
-                (1, 1) => Ok(()),
-                (w, d) => Err(format!(
-                    "expected 1 warn and 1 debug failure line, got {w}/{d}"
-                )),
-            }
-        });
+        let logs = logs.contents();
+        let failures = |level: &str| {
+            logs.lines()
+                .filter(|l| l.contains(level) && l.contains("git command failed"))
+                .count()
+        };
+        assert_eq!(
+            (failures("WARN"), failures("DEBUG")),
+            (1, 1),
+            "expected 1 warn and 1 debug failure line: {logs}"
+        );
     }
 
     #[cfg(unix)]

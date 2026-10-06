@@ -24,8 +24,8 @@
 //!   the tool card the approval gates already sits in `server_rows`.
 //! - The two `resolve_*_locally` helpers are the only optimism left: they hide
 //!   a card the user just answered until the server's list catches up.
-//! - The "context lost, re-prime?" banner is derived from the rows rather than
-//!   latched from an event. See [`AcpTranscript::context_primer_pending`].
+//! - The context-loss notice is derived from the rows rather than latched
+//!   from an event. See [`AcpTranscript::context_primer_pending`].
 
 use crate::acp::elicitations::ElicitationQuestion;
 use crate::acp::state::{
@@ -73,6 +73,13 @@ pub struct AcpTranscript {
     /// Whether the agent is mid-turn. The composer reads it to decide whether
     /// Enter sends now or parks the prompt in the daemon's queue.
     pub turn_active: bool,
+    /// Whether a background sub-agent (async Task) is still outstanding.
+    /// Display-only: unlike `turn_active`, the composer must NOT gate
+    /// send-vs-park on this, since the main turn itself is genuinely idle
+    /// (#4001). Combine with `turn_active` only for the busy spinner;
+    /// Esc-to-cancel reads `turn_active` (via `agent_busy` in mod.rs), never
+    /// this field.
+    pub background_agent_active: bool,
     /// Whether the agent accepts `_session/steering`. When true the composer
     /// sends a mid-turn prompt straight through instead of parking it: the
     /// daemon injects it into the running turn. Re-derived as `false` on a
@@ -162,6 +169,12 @@ pub struct PendingApproval {
     pub kind: String,
     pub args: String,
     pub destructive: bool,
+    /// Options the agent offered, kept so the option picker can render
+    /// their labels and submit the chosen `option_id`. See #3741.
+    pub options: Vec<crate::acp::approvals::ApprovalOption>,
+    /// The options carry a question, so `a` opens the option picker
+    /// instead of resolving allow-once.
+    pub choice: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +215,7 @@ impl AcpTranscript {
             cancelling: false,
             compacting: false,
             turn_active: false,
+            background_agent_active: false,
             usage: None,
             current_plan: Vec::new(),
             lagged: false,
@@ -288,6 +302,7 @@ impl AcpTranscript {
         }
         self.last_seq = seq;
 
+        self.background_agent_active = state.has_active_background_agent();
         self.agent_name = Some(state.agent.0);
         self.turn_active = state.turn_active;
         self.steering = state.steering;
@@ -315,10 +330,11 @@ impl AcpTranscript {
             })
             .unwrap_or_default();
 
-        // The status banner only renders while a turn is running, so the
-        // phases that end one (stopped, startup / prompt errors) never reach
-        // the screen. Compaction outranks thinking: the adapter goes silent
-        // for 90 to 170 seconds there and the user needs to know why.
+        // The status banner only renders while a turn is running or a
+        // background sub-agent is active, so the phases that end one
+        // (stopped, startup / prompt errors) never reach the screen.
+        // Compaction outranks thinking: the adapter goes silent for 90 to
+        // 170 seconds there and the user needs to know why.
         self.status_text = if state.compacting {
             Some("compacting…".to_string())
         } else if state.thinking.is_some() {
@@ -355,6 +371,8 @@ impl AcpTranscript {
                 kind: a.tool_call.kind,
                 args: a.tool_call.args_preview,
                 destructive: a.destructive,
+                options: a.options,
+                choice: a.choice,
             })
             .collect();
         self.pending_elicitations = state
@@ -369,20 +387,31 @@ impl AcpTranscript {
             .collect();
     }
 
-    /// Whether the model lost its context and the next prompt re-primes it.
-    /// Derived from the server rows (the newest `context_reset` row with no
-    /// prompt after it) rather than latched from a raw event, so it survives
-    /// a reconnect without any client-side reduction.
+    /// Derived from the rows, so it survives a reconnect with no client-side
+    /// latch: a reset with no prompt after it means the context is gone. A
+    /// session that was never prompted has nothing to re-prime, so a pre-prompt
+    /// reset (an isolated native history, a refused fork) is a message without
+    /// a badge, which is what the dashboard's own gate does.
     pub fn context_primer_pending(&self) -> bool {
-        self.server_rows
-            .iter()
-            .rev()
-            .find_map(|row| match row.kind {
-                TranscriptRowKind::ContextReset => Some(true),
-                TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+        let prompted = self.server_rows.iter().any(|row| {
+            matches!(
+                row.kind,
+                TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
+            )
+        });
+        prompted
+            && self
+                .server_rows
+                .iter()
+                .rev()
+                .find_map(|row| match row.kind {
+                    TranscriptRowKind::ContextReset => Some(true),
+                    TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments => {
+                        Some(false)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false)
     }
 }
 
@@ -441,6 +470,8 @@ mod tests {
             nonce: Nonce(nonce.into()),
             tool_call: tool("t-1", "Edit a file"),
             destructive: true,
+            options: Vec::new(),
+            choice: false,
             requested_at: Utc::now(),
             resolved: None,
         }
@@ -457,12 +488,14 @@ mod tests {
                 prompt_id: None,
                 text: "go".into(),
                 attachments: vec![],
+                synthesized: false,
             },
             Event::PromptCapabilities {
                 steering: true,
                 image: false,
                 audio: false,
                 embedded_context: false,
+                load_session: None,
             },
             Event::CancelRequested {
                 escalates_at: Utc::now(),
@@ -619,6 +652,27 @@ mod tests {
         assert!(t.available_modes.is_empty());
     }
 
+    /// #4001: a live background sub-agent must reach the TUI's busy
+    /// signal via `apply_reduced_state`, distinct from `turn_active` (which
+    /// stays false since the main turn itself may be genuinely idle).
+    #[test]
+    fn apply_reduced_state_picks_up_a_live_background_agent() {
+        let mut t = AcpTranscript::new("s-1");
+        let state = reduced(&[Event::BackgroundAgentLaunched {
+            agent_id: "a1".into(),
+            tool_call_id: "tc1".into(),
+            description: "map backend".into(),
+            prompt: "do the thing".into(),
+            model: "claude-opus-4-8".into(),
+            output_file: "/tmp/a1.output".into(),
+            started_at: chrono::Utc::now(),
+        }]);
+        assert!(!state.turn_active, "fixture invariant: no main turn opened");
+        t.apply_reduced_state(1, state, &[]);
+        assert!(!t.turn_active);
+        assert!(t.background_agent_active);
+    }
+
     /// A snapshot that races live deltas must not rewind the view.
     #[test]
     fn stale_reduced_state_frame_is_dropped() {
@@ -670,22 +724,31 @@ mod tests {
         assert_eq!(t.pending_approvals.len(), 1, "the filter must not latch");
     }
 
-    /// Derived from the rows, so it survives a reconnect with no client-side
-    /// latch: a reset with no prompt after it means the context is gone.
+    /// A retained reset shows a notice until a later prompt dismisses it.
     #[test]
     fn context_primer_pending_tracks_the_newest_reset_or_prompt() {
         let prompt = || Event::UserPromptSent {
             prompt_id: None,
             text: "go".into(),
             attachments: vec![],
+            synthesized: false,
         };
         let reset = || Event::SessionContextReset {
             reason: "worker restarted".into(),
         };
-        let cases: [(&str, Vec<Event>, bool); 4] = [
+        let cases: [(&str, Vec<Event>, bool); 5] = [
             ("empty", vec![], false),
+            (
+                "reset before any prompt has nothing to re-prime",
+                vec![reset()],
+                false,
+            ),
             ("reset with nothing after", vec![prompt(), reset()], true),
-            ("prompt re-primed it", vec![reset(), prompt()], false),
+            (
+                "prompt dismisses the notice",
+                vec![prompt(), reset(), prompt()],
+                false,
+            ),
             (
                 "the newest reset wins",
                 vec![reset(), prompt(), reset()],
@@ -783,6 +846,7 @@ mod tests {
                 prompt_id: None,
                 text: "hi".into(),
                 attachments: Vec::new(),
+                synthesized: false,
             },
             Event::AgentMessageChunk { text: "one".into() },
         ]);

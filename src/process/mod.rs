@@ -1,4 +1,4 @@
-//! Process utilities for tmux session management
+//! OS process utilities: timeouts, process trees, pane pids, and sleep inhibition.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -33,40 +33,47 @@ mod platform {
     pub(super) fn terminate_process_group(_: &std::process::Child) {}
 }
 
-/// System memory + agent-count sampling for the TUI diagnostics strip.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use platform::HAS_CODEX_MANAGED_PREFERENCES;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) const HAS_CODEX_MANAGED_PREFERENCES: bool = true;
+
 pub(crate) mod metrics;
 
-/// Protocol-agnostic plumbing for supervised worker subprocesses, lifted
-/// out of `src/acp/` so the future plugin host can reuse it. Serve-gated
-/// because its only consumer today is the serve-gated `acp` module.
-#[cfg(feature = "serve")]
 pub mod worker;
 
-/// On-disk registry of detached ACP worker subprocesses (pid, socket path,
-/// build version, `stored_acp_session_id`). Colocated here with the
-/// protocol-agnostic `worker` substrate it builds on, so the plugin host can
-/// reuse that substrate directly. Dependency direction is one-way: consumers
-/// point down to `process`, never to each other. Serve-gated to match its
-/// consumers.
-#[cfg(feature = "serve")]
 pub mod worker_registry;
 
-/// The `aoe __acp-runner` shim: owns a detached ACP agent subprocess and
-/// outlives `aoe serve`. Colocated with `worker_registry` and the
-/// protocol-agnostic `worker` substrate they build on; serve-gated to match
-/// its consumers.
-#[cfg(feature = "serve")]
 pub mod runner;
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROCESS_GROUP_TERMINATION_GRACE: Duration = Duration::from_millis(250);
+/// Atomically publish a directory entry without replacing an existing entry.
+/// Both names are relative to retained directory descriptors; there is no
+/// check-then-rename fallback on platforms without an exclusive rename syscall.
+#[cfg(unix)]
+pub(crate) fn rename_exclusive(
+    source_dir: &std::os::fd::OwnedFd,
+    source: &std::ffi::OsStr,
+    destination_dir: &std::os::fd::OwnedFd,
+    destination: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::rename_exclusive(source_dir, source, destination_dir, destination)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source_dir, source, destination_dir, destination);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "exclusive directory publication is unsupported on this platform",
+        ))
+    }
+}
 
-/// Wait for `child` to exit, killing and reaping it if it outlives `timeout`.
-/// Returns `Ok(None)` when the timeout fired and the child was killed.
-///
-/// Only use this directly when the child's stdout/stderr are not piped (or
-/// are drained elsewhere): a full pipe buffer can wedge the child before the
-/// deadline. [`run_with_timeout`] handles piped output safely.
+/// Only use this when output is not piped: a full pipe can wedge the child. Prefer
+/// [`run_with_timeout`].
 pub fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -74,9 +81,8 @@ pub fn wait_with_timeout(
     wait_with_timeout_inner(child, timeout, false)
 }
 
-/// When `kill_process_group` is true, the caller MUST have configured `child`
-/// as a process-group leader, so its process-group id equals `child.id()`.
-/// Otherwise the kill path could signal the parent's process group.
+/// With `kill_process_group`, `child` must be a process-group leader, or the kill
+/// could signal the parent's group.
 fn wait_with_timeout_inner(
     child: &mut Child,
     timeout: Duration,
@@ -110,22 +116,12 @@ fn wait_with_timeout_inner(
     }
 }
 
-/// Spawn `cmd` with stdout/stderr captured in temporary regular files and wait
-/// for it to exit, killing it if it outlives `timeout`. Returns `Ok(None)` when
-/// the timeout fired and the child was killed; `Err` covers spawn/wait failures.
-///
-/// Regular temporary files prevent a full pipe buffer from wedging the child
-/// before the deadline and keep capture independent of inherited writers.
-/// The caller keeps control of stdin; pipe it to null when the child might
-/// prompt (SSH passphrases, credential helpers).
+/// Output goes to temp files, so a full pipe or a descendant holding the handles cannot
+/// wedge capture. Returns `Ok(None)` on timeout.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
     run_with_timeout_inner(cmd, timeout, false)
 }
 
-/// [`run_with_timeout`] variant that makes the child a process-group leader
-/// and kills the whole group on timeout on Linux and macOS. Other platforms
-/// still bound output capture independently of descendant-owned handles and
-/// fall back to killing and reaping the direct child.
 pub fn run_with_timeout_process_group(
     cmd: &mut Command,
     timeout: Duration,
@@ -152,10 +148,6 @@ fn run_with_timeout_inner(
     let Some(status) = wait_with_timeout_inner(&mut child, timeout, kill_process_group)? else {
         return Ok(None);
     };
-    // Regular files, rather than pipes drained by background threads, keep
-    // output capture bounded when a descendant outlives the direct child. A
-    // read reaches the current EOF without waiting for every inherited writer
-    // handle to close.
     let mut stdout = Vec::new();
     stdout_file.as_file_mut().read_to_end(&mut stdout)?;
     let mut stderr = Vec::new();
@@ -167,15 +159,8 @@ fn run_with_timeout_inner(
     }))
 }
 
-/// Reset `SIGINT`/`SIGQUIT` to their default disposition.
-///
-/// `SIG_IGN` (unlike a caught handler) survives `exec()` per POSIX. A
-/// child spawned while `IgnoreSignalsGuard` (`src/tui/app.rs`) has
-/// SIGINT/SIGQUIT ignored on aoe itself would otherwise silently inherit
-/// that ignore, leaving no way for the user to Ctrl+C out of it. Call
-/// this from a `pre_exec` closure (see [`reset_signals_on_exec`]) on any
-/// `Command` spawned from inside that guard's window: tmux attach, the
-/// editor shell-out, update helpers (brew/tar/sudo).
+/// `SIG_IGN` survives `exec()`, so children spawned inside `IgnoreSignalsGuard` would
+/// otherwise be impossible to Ctrl+C.
 #[cfg(unix)]
 pub fn reset_ignored_signals_before_exec() -> std::io::Result<()> {
     use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
@@ -196,9 +181,6 @@ pub fn reset_ignored_signals_before_exec() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Wire [`reset_ignored_signals_before_exec`] into `cmd` via `pre_exec` so
-/// its child doesn't inherit whatever SIGINT/SIGQUIT disposition happens
-/// to be in effect on the parent at spawn time.
 #[cfg(unix)]
 pub fn reset_signals_on_exec(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -211,10 +193,6 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
-/// Recursively collect all descendant PIDs of `pid` using a pre-built
-/// parent -> children map. Shared by the per-OS `collect_pid_tree`
-/// implementations, which each build the map their own way (a `/proc`
-/// scan on Linux, a `ps` parse on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,
@@ -228,12 +206,8 @@ fn collect_descendants_from_map(
     }
 }
 
-/// Get the PID of the shell process running in a tmux pane
 pub fn get_pane_pid(session_name: &str) -> Option<u32> {
-    // Use `^.0` to target the first window's first pane regardless of
-    // base-index or which pane is active, so we always query the agent's
-    // pane even when the user has created additional tmux windows or split
-    // panes.  See #435, #488.
+    // `^.0` targets the agent pane regardless of base-index or extra windows and splits.
     let target = format!("{session_name}:^.0");
     let output = crate::tmux::tmux_command()
         .args(["display-message", "-t", &target, "-p", "#{pane_pid}"])
@@ -241,8 +215,6 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
         .ok()?;
 
     if !output.status.success() {
-        // Guarded: hot poll path. Only formats arguments when the user has
-        // enabled `process.ppid=trace` (or finer) on their filter.
         if tracing::enabled!(target: "process.ppid", tracing::Level::TRACE) {
             tracing::trace!(
                 target: "process.ppid",
@@ -266,40 +238,38 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
     pid
 }
 
-/// For a single pass over the process table, decide for each candidate `i`
-/// whether a live process belongs to it. A process belongs to candidate `i`
-/// when an environment *entry* exactly equals `env_needles[i]` (anchored, so a
-/// longer id cannot prefix-collide) **or** the command line contains
-/// `cmdline_needles[i]` (when `Some`). The two slices must have equal length;
-/// the result has one `bool` per candidate. An empty env needle never matches.
-/// Best-effort: an unreadable process table yields all `false`.
-///
-/// Startup recovery uses this to detect an agent session a *prior* recovery
-/// pass already resumed on a tmux server this process can no longer see, e.g.
-/// the socket's `/tmp` dir was wiped mid-crash and the old server was orphaned
-/// (#2994). Two identity signals are checked so the match survives an agent
-/// that rewrites its own argv or process title:
-/// - `AOE_INSTANCE_ID=<id>` in the agent's environment (aoe-injected for
-///   hook-enabled agents; `/proc/<pid>/environ` is immune to argv rewrites),
-/// - the `agent_session_id` in the launch command line (fallback for non-hook
-///   agents; the host `docker exec` argv carries it for sandboxed sessions).
-///
-/// Batching keeps this to one `/proc` walk (or one `ps` fork) regardless of
-/// candidate count. Callers on an async runtime must wrap it in
-/// `tokio::task::spawn_blocking`.
-pub fn processes_matching(env_needles: &[String], cmdline_needles: &[Option<String>]) -> Vec<bool> {
+/// Every supplied signal must match: an exact environment entry, a command-line
+/// substring, and/or an argv token with an exact basename. Empty signals never match.
+/// One process-table pass; call from `spawn_blocking` on async runtimes.
+pub fn processes_matching(
+    env_needles: &[String],
+    cmdline_needles: &[Option<String>],
+    executable_needles: &[Option<String>],
+) -> Vec<bool> {
     debug_assert_eq!(env_needles.len(), cmdline_needles.len());
-    let n = env_needles.len().min(cmdline_needles.len());
+    debug_assert_eq!(env_needles.len(), executable_needles.len());
+    let n = env_needles
+        .len()
+        .min(cmdline_needles.len())
+        .min(executable_needles.len());
     if n == 0 {
         return Vec::new();
     }
     #[cfg(target_os = "linux")]
     {
-        linux::processes_matching(&env_needles[..n], &cmdline_needles[..n])
+        linux::processes_matching(
+            &env_needles[..n],
+            &cmdline_needles[..n],
+            &executable_needles[..n],
+        )
     }
     #[cfg(target_os = "macos")]
     {
-        macos::processes_matching(&env_needles[..n], &cmdline_needles[..n])
+        macos::processes_matching(
+            &env_needles[..n],
+            &cmdline_needles[..n],
+            &executable_needles[..n],
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -307,10 +277,6 @@ pub fn processes_matching(env_needles: &[String], cmdline_needles: &[Option<Stri
     }
 }
 
-/// Host boot identity, constant for the current boot and immune to clock
-/// changes, used to scope the recovery-attempt ledger so a reboot resets it.
-/// `None` on unsupported platforms (the ledger then disables and recovery
-/// falls back to the process-scan guard).
 pub fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -326,8 +292,33 @@ pub fn boot_id() -> Option<String> {
     }
 }
 
-/// Get the foreground process group leader PID for a given shell PID
-/// This finds the actual process that has the terminal foreground
+/// Whether a locally launched container can run on this host's own kernel, so
+/// the boot_id/inode mount proof in the sandbox content migration can be
+/// established. Only a Linux host runs containers on its own kernel; macOS and
+/// every other platform run them inside a VM whose kernel identity never
+/// matches the host's, so the proof is skipped and declared mounts are trusted.
+pub fn host_shares_container_kernel() -> bool {
+    cfg!(target_os = "linux")
+}
+
+pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::parent_and_argv0(pid)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::parent_and_argv0(pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
     let pid = {
         #[cfg(target_os = "linux")]
@@ -357,30 +348,15 @@ pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
     pid
 }
 
-/// An acquired OS assertion that prevents user-idle system sleep while agent
-/// sessions are active. The assertion is held by a subprocess whose lifetime
-/// is tied to the daemon, so it releases even when the daemon exits via
-/// `std::process::exit` or dies from a panic, OOM, or `kill -9` (paths where
-/// no `Drop` runs): the child terminates itself once the daemon is gone (macOS
-/// `caffeinate -w <daemon_pid>` watches the daemon PID; the Linux `cat` sees
-/// EOF on the stdin pipe the daemon held), and init then reaps it. The
-/// `server` status loop is the only consumer.
-#[cfg(feature = "serve")]
+/// Prevents idle sleep while sessions are active. The backing child exits on its own
+/// when the daemon dies, so the assertion releases even without `Drop`.
 pub trait SleepInhibit: Send {
-    /// Acquire the assertion by spawning and retaining the backing child.
     fn acquire(&mut self) -> anyhow::Result<()>;
-    /// Release the assertion, terminating the backing child.
     fn release(&mut self);
-    /// Whether the reconciler should treat the assertion as still held and skip
-    /// respawning. True while the backing child is alive, and when respawning
-    /// would be futile (backend latched unavailable, or an unsupported platform).
+    /// Also true when respawning would be futile (backend unavailable, unsupported platform).
     fn is_held_alive(&mut self) -> bool;
 }
 
-/// Build the platform sleep inhibitor: `caffeinate -i -w <daemon_pid>` on
-/// macOS, `systemd-inhibit --what=idle:sleep ... cat` on Linux, and a no-op
-/// on every other platform.
-#[cfg(feature = "serve")]
 pub fn sleep_inhibitor() -> Box<dyn SleepInhibit> {
     #[cfg(target_os = "macos")]
     {
@@ -398,12 +374,10 @@ pub fn sleep_inhibitor() -> Box<dyn SleepInhibit> {
     }
 }
 
-/// Sleep inhibitor for platforms with no supported backend: acquire and release
-/// are no-ops, and `is_held_alive` reports held to avoid pointless respawns.
-#[cfg(all(feature = "serve", not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct NoopInhibitor;
 
-#[cfg(all(feature = "serve", not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl SleepInhibit for NoopInhibitor {
     fn acquire(&mut self) -> anyhow::Result<()> {
         Ok(())
@@ -412,38 +386,21 @@ impl SleepInhibit for NoopInhibitor {
     fn release(&mut self) {}
 
     fn is_held_alive(&mut self) -> bool {
-        // No backend exists on this platform, so there is nothing to respawn:
-        // report held to keep the reconciler at a steady-state no-op instead of
-        // rebuilding a fresh Noop every reconcile interval.
         true
     }
 }
 
-/// Latched once a sleep-inhibit backend is found unusable on this host: the
-/// helper binary is missing, or it spawns but exits without taking the lock
-/// (WSL2 or a container with no logind). Process-global because the reconciler
-/// builds a fresh inhibitor on every reacquire, so a per-instance guard could
-/// not remember across rebuilds; the backends read it to report the dead
-/// backend as held, which stops the reconciler respawning a doomed child.
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+/// Process-global because the reconciler rebuilds the inhibitor on every reacquire.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static SLEEP_INHIBIT_UNAVAILABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sleep_inhibit_unavailable() -> bool {
     SLEEP_INHIBIT_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether a real OS sleep-inhibit backend is still believed able to hold the
-/// assertion on this host, for read-only status reporting.
-/// Optimistic: `true` only means no failure has latched yet, not that the
-/// backend was verified; it is never actively probed, so a host where it would
-/// fail still reads `true` until a real attempt latches it. `false` once the
-/// backend latches unavailable (helper binary missing, or a WSL2/container with
-/// no logind), and false on platforms with only `NoopInhibitor`. The latch is
-/// monotonic and never resets for the daemon's lifetime, so this stays false
-/// until restart even if the missing tool is later installed.
-#[cfg(feature = "serve")]
+/// Optimistic: `true` only means no failure has latched yet.
 pub(crate) fn sleep_inhibit_backend_available() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -455,21 +412,14 @@ pub(crate) fn sleep_inhibit_backend_available() -> bool {
     }
 }
 
-/// Latch the sleep-inhibit backend unavailable and warn exactly once. Shared
-/// by the platform backends so the warn-once policy lives in one place while
-/// each backend keeps only its own spawn and liveness mechanics.
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn latch_sleep_inhibit_unavailable(reason: &str) {
     if !SLEEP_INHIBIT_UNAVAILABLE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(target: "process.sleep_inhibit", "{reason}");
     }
 }
 
-/// Report whether a spawned inhibitor's backing child should be treated as
-/// still holding the assertion. Shared by both platform backends because the
-/// exit-code discrimination is policy (like the warn-once latch), not per-OS
-/// mechanics, so the two copies cannot drift; only `exit_reason` differs.
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sleep_inhibit_child_held_alive(child: &mut Option<Child>, exit_reason: &str) -> bool {
     if sleep_inhibit_unavailable() {
         return true;
@@ -479,10 +429,8 @@ fn sleep_inhibit_child_held_alive(child: &mut Option<Child>, exit_reason: &str) 
     };
     match child.try_wait() {
         Ok(None) => true,
-        // A nonzero exit code (not a signal) means the helper itself failed to
-        // hold the lock; latch so the reconciler stops respawning a doomed
-        // child. Death by signal (`code() == None`) is an external kill of a
-        // live holder, so report not-held and let it respawn.
+        // A nonzero exit means the helper failed to hold the lock; death by signal is an
+        // external kill, so respawn.
         Ok(Some(status)) if status.code().is_some_and(|c| c != 0) => {
             latch_sleep_inhibit_unavailable(exit_reason);
             true
@@ -491,8 +439,6 @@ fn sleep_inhibit_child_held_alive(child: &mut Option<Child>, exit_reason: &str) 
     }
 }
 
-/// Kill a process and all its descendants
-/// Sends SIGTERM first, then SIGKILL to any survivors
 pub fn kill_process_tree(pid: u32) {
     #[cfg(target_os = "linux")]
     let pids = linux::collect_pid_tree(pid);
@@ -506,12 +452,9 @@ pub fn kill_process_tree(pid: u32) {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
-        // No-op on unsupported platforms, fall back to tmux kill-session only
     }
 }
 
-/// SIGTERM every pid in reverse order (children first), wait briefly for
-/// graceful shutdown, then SIGKILL anything still alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_with_fallback(pids: &[u32]) {
     tracing::debug!(
@@ -540,8 +483,6 @@ fn kill_with_fallback(pids: &[u32]) {
     }
 }
 
-/// Portable "is this pid still around?" check via kill(pid, 0).
-/// EPERM means the process exists but we lack permission (still exists).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
     match kill(Pid::from_raw(pid as i32), None) {
@@ -551,14 +492,7 @@ fn process_exists(pid: u32) -> bool {
     }
 }
 
-/// Send SIGSTOP to a process and all its descendants. Used to pause
-/// the agent (claude) while a mobile client is reading tmux scrollback
-/// — without this, claude's continued output keeps pushing lines into
-/// scrollback under the reader and shifts what they're trying to read.
-///
-/// Paired with [`continue_process_tree`] which sends SIGCONT. The web
-/// server guarantees a SIGCONT on client disconnect so a dropped
-/// connection cannot leave the pane's process permanently suspended.
+/// Pauses output while a mobile client reads scrollback; the server guarantees SIGCONT on disconnect.
 pub fn stop_process_tree(pid: u32) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signal_process_tree(pid, Signal::SIGSTOP);
@@ -569,9 +503,6 @@ pub fn stop_process_tree(pid: u32) {
     }
 }
 
-/// Send SIGCONT to a process and all its descendants. Inverse of
-/// [`stop_process_tree`]; SIGCONT to a non-stopped process is a no-op,
-/// so this is safe to invoke unconditionally as cleanup.
 pub fn continue_process_tree(pid: u32) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signal_process_tree(pid, Signal::SIGCONT);
@@ -616,7 +547,7 @@ mod tests {
 
     #[test]
     fn processes_matching_empty_input_is_empty() {
-        assert!(processes_matching(&[], &[]).is_empty());
+        assert!(processes_matching(&[], &[], &[]).is_empty());
     }
 
     #[test]
@@ -627,18 +558,13 @@ mod tests {
         }
     }
 
-    /// A live process carrying a unique marker in its argv is matched by the
-    /// cmdline needle; a marker no process carries is not. Backs the #2994
-    /// orphan guard's fallback signal for non-hook agents.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn processes_matching_detects_live_process_by_cmdline() {
         let marker = format!("aoe_orphan_scan_marker_{}", std::process::id());
         let absent = format!("aoe_absent_scan_marker_{}", std::process::id());
 
-        // The marker rides as `$0` of a `sh` running a compound list, so sh
-        // does not exec-optimize away and stays alive (with the marker in
-        // argv) for the sleep.
+        // The marker rides as `$0` of a compound list so sh does not exec it away.
         let mut child = Command::new("sh")
             .arg("-c")
             .arg("sleep 30; true")
@@ -649,16 +575,12 @@ mod tests {
             .spawn()
             .expect("spawn marker process");
 
-        // env slot empty, cmdline slot carries the needle. Two candidates: the
-        // live marker and an absent one, testing both outcomes in one pass.
         let env = vec![String::new(), String::new()];
         let cmd = vec![Some(marker.clone()), Some(absent.clone())];
 
-        // Poll until the child's argv is observable (spawn returns before the
-        // kernel necessarily populates cmdline).
         let mut flags = vec![false, false];
         for _ in 0..100 {
-            flags = processes_matching(&env, &cmd);
+            flags = processes_matching(&env, &cmd, &[None, None]);
             if flags[0] {
                 break;
             }
@@ -675,19 +597,36 @@ mod tests {
         assert!(!flags[1], "a marker no live process carries must not match");
     }
 
-    /// The environment signal: a live process with `AOE_INSTANCE_ID=<marker>`
-    /// in its environment is matched by the anchored env needle even when the
-    /// marker is absent from argv. This is the argv-rewrite-proof identity
-    /// signal the #2994 guard relies on for hook-enabled agents. Linux-only:
-    /// `/proc/<pid>/environ` is a stable probe; macOS `ps -E` env visibility is
-    /// hardening-dependent and not asserted here.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn parent_and_argv0_reads_a_live_child() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read = loop {
+            let read = parent_and_argv0(child.id());
+            if read.as_ref().is_some_and(|(_, argv0)| argv0 == "sleep")
+                || Instant::now() >= deadline
+            {
+                break read;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(read, Some((std::process::id(), "sleep".to_string())));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn processes_matching_detects_live_process_by_env_entry() {
         let marker = format!("aoe_env_marker_{}", std::process::id());
 
-        // `sleep` keeps the process alive; the marker is only in the env, never
-        // in argv, so a match must come from the environ scan.
         let key = crate::tmux::env::AOE_INSTANCE_ID_KEY;
         let mut child = Command::new("sleep")
             .arg("30")
@@ -699,15 +638,14 @@ mod tests {
             .expect("spawn env-marker process");
 
         let env = vec![format!("{key}={marker}")];
-        // A prefix of the real value must NOT match (anchored entry, not prefix).
         let env_prefix = vec![format!("{key}={}", &marker[..marker.len() - 1])];
         let cmd = vec![None];
 
         let mut found = false;
         let mut prefix_hit = true;
         for _ in 0..100 {
-            found = processes_matching(&env, &cmd)[0];
-            prefix_hit = processes_matching(&env_prefix, &cmd)[0];
+            found = processes_matching(&env, &cmd, &[None])[0];
+            prefix_hit = processes_matching(&env_prefix, &cmd, &[None])[0];
             if found {
                 break;
             }
@@ -724,12 +662,7 @@ mod tests {
         );
     }
 
-    /// Restores the pre-test SIGINT/SIGQUIT disposition on drop. `#[serial]`
-    /// only keeps these tests from racing each other; it does nothing to
-    /// stop a mid-test `expect`/`assert!` panic from leaving process-wide
-    /// signal state mutated for the rest of the test binary's run, since
-    /// the harness catches per-test panics and keeps going. This guard
-    /// makes that restoration unconditional.
+    /// Restores signal dispositions even when a test panics.
     #[cfg(unix)]
     struct RestoreSignalsOnDrop {
         prev_sigint: Option<nix::sys::signal::SigAction>,
@@ -808,18 +741,11 @@ mod tests {
         );
         // SAFETY: see the test above; SIG_IGN is async-signal-safe.
         let prev_sigint = unsafe { sigaction(Signal::SIGINT, &ignore) }.expect("ignore SIGINT");
-        // This test only mutates SIGINT, so there is nothing to restore
-        // for SIGQUIT.
         let _restore = RestoreSignalsOnDrop {
             prev_sigint: Some(prev_sigint),
             prev_sigquit: None,
         };
 
-        // A shell that signals itself and only then prints: if the child
-        // inherits SIGINT ignored from the parent, the self-signal is a
-        // no-op and the shell keeps running to print "survived". If
-        // `reset_signals_on_exec` did its job, the default SIGINT action
-        // (terminate) kills the shell before the echo runs.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "kill -INT $$; echo survived"]);
         reset_signals_on_exec(&mut cmd);
@@ -846,12 +772,6 @@ mod tests {
         // requirement for sigaction calls made outside a signal handler.
         let baseline = unsafe { sigaction(Signal::SIGINT, &ignore) }.expect("ignore SIGINT");
 
-        // The guard is told to restore SIG_IGN (as if that's what the test
-        // found in place). Inside the panicking scope we then flip the
-        // disposition to SIG_DFL via `reset_ignored_signals_before_exec`,
-        // so a restore that only ran on normal return would leave SIG_DFL
-        // behind; only an unconditional (Drop-based) restore gets back to
-        // SIG_IGN across the unwind.
         let unwound = std::panic::catch_unwind(|| {
             let _restore = RestoreSignalsOnDrop {
                 prev_sigint: Some(ignore),
@@ -879,75 +799,31 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_descendants_from_map_empty() {
-        let children_map = HashMap::new();
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-        assert_eq!(pids, vec![100]);
-    }
-
-    #[test]
-    fn test_collect_descendants_from_map_single_child() {
-        let mut children_map = HashMap::new();
-        children_map.insert(100, vec![101]);
-
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-        assert_eq!(pids, vec![100, 101]);
-    }
-
-    #[test]
-    fn test_collect_descendants_from_map_multiple_children() {
-        let mut children_map = HashMap::new();
-        children_map.insert(100, vec![101, 102, 103]);
-
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-        assert_eq!(pids, vec![100, 101, 102, 103]);
-    }
-
-    #[test]
-    fn test_collect_descendants_from_map_nested() {
-        // Tree: 100 -> 101 -> 102 -> 103
-        let mut children_map = HashMap::new();
-        children_map.insert(100, vec![101]);
-        children_map.insert(101, vec![102]);
-        children_map.insert(102, vec![103]);
-
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-        assert_eq!(pids, vec![100, 101, 102, 103]);
-    }
-
-    #[test]
-    fn test_collect_descendants_from_map_branching() {
-        // Tree: 100 -> [101, 102], 101 -> [103, 104], 102 -> [105]
-        let mut children_map = HashMap::new();
-        children_map.insert(100, vec![101, 102]);
-        children_map.insert(101, vec![103, 104]);
-        children_map.insert(102, vec![105]);
-
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-
-        assert!(pids.contains(&100));
-        assert!(pids.contains(&101));
-        assert!(pids.contains(&102));
-        assert!(pids.contains(&103));
-        assert!(pids.contains(&104));
-        assert!(pids.contains(&105));
-        assert_eq!(pids.len(), 6);
-    }
-
-    #[test]
-    fn test_collect_descendants_unrelated_processes() {
-        let mut children_map = HashMap::new();
-        children_map.insert(200, vec![201, 202]);
-        children_map.insert(300, vec![301]);
-
-        let mut pids = vec![100];
-        collect_descendants_from_map(100, &children_map, &mut pids);
-        assert_eq!(pids, vec![100]);
+    fn collect_descendants_from_map_walks_only_the_root_subtree() {
+        let cases: [(&[(u32, &[u32])], &[u32]); 6] = [
+            (&[], &[100]),
+            (&[(100, &[101])], &[100, 101]),
+            (&[(100, &[101, 102, 103])], &[100, 101, 102, 103]),
+            (
+                &[(100, &[101]), (101, &[102]), (102, &[103])],
+                &[100, 101, 102, 103],
+            ),
+            (
+                &[(100, &[101, 102]), (101, &[103, 104]), (102, &[105])],
+                &[100, 101, 102, 103, 104, 105],
+            ),
+            (&[(200, &[201, 202]), (300, &[301])], &[100]),
+        ];
+        for (edges, expected) in cases {
+            let children_map: HashMap<u32, Vec<u32>> = edges
+                .iter()
+                .map(|(parent, kids)| (*parent, kids.to_vec()))
+                .collect();
+            let mut pids = vec![100];
+            collect_descendants_from_map(100, &children_map, &mut pids);
+            pids.sort_unstable();
+            assert_eq!(pids, expected, "{edges:?}");
+        }
     }
 
     #[test]
@@ -964,6 +840,24 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg(unix)]
+    fn assert_child_reaped(pid: u32) {
+        let mut status = 0;
+        let result = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if result == 0 {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+                libc::waitpid(pid as i32, &mut status, 0);
+            }
+        }
+        assert_eq!(
+            result, -1,
+            "timeout must reap its direct child before returning"
+        );
+        assert_eq!(error, Some(libc::ECHILD));
+    }
+
     #[test]
     #[cfg(unix)]
     fn wait_with_timeout_kills_child_that_outlives_deadline() {
@@ -971,6 +865,12 @@ mod tests {
 
         let start = Instant::now();
         let status = wait_with_timeout(&mut child, Duration::from_millis(200)).unwrap();
+        assert_child_reaped(child.id());
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
         assert!(
             status.is_none(),
             "expected the timeout to fire and kill the child"
@@ -998,11 +898,34 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn run_with_timeout_kills_child_that_outlives_deadline() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::{net::UnixStream, process::CommandExt};
+
+        let (mut pid_reader, pid_writer) = UnixStream::pair().unwrap();
+        pid_reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut cmd = Command::new("sleep");
         cmd.arg("5");
+        unsafe {
+            cmd.pre_exec(move || {
+                let pid = libc::getpid().to_ne_bytes();
+                let written = libc::write(pid_writer.as_raw_fd(), pid.as_ptr().cast(), pid.len());
+                if written != pid.len() as isize {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let start = Instant::now();
         let result = run_with_timeout(&mut cmd, Duration::from_millis(300)).unwrap();
+        let mut pid = [0; std::mem::size_of::<libc::pid_t>()];
+        pid_reader
+            .read_exact(&mut pid)
+            .expect("child must publish its PID before exec");
+        assert_child_reaped(libc::pid_t::from_ne_bytes(pid) as u32);
         assert!(
             result.is_none(),
             "expected the timeout to fire and kill the child"
@@ -1063,11 +986,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn run_with_timeout_does_not_wait_for_descendant_output_writer() {
-        // The immediate child (sh) exits fast but backgrounds a `sleep` that
-        // retains stdout/stderr. Output capture must read the current regular
-        // file contents without waiting for that descendant to close its
-        // inherited handles. `sleep 10` (>> the 4s assertion) ensures an
-        // inherited pipe plus an unbounded drain would visibly fail.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 10 & printf done"]);
 

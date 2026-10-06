@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buttonMouseBytes, wheelMouseBytes, wheelNotches } from "../liveMouse";
+import { cursorLineIndex, pointerPaneCell, buttonMouseBytes, wheelMouseBytes, wheelNotches } from "../liveMouse";
 
 const bytes = (...n: number[]) => new Uint8Array(n);
 const ascii = (s: string) => new Uint8Array([...s].map((c) => c.charCodeAt(0)));
@@ -11,7 +11,6 @@ describe("wheelMouseBytes", () => {
   });
 
   it("encodes legacy X10 wheel up/down (value + 32, ESC [ M prefix)", () => {
-    // wheel up = button 64 -> 0x60; col/row 3 -> 0x23.
     expect(wheelMouseBytes(true, false, 3, 3)).toEqual(bytes(0x1b, 0x5b, 0x4d, 64 + 32, 3 + 32, 3 + 32));
     expect(wheelMouseBytes(false, false, 3, 3)).toEqual(bytes(0x1b, 0x5b, 0x4d, 65 + 32, 3 + 32, 3 + 32));
   });
@@ -30,7 +29,6 @@ describe("buttonMouseBytes", () => {
     expect(buttonMouseBytes(0, false, false, true, 5, 7)).toEqual(ascii("\x1b[<0;5;7M"));
     expect(buttonMouseBytes(1, false, false, true, 5, 7)).toEqual(ascii("\x1b[<1;5;7M"));
     expect(buttonMouseBytes(2, false, false, true, 5, 7)).toEqual(ascii("\x1b[<2;5;7M"));
-    // Release keeps button identity but ends with lowercase m.
     expect(buttonMouseBytes(0, true, false, true, 5, 7)).toEqual(ascii("\x1b[<0;5;7m"));
   });
 
@@ -72,5 +70,60 @@ describe("wheelNotches", () => {
 
   it("is a no-op for a zero threshold", () => {
     expect(wheelNotches(99, 0, 8)).toEqual({ notches: 0, remainder: 99 });
+  });
+});
+
+describe("cursorLineIndex", () => {
+  it("indexes the live edge when every line fits on screen", () => {
+    expect(cursorLineIndex(72, 72, 63)).toBe(63);
+  });
+
+  it("keeps the mapping when scrolled back (screenRows < lines.length)", () => {
+    expect(cursorLineIndex(120, 72, 0)).toBe(48);
+    expect(cursorLineIndex(120, 72, 63)).toBe(111);
+  });
+
+  it("clamps the live edge at zero when the viewport is taller than the capture", () => {
+    expect(cursorLineIndex(5, 72, 3)).toBe(3);
+  });
+});
+
+describe("pointerPaneCell", () => {
+  it("is the identity when pane 0 sits at the window origin", () => {
+    expect(pointerPaneCell(10, 5, { cols: 80, rows: 24 })).toEqual({ col: 10, row: 6 });
+    expect(pointerPaneCell(10, 5, { cols: 80, rows: 24, left: 0, top: 0 })).toEqual({
+      col: 10,
+      row: 6,
+    });
+  });
+
+  it("subtracts a non-zero pane origin", () => {
+    expect(pointerPaneCell(10, 5, { cols: 164, rows: 71, left: 0, top: 1 })).toEqual({
+      col: 10,
+      row: 5,
+    });
+    expect(pointerPaneCell(340, 5, { cols: 164, rows: 71, left: 165, top: 1 })).toEqual({
+      col: 164,
+      row: 5,
+    });
+    expect(pointerPaneCell(170, 5, { cols: 164, rows: 71, left: 165, top: 1 })).toEqual({
+      col: 5,
+      row: 5,
+    });
+  });
+
+  it("clamps to pane 0's rectangle", () => {
+    expect(pointerPaneCell(500, 100, { cols: 164, rows: 71, left: 0, top: 1 })).toEqual({
+      col: 164,
+      row: 71,
+    });
+    expect(pointerPaneCell(0, 0, { cols: 164, rows: 71, left: 0, top: 1 })).toEqual({
+      col: 1,
+      row: 1,
+    });
+  });
+
+  it("treats a missing rectangle as a 1x1 pane", () => {
+    expect(pointerPaneCell(7, 9, null)).toEqual({ col: 1, row: 1 });
   });
 });

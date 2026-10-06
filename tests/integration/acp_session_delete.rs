@@ -23,10 +23,14 @@ use crate::common::{shim_path, shim_ready};
 
 fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> SpawnConfig {
     SpawnConfig {
+        wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: "node".into(),
+            command: crate::common::shim_node()
+                .expect("shim prerequisite")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![shim.to_string_lossy().to_string()],
             description: "session/delete shim".into(),
             env_allowlist: None,
@@ -36,15 +40,19 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         provider_env: env,
         host_environment: vec![],
         default_effort: None,
+        default_effort_explicit: false,
         default_mode: None,
+        default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        generation: 0,
         artifact_dir: None,
         sandbox_info: None,
         source_profile: None,
         mcp_servers: Vec::new(),
+        claude_store_pin: None,
     }
 }
 
@@ -77,6 +85,7 @@ async fn drive_handshake_and_capture_session_id(
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn session_delete_called_when_capability_advertised() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");
@@ -120,6 +129,7 @@ async fn session_delete_called_when_capability_advertised() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn session_delete_unsupported_when_capability_absent() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");
@@ -150,6 +160,7 @@ async fn session_delete_unsupported_when_capability_absent() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn session_delete_timeout_does_not_hang() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");

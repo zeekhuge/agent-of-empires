@@ -11,9 +11,10 @@ import {
 } from "react";
 import { Puzzle } from "lucide-react";
 import { useMatch, useNavigate, useSearchParams } from "react-router-dom";
-import { IDLE_DECAY_WINDOW_MS, isSessionActive } from "./lib/session";
+import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale } from "./lib/diffSelection";
 import { useSessions } from "./hooks/useSessions";
+import { useAttentionCounts } from "./hooks/useAttentionCounts";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { clearAcpCache } from "./hooks/useAcpSession";
 import { clearDraft, sweepOrphanDrafts } from "./lib/acpDrafts";
@@ -30,12 +31,13 @@ import { PluginUiProvider, usePluginUiEntries } from "./lib/pluginUiContext";
 import { buildSortValueMap, pluginSortSpecs } from "./lib/pluginUi";
 import type { PluginSortContext, SidebarSortMode } from "./lib/sidebarSort";
 import { nextAttentionSessionId, sessionNeedsAttention, workspaceIsTrashed } from "./lib/sidebarSort";
-import { useSidebarSortMode } from "./hooks/useSidebarSortMode";
-import { useSidebarAxis } from "./hooks/useSidebarAxis";
+import { useSidebarAxis, useSidebarSortMode } from "./hooks/useSidebarPrefs";
 import { repoGroupToSidebarGroup, type SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import type { ResolvedTheme } from "./lib/theme";
+import { getAttentionBadgeColors } from "./lib/attentionBadgeColors";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
@@ -51,7 +53,7 @@ import { useIsWideViewport } from "./hooks/useIsWideViewport";
 import type { RightPanelView } from "./lib/rightPanelView";
 import { usePaneLayout, dockTabs, dockGroups, dockOf, isActiveTab, isDockCollapsed } from "./lib/paneLayout";
 import { isPluginPaneId, resolvePaneIcon, usePluginPanes, type PluginPane } from "./lib/pluginPanes";
-import { PluginPaneBody } from "./components/plugin/PluginSlots";
+import { PluginPaneBody } from "./components/plugin/PluginPane";
 import { TOUR_ANCHORS, tourAnchor } from "./lib/tourSteps";
 import {
   deleteWorkspaceSessions,
@@ -59,6 +61,7 @@ import {
   restoreSessions,
   trashedWorkspaceRestoreIds,
   trashSessions,
+  sessionsSharingWorktree,
   workspaceCleanupDefaults,
 } from "./lib/trashActions";
 import {
@@ -91,17 +94,24 @@ import {
 import type { DeleteSessionOptions, ServerAbout } from "./lib/api";
 import { getClientCapabilities } from "./lib/clientCapabilities";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
-import { IdleDecayWindowContext, parseIdleDecayWindowMs, useIdleDecayWindowMs } from "./lib/idleDecay";
+import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
 import { parseSessionColorsEnabled, SessionColorsContext } from "./lib/sessionColors";
+import { fetchActiveProfileSettings } from "./lib/appSettings";
+import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
 import { toastBus, reportError } from "./lib/toastBus";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
-import { OPEN_SESSION_EVENT } from "./lib/sessionRoute";
+import { NAVIGATE_EVENT, OPEN_SESSION_EVENT } from "./lib/sessionRoute";
 import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
-import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "./lib/mobileKeyboardProxy";
+import {
+  clearMobileKeyboardProxyInput,
+  deliverMobileKeyboardProxyInput,
+  forwardTerminalBeforeInput,
+} from "./lib/mobileKeyboardProxy";
 import { hydrateWebUiStateFromServer, initWebUiSync } from "./lib/webUiSync";
-import { WorkspaceSidebar, SnoozeModal } from "./components/WorkspaceSidebar";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { SnoozeModal } from "./components/sidebar/SnoozeModal";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
@@ -170,7 +180,7 @@ export default function App() {
   // The pre-React /theme-bootstrap.js (referenced from index.html)
   // paints the cached theme before hydration; this hook keeps it in
   // sync with the server's view.
-  useResolvedTheme();
+  const resolvedTheme = useResolvedTheme();
   const [loginRequired, setLoginRequired] = useState<boolean | null>(null);
   const [loginAuthenticated, setLoginAuthenticated] = useState(true);
   const [tokenExpired, setTokenExpired] = useState(false);
@@ -178,16 +188,18 @@ export default function App() {
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [sessionColorsEnabled, setSessionColorsEnabled] = useState(true);
+  const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
 
   const applyAppSettings = useCallback((settings: Record<string, unknown> | null | undefined) => {
     setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
     setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
     setSessionRowTagMode(parseSessionRowTagMode(settings));
     setSessionColorsEnabled(parseSessionColorsEnabled(settings));
+    setSystemHealthEnabled(parseSystemHealthEnabled(settings));
   }, []);
 
   const refreshAppSettings = useCallback(async () => {
-    applyAppSettings(await fetchSettings());
+    applyAppSettings(await fetchActiveProfileSettings());
   }, [applyAppSettings]);
 
   useEffect(() => {
@@ -209,16 +221,18 @@ export default function App() {
     return () => window.removeEventListener(LOGIN_REQUIRED_EVENT, onLoginRequired);
   }, []);
 
+  // Settings are read once the login gate says they can be: on a
+  // login-required server an early read is rejected, and nothing would fetch
+  // again afterwards, so the whole session would run on defaults.
   useEffect(() => {
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
+      if (!required || authenticated) {
+        void refreshAppSettings();
+      }
     });
-  }, []);
-
-  useEffect(() => {
-    fetchSettings().then(applyAppSettings);
-  }, [applyAppSettings]);
+  }, [refreshAppSettings]);
 
   const handleTokenSuccess = () => {
     setTokenExpired(false);
@@ -226,11 +240,16 @@ export default function App() {
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
+      if (!required || authenticated) {
+        void refreshAppSettings();
+      }
     });
   };
 
   const handleLoginSuccess = () => {
     setLoginAuthenticated(true);
+    // First point at which settings are readable on a login-walled server.
+    void refreshAppSettings();
     // Reset dedup flags so a future session expiry can re-fire the event.
     resetTokenExpired();
   };
@@ -262,17 +281,20 @@ export default function App() {
       <UnreadIndicatorContext.Provider value={unreadIndicatorEnabled}>
         <SessionRowTagContext.Provider value={sessionRowTagMode}>
           <SessionColorsContext.Provider value={sessionColorsEnabled}>
-            {/* PluginUiProvider must sit above AppContent: AppContent itself reads
+            <SystemHealthEnabledContext.Provider value={systemHealthEnabled}>
+              {/* PluginUiProvider must sit above AppContent: AppContent itself reads
                 the plugin UI snapshot (usePluginPanes), so the provider can't live
                 inside its own return. */}
-            <PluginUiProvider>
-              <AppContent
-                loginRequired={loginRequired}
-                onLogout={handleLogout}
-                onSettingsRefresh={refreshAppSettings}
-              />
-            </PluginUiProvider>
-            <ElevationPrompt />
+              <PluginUiProvider>
+                <AppContent
+                  loginRequired={loginRequired}
+                  onLogout={handleLogout}
+                  onSettingsRefresh={refreshAppSettings}
+                  resolvedTheme={resolvedTheme}
+                />
+              </PluginUiProvider>
+              <ElevationPrompt />
+            </SystemHealthEnabledContext.Provider>
           </SessionColorsContext.Provider>
         </SessionRowTagContext.Provider>
       </UnreadIndicatorContext.Provider>
@@ -300,10 +322,12 @@ function AppContent({
   loginRequired,
   onLogout,
   onSettingsRefresh,
+  resolvedTheme,
 }: {
   loginRequired: boolean;
   onLogout: () => void;
   onSettingsRefresh: () => Promise<void> | void;
+  resolvedTheme: ResolvedTheme | null;
 }) {
   useDashboardPresence();
   // Wire the localStorage write chokepoint and pull the server-side UI-state
@@ -320,7 +344,6 @@ function AppContent({
 
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const idleDecayWindowMs = useIdleDecayWindowMs();
   const { settings: webSettings } = useWebSettings();
   const sessionMatch = useMatch("/session/:sessionId");
   const settingsRootMatch = useMatch("/settings");
@@ -348,6 +371,9 @@ function AppContent({
   // every one of its sessions is trashed, and Restore/Delete then cover all of
   // them. See #2533.
   const trashedWorkspaces = useMemo(() => workspaces.filter(workspaceIsTrashed), [workspaces]);
+
+  const { unreadCount, waitingCount } = useAttentionCounts(sessions, activeSessionId);
+  const attentionBadgeColors = useMemo(() => getAttentionBadgeColors(resolvedTheme), [resolvedTheme]);
 
   // Remember the active session and restore it on a PWA relaunch (#2103).
   useLastSessionRestore({ activeSessionId, sessions, sessionsLoaded });
@@ -756,6 +782,12 @@ function AppContent({
     ...(activeSession?.view === "structured" ? ["agents"] : []),
     ...(caps.cityhall ? [] : pluginPanes.map((p) => p.id)),
   ];
+  // The mobile picker/single-pane view reuses this exact list (minus
+  // "terminal", desktop's multi-instance extra-terminal dock, which has no
+  // single-pane mobile equivalent) so its available views can't drift from
+  // desktop's capability/session gating the way the sub-agents and Files
+  // panes previously did.
+  const mobilePaneIds = allPaneIds.filter((id) => id !== "terminal");
 
   // Fetch the diff when the panel is actually showing: on desktop when the
   // split is expanded, on mobile when the diff view is the active pane.
@@ -775,7 +807,7 @@ function AppContent({
   const diffComments = useDiffComments(activeSessionId);
   const commentsEnabled = activeSession?.view === "structured";
   // Sending does not require a live worker: the diff-comments handler runs the
-  // same auto-wake as a plain composer prompt (touch_and_wake_if_sunk +
+  // same auto-wake as a plain composer prompt (touch_on_prompt_and_wake_if_sunk +
   // trigger_resume_background, #1748), so an archived / snoozed / idle-dormant
   // session respawns its worker on send instead of sinking the prompt. A
   // trashed session is the one exception: the reconciler never resumes it, so
@@ -841,11 +873,14 @@ function AppContent({
     setPairedMounted(true);
   }
 
-  // A plugin pane promoted into the mobile main pane can vanish (plugin
-  // unloaded, or the new session has no such pane). Fall back to the agent
-  // view so the user is never stranded on a blank pane. Mirrors the diff /
-  // paired guards above; render-phase derivation per the block at the top.
-  if (isPluginPaneId(rightPanelView) && !pluginPanes.some((p) => p.id === rightPanelView)) {
+  // A gated mobile view (a builtin pane like diff/files/agents, or a plugin
+  // pane) can vanish out from under the current selection: plugin unloaded,
+  // capability change, or the session's structured-view state changed. Fall
+  // back to the agent view so the user is never stranded on a blank pane.
+  // Mirrors the paired guard above; render-phase derivation per the block at
+  // the top.
+  const isGatedBuiltinView = rightPanelView === "diff" || rightPanelView === "files" || rightPanelView === "agents";
+  if ((isGatedBuiltinView || isPluginPaneId(rightPanelView)) && !mobilePaneIds.includes(rightPanelView)) {
     setRightPanelView("agent");
   }
 
@@ -870,45 +905,27 @@ function AppContent({
     }
   };
 
-  // The keyboard proxy survives terminal mounts so iOS can retain the focus
-  // authorized by a sidebar tap. Drop its receiver only at a real session
-  // boundary: clearing it while reselecting the active session leaves that
-  // still-mounted terminal without anything to re-register it.
+  // Preserve the gesture-authorized proxy, but never carry its edits across
+  // sessions or mobile surfaces. Reselecting the same target keeps its receiver.
   const keyboardProxySessionIdRef = useRef(activeSessionId);
-  const transitionKeyboardProxy = useCallback((nextSessionId: string | null) => {
-    if (keyboardProxySessionIdRef.current === nextSessionId) return;
+  const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
+  const transitionKeyboardProxy = useCallback((nextSessionId: string | null, nextView: RightPanelView) => {
+    if (keyboardProxySessionIdRef.current === nextSessionId && keyboardProxyViewRef.current === nextView) return;
     keyboardProxySessionIdRef.current = nextSessionId;
+    keyboardProxyViewRef.current = nextView;
+    if (keyboardProxyRef.current) keyboardProxyRef.current.value = "";
     clearMobileKeyboardProxyInput();
   }, []);
 
-  // Sidebar selection clears before the proxy can accept another edit. This
-  // also covers browser history and every other route change before the next
-  // input event, without clearing an unchanged session.
+  // Cover history and programmatic switches before the next input event.
   useLayoutEffect(() => {
-    transitionKeyboardProxy(activeSessionId);
-  }, [activeSessionId, transitionKeyboardProxy]);
+    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent");
+  }, [activeSessionId, singlePane, rightPanelView, transitionKeyboardProxy]);
 
   useEffect(() => {
     const proxy = keyboardProxy;
     if (!proxy) return;
-    const onBeforeInput = (e: InputEvent) => {
-      switch (e.inputType) {
-        case "insertText":
-        case "insertLineBreak":
-        case "insertParagraph":
-        case "deleteContentBackward":
-        case "insertFromPaste":
-          e.preventDefault();
-          deliverMobileKeyboardProxyInput({
-            inputType: e.inputType,
-            data: e.data,
-            isComposing: e.isComposing,
-          });
-          break;
-        default:
-          break;
-      }
-    };
+    const onBeforeInput = (e: InputEvent) => forwardTerminalBeforeInput(e, deliverMobileKeyboardProxyInput);
     proxy.addEventListener("beforeinput", onBeforeInput);
     return () => proxy.removeEventListener("beforeinput", onBeforeInput);
   }, [keyboardProxy]);
@@ -924,12 +941,12 @@ function AppContent({
   );
 
   const handleSelectSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, path?: string) => {
       const ws = workspaces.find((w) => w.sessions.some((s) => s.id === sessionId));
       if (ws) {
         const picked = ws.sessions.find((s) => s.id === sessionId);
-        transitionKeyboardProxy(sessionId);
-        navigate(`/session/${encodeURIComponent(sessionId)}`);
+        transitionKeyboardProxy(sessionId, sessionId === activeSessionId && singlePane ? rightPanelView : "agent");
+        navigate(path ?? `/session/${encodeURIComponent(sessionId)}`);
         // iOS does not permit a session's asynchronously mounted terminal
         // input to inherit this sidebar tap's keyboard authorization. The
         // persistent keyboard input keeps the gesture-authorized focus while
@@ -951,18 +968,33 @@ function AppContent({
           focusAgentInput(picked);
         }
         if (window.innerWidth < 768) setSidebarOpen(false);
+      } else if (path) {
+        // Not yet in the locally known workspace list (e.g. a session a
+        // plugin just created); the route itself resolves the session
+        // independently of this list, so a bare navigation still works.
+        navigate(path);
+        if (window.innerWidth < 768) setSidebarOpen(false);
       }
     },
-    [navigate, workspaces, focusAgentInput, isCoarse, transitionKeyboardProxy, webSettings.autoOpenKeyboard],
+    [
+      navigate,
+      workspaces,
+      focusAgentInput,
+      isCoarse,
+      transitionKeyboardProxy,
+      webSettings.autoOpenKeyboard,
+      activeSessionId,
+      singlePane,
+      rightPanelView,
+    ],
   );
 
-  const handleSelectWorkspace = (workspaceId: string) => {
+  const handleSelectWorkspace = (workspaceId: string, sessionId: string | null) => {
     const ws = workspaces.find((w) => w.id === workspaceId);
     if (ws) {
-      const running = ws.sessions.find((s) => isSessionActive(s, idleDecayWindowMs));
-      const picked = running ?? ws.sessions[0] ?? null;
+      const picked = ws.sessions.find((s) => s.id === sessionId);
       if (picked) {
-        transitionKeyboardProxy(picked.id);
+        transitionKeyboardProxy(picked.id, picked.id === activeSessionId && singlePane ? rightPanelView : "agent");
         navigate(`/session/${encodeURIComponent(picked.id)}`);
         // See handleSelectSession: keep focus on the persistent keyboard input
         // until the selected surface can receive it.
@@ -978,7 +1010,7 @@ function AppContent({
           focusAgentInput(picked);
         }
       } else {
-        transitionKeyboardProxy(null);
+        transitionKeyboardProxy(null, "agent");
         navigate("/");
       }
     }
@@ -991,18 +1023,32 @@ function AppContent({
   // the user taps it; navigate to the session that triggered the push.
   useEffect(() => {
     const onOpen = (e: Event) => {
-      const detail = (e as CustomEvent).detail as { sessionId?: string } | undefined;
+      const detail = (e as CustomEvent).detail as { sessionId?: string; path?: string } | undefined;
       if (detail?.sessionId) {
-        handleSelectSession(detail.sessionId);
+        handleSelectSession(detail.sessionId, detail.path);
       }
     };
     window.addEventListener(OPEN_SESSION_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SESSION_EVENT, onOpen);
   }, [handleSelectSession]);
 
+  // A plugin-supplied link that resolves to aoe's own origin navigates via
+  // the router instead of opening a new tab.
+  useEffect(() => {
+    const onNavigate = (e: Event) => {
+      const detail = (e as CustomEvent).detail as { path?: string } | undefined;
+      if (!detail?.path) return;
+      navigate(detail.path);
+      // See handleSelectSession: a mobile sidebar left open would cover the destination.
+      if (window.innerWidth < 768) setSidebarOpen(false);
+    };
+    window.addEventListener(NAVIGATE_EVENT, onNavigate);
+    return () => window.removeEventListener(NAVIGATE_EVENT, onNavigate);
+  }, [navigate]);
+
   const [wizardPrefill, setWizardPrefill] = useState<WizardPrefill | undefined>(undefined);
-  const [deletingWorkspaceId, setDeletingWorkspaceId] = useState<string | null>(null);
-  const [stoppingWorkspaceId, setStoppingWorkspaceId] = useState<string | null>(null);
+  const [deletingSessionIds, setDeletingSessionIds] = useState<string[] | null>(null);
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tour gates auto-launch on an explicit loaded flag instead.
@@ -1069,10 +1115,17 @@ function AppContent({
     void setTelemetryConsent(enabled);
   }, []);
 
-  const deletingWorkspace = deletingWorkspaceId ? workspaces.find((w) => w.id === deletingWorkspaceId) : null;
-  const deletingSessions = deletingWorkspace?.sessions ?? [];
+  // Ids, not a workspace id: a sidebar group slice covers only some of its workspace's sessions.
+  const deletingSessions = useMemo(
+    () =>
+      (deletingSessionIds ?? []).flatMap((id) => {
+        const session = sessions.find((s) => s.id === id);
+        return session ? [session] : [];
+      }),
+    [deletingSessionIds, sessions],
+  );
   const liveDeletingSessions = deletingSessions.filter((session) => !session.trashed_at);
-  const deletingSession = deletingWorkspace?.sessions[0] ?? null;
+  const deletingSession = deletingSessions[0] ?? null;
   const deletingDefaultToTrash = liveDeletingSessions.some((session) => session.cleanup_defaults.delete_to_trash);
   const deletingCleanupDefaults = deletingSession
     ? {
@@ -1080,20 +1133,23 @@ function AppContent({
         ...workspaceCleanupDefaults(deletingSessions),
       }
     : null;
+  const deletingWorktreeSharedWith = useMemo(
+    () => sessionsSharingWorktree(deletingSessions, sessions).map((session) => session.title),
+    [deletingSessions, sessions],
+  );
   const deletingBranchName =
     deletingSessions.find((session) => session.branch)?.branch ?? deletingSession?.branch ?? null;
 
-  const handleDeleteSession = useCallback((workspaceId: string) => {
-    setDeletingWorkspaceId(workspaceId);
+  const handleDeleteSession = useCallback((sessionIds: string[]) => {
+    setDeletingSessionIds(sessionIds);
   }, []);
 
   const handleConfirmDelete = async (options: DeleteSessionOptions) => {
-    if (!deletingWorkspace) return;
-    const sessions = deletingWorkspace.sessions;
+    if (deletingSessions.length === 0) return;
     // Close the dialog immediately; the loop, ordering, and toast logic live
     // in deleteWorkspaceSessions so they are unit-testable without the bundle.
-    setDeletingWorkspaceId(null);
-    await deleteWorkspaceSessions(sessions, options, activeSessionId, {
+    setDeletingSessionIds(null);
+    await deleteWorkspaceSessions(deletingSessions, options, activeSessionId, {
       setStatus: setSessionStatus,
       // Drop a deleted session's local-only state (#1358 acp cache + draft,
       // #1842 diff comments). Cross-tab / cross-device deletes fall to the
@@ -1166,14 +1222,13 @@ function AppContent({
   // Move-to-trash path (#2489): the safe default. Unlike permanent delete it
   // deliberately KEEPS the per-session acp cache, draft, and stored comments
   // so a restore is faithful; only purge clears them. Trashes every session
-  // in the workspace so a multi-session workspace sinks as a whole.
+  // in the row together.
   const handleConfirmTrash = async () => {
-    if (!deletingWorkspace) return;
-    const ids = deletingWorkspace.sessions.map((s) => s.id);
+    const ids = deletingSessions.map((s) => s.id);
     if (ids.length === 0) return;
     const wasActive = activeSessionId != null && ids.includes(activeSessionId);
 
-    setDeletingWorkspaceId(null);
+    setDeletingSessionIds(null);
     for (const id of ids) setSessionStatus(id, "Stopped");
     if (wasActive) {
       navigate("/");
@@ -1196,11 +1251,10 @@ function AppContent({
     [applySession],
   );
 
-  const stoppingWorkspace = stoppingWorkspaceId ? workspaces.find((w) => w.id === stoppingWorkspaceId) : null;
-  const stoppingSession = stoppingWorkspace?.sessions[0] ?? null;
+  const stoppingSession = stoppingSessionId ? (sessions.find((s) => s.id === stoppingSessionId) ?? null) : null;
 
-  const handleStopSession = useCallback((workspaceId: string) => {
-    setStoppingWorkspaceId(workspaceId);
+  const handleStopSession = useCallback((sessionId: string) => {
+    setStoppingSessionId(sessionId);
   }, []);
 
   const handleConfirmStop = useCallback(async () => {
@@ -1209,7 +1263,7 @@ function AppContent({
 
     // Close the dialog and show "Stopped" immediately; the 2s status poller
     // reconciles the true state and corrects this if the request fails.
-    setStoppingWorkspaceId(null);
+    setStoppingSessionId(null);
     setSessionStatus(sessionId, "Stopped");
 
     const result = await stopSession(sessionId);
@@ -1234,32 +1288,37 @@ function AppContent({
     const { sessionId, toStructured } = switchViewTarget;
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    const result = toStructured ? await acpEnable(sessionId) : await acpDisable(sessionId);
-    setSwitchViewTarget(null);
-    if (!result) {
-      toastBus.handler?.error(`Failed to switch to ${toStructured ? "structured view" : "terminal"}`);
-      return;
+    if (toStructured) {
+      const enabled = await acpEnable(sessionId);
+      setSwitchViewTarget(null);
+      if (!enabled) {
+        toastBus.handler?.error("Failed to switch to structured view");
+        return;
+      }
+    } else {
+      const disabled = await acpDisable(sessionId);
+      setSwitchViewTarget(null);
+      if (!disabled.ok) {
+        toastBus.handler?.error(disabled.message ?? "Failed to switch to terminal");
+        return;
+      }
     }
     toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`);
   }, [switchViewTarget]);
 
   const handleStartSession = useCallback(
-    async (workspaceId: string) => {
-      const ws = workspaces.find((w) => w.id === workspaceId);
-      const session = ws?.sessions[0];
-      if (!session) return;
-
+    async (sessionId: string) => {
       // Optimistic Starting; the status poller reconciles to the real state.
-      setSessionStatus(session.id, "Starting");
-      const result = await startSession(session.id);
+      setSessionStatus(sessionId, "Starting");
+      const result = await startSession(sessionId);
       if (!result) {
-        setSessionStatus(session.id, "Error");
+        setSessionStatus(sessionId, "Error");
         toastBus.handler?.error("Failed to start session");
         return;
       }
-      toastBus.handler?.info("Session started");
+      toastBus.handler?.info(result.message ?? "Session started");
     },
-    [workspaces, setSessionStatus],
+    [setSessionStatus],
   );
 
   const handleCreateSession = useCallback(
@@ -1269,6 +1328,10 @@ function AppContent({
         .sort((a, b) => (b.last_accessed_at ?? "").localeCompare(a.last_accessed_at ?? ""));
       const latest = projectSessions[0];
 
+      // Quick-create skips ProjectStep's selection, which is what normally reports the override.
+      const key = normalizeProjectPathKey(repoPath);
+      const registered = projects.find((p) => normalizeProjectPathKey(p.path) === key);
+
       setWizardPrefill({
         path: repoPath,
         tool: latest?.tool ?? "claude",
@@ -1276,10 +1339,11 @@ function AppContent({
         sandboxEnabled: latest?.is_sandboxed ?? false,
         profile: latest?.profile || undefined,
         group: latest?.group_path || undefined,
+        worktreeEnabled: registered?.overrides?.worktree_enabled,
       });
       setShowSessionWizard(true);
     },
-    [sessions],
+    [sessions, projects],
   );
 
   // Pin a repo so its header persists with zero sessions. If the repo is
@@ -1331,6 +1395,25 @@ function AppContent({
   const handleAddProject = useCallback(() => setProjectForm({ editProject: null }), []);
   const handleEditProject = useCallback((project: ProjectInfo) => setProjectForm({ editProject: project }), []);
 
+  // A group with live sessions may be unregistered; register it globally before editing.
+  const handleEditProjectSettings = useCallback(
+    async (group: SidebarGroup) => {
+      if (group.registeredProjects.length > 0) {
+        setProjectForm({ editProject: group.registeredProjects[0]! });
+        return;
+      }
+      if (!group.repoPath) return;
+      const res = await createProject({ path: group.repoPath, scope: "global" });
+      if (!res.ok || !res.project) {
+        toastBus.handler?.error(res.error ?? "Failed to register project");
+        return;
+      }
+      await refreshProjects();
+      setProjectForm({ editProject: res.project });
+    },
+    [refreshProjects],
+  );
+
   // Remove a saved project: delete every registration for its path, then
   // refresh. Confirms first since it is not undoable. See #2212.
   const handleRemoveProject = useCallback(
@@ -1375,10 +1458,14 @@ function AppContent({
     }
   }, [isMdUp, rightDockCollapsed, setDockCollapsed, availableRightGroups.length, openTab]);
 
-  const handlePickView = useCallback((view: RightPanelView) => {
-    setRightPanelView(view);
-    setPickerOpen(false);
-  }, []);
+  const handlePickView = useCallback(
+    (view: RightPanelView) => {
+      transitionKeyboardProxy(activeSessionId, view);
+      setRightPanelView(view);
+      setPickerOpen(false);
+    },
+    [activeSessionId, transitionKeyboardProxy],
+  );
 
   const handleSelectFile = useCallback((path: string, repoName?: string, line?: number) => {
     setSelectedFile({ path, repoName, line });
@@ -1613,12 +1700,12 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
-          if (deletingWorkspaceId) {
-            setDeletingWorkspaceId(null);
+          if (deletingSessionIds) {
+            setDeletingSessionIds(null);
             return;
           }
-          if (stoppingWorkspaceId) {
-            setStoppingWorkspaceId(null);
+          if (stoppingSessionId) {
+            setStoppingSessionId(null);
             return;
           }
           if (showPalette) {
@@ -1646,8 +1733,8 @@ function AppContent({
         toggleDiff,
         toggleRightDock,
         showPalette,
-        deletingWorkspaceId,
-        stoppingWorkspaceId,
+        deletingSessionIds,
+        stoppingSessionId,
         showSettings,
         handleCloseSettings,
         navigate,
@@ -1794,7 +1881,8 @@ function AppContent({
         <MobileMainPane
           view={rightPanelView}
           pluginPanes={pluginPanes}
-          onBackToAgent={() => setRightPanelView("agent")}
+          onBackToAgent={() => handlePickView("agent")}
+          onOpenAgentsPane={() => handlePickView("agents")}
           pairedMounted={pairedMounted}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
@@ -1885,6 +1973,7 @@ function AppContent({
                         key={activeSessionId}
                         sessionId={activeSessionId!}
                         acpWorkerState={activeSession.acp_worker_state ?? "absent"}
+                        rateLimitAutoResume={activeSession.rate_limit_auto_resume}
                         tool={activeSession.tool}
                         acpAgent={activeSession.acp_agent ?? null}
                         clearAliases={activeSession.clear_aliases}
@@ -2171,9 +2260,6 @@ function AppContent({
 
   return (
     <AcpPrefsProvider value={acpPrefs}>
-      {/* The daemon now owns the prompt queue and drains it server-side even
-          with no tab open, so the old headless background drainers are gone.
-          See docs/development/server-side-prompt-queue.md. */}
       <div className="h-dvh flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
         {/* Wrapped unconditionally, not behind the `headerCollapsible`
             ternary: swapping the element type at this position would remount
@@ -2195,6 +2281,9 @@ function AppContent({
             onOpenHelp={handleOpenHelp}
             onOpenAbout={handleOpenAbout}
             onStartTutorial={tour.startTour}
+            unreadCount={unreadCount}
+            waitingCount={waitingCount}
+            attentionBadgeColors={attentionBadgeColors}
             onLogout={onLogout}
             loginRequired={loginRequired}
             isOffline={!!error}
@@ -2251,6 +2340,7 @@ function AppContent({
               onCreateSession={handleCreateSession}
               onPinProject={handlePinProject}
               onUnpinProject={handleUnpinProject}
+              onEditProjectSettings={handleEditProjectSettings}
               savedProjects={savedProjects}
               onAddProject={handleAddProject}
               onEditProject={handleEditProject}
@@ -2338,9 +2428,10 @@ function AppContent({
               title: session.title,
               isSandboxed: session.is_sandboxed,
             }))}
+            worktreeSharedWith={deletingWorktreeSharedWith}
             onConfirm={handleConfirmDelete}
             onTrash={handleConfirmTrash}
-            onCancel={() => setDeletingWorkspaceId(null)}
+            onCancel={() => setDeletingSessionIds(null)}
           />
         )}
 
@@ -2348,7 +2439,7 @@ function AppContent({
           <StopSessionDialog
             sessionTitle={stoppingSession.title}
             onConfirm={handleConfirmStop}
-            onCancel={() => setStoppingWorkspaceId(null)}
+            onCancel={() => setStoppingSessionId(null)}
           />
         )}
 
@@ -2395,6 +2486,7 @@ function AppContent({
             open={pickerOpen && singlePane}
             active={rightPanelView}
             pluginPanes={pluginPanes}
+            availablePanes={mobilePaneIds}
             onSelect={handlePickView}
             onClose={() => setPickerOpen(false)}
           />
@@ -2411,6 +2503,13 @@ function AppContent({
           // This matches the live terminal's hidden input geometry.
           className="fixed bottom-0 left-0 w-px h-px opacity-0 pointer-events-none"
           style={{ caretColor: "transparent", color: "transparent" }}
+          // Typed text now stays in this textarea as IME context (see
+          // forwardTerminalBeforeInput), so keep the OS from rewriting it
+          // the way the live terminal's own hidden input already does.
+          autoCapitalize="off"
+          autoCorrect="off"
+          autoComplete="off"
+          spellCheck={false}
         />
       </div>
     </AcpPrefsProvider>

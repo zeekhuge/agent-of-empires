@@ -1,13 +1,4 @@
 //! Async worker RPC handlers for the session-driving plugin API (#2897):
-//! `acp.capabilities.get`, `sessions.create`, `sessions.turn.send`.
-//!
-//! These run on the async runtime (unlike the synchronous
-//! [`crate::plugin::host_api::dispatch`]) because they call into the shared
-//! `SessionService`. Authorization layers, in order: capability grants
-//! (connection context, never payload), host-side approval classification
-//! (`session.unattended` for unattended modes), automation policy limits,
-//! and the service's own invariants (repo trust fail-closed, plugin
-//! ownership on turn delivery, idempotency).
 
 use std::sync::Arc;
 
@@ -25,12 +16,11 @@ use crate::plugin::automation_policy::{classify_mode, AutomationPolicy, ModeDeci
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::protocol::codes;
 use crate::server::session_service::{
-    CreateIdempotencyProbe, IdempotencyConflict, SendTurnError, SessionCaller, SessionService,
+    CreateIdempotencyProbe, IdempotencyConflict, SendTurnError, SendTurnRequest, SessionCaller,
+    SessionService,
 };
 use crate::server::session_spawn::StructuredSessionSpec;
 
-/// Upper bound on `extra_project_paths` per create, so one plugin call cannot
-/// trigger an unbounded chain of blocking `canonicalize` calls.
 const MAX_EXTRA_PROJECT_PATHS: usize = 16;
 
 const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
@@ -39,16 +29,12 @@ const CAP_SESSION_CREATE: &str = "session.create";
 const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 
-/// Everything the session RPCs need, injected into the plugin host at
-/// construction (before any worker launches).
 pub struct SessionRpcDeps {
     pub session_service: Arc<SessionService>,
     pub policy: Arc<AutomationPolicy>,
-    /// The serving profile new sessions are created under.
     pub profile: String,
 }
 
-/// Whether `method` belongs to this module's async dispatch.
 pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -59,9 +45,6 @@ pub(crate) fn handles(method: &str) -> bool {
     )
 }
 
-/// The base capability a session method requires. Exposed so the host can
-/// authorize before consulting the session dependencies, keeping the authz
-/// result identical whether or not the service happens to be wired up.
 pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
     match method {
         "acp.capabilities.get" => Some(CAP_ACP_CAPABILITIES_READ),
@@ -101,8 +84,6 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// Merge the static agent registry with the last advertised option catalog
-/// into the stable public DTO. Pure reads; never launches an agent.
 async fn capabilities_get() -> Result<Value, DispatchError> {
     let catalog = load_catalog().await;
     let mut ids: Vec<String> = crate::acp::AgentRegistry::with_defaults()
@@ -144,8 +125,6 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
                             display_name: choice.name.clone(),
                             approval_class: match classify_mode(&id, Some(&choice.value), entry) {
                                 ModeDecision::Class(class) => class,
-                                // Advertised modes always classify; fail
-                                // closed if that invariant ever breaks.
                                 _ => ApprovalClass::Unattended,
                             },
                         })
@@ -165,8 +144,6 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
                 .unwrap_or_default();
             thinking.sort_by(|a, b| a.id.cmp(&b.id));
             AcpAgentCapability {
-                // The registry has no display metadata; the id doubles as
-                // the display name until it grows one.
                 display_name: id.clone(),
                 id,
                 catalog_status,
@@ -182,12 +159,6 @@ async fn capabilities_get() -> Result<Value, DispatchError> {
         .map_err(|e| DispatchError::internal(format!("serialize capabilities: {e}")))
 }
 
-/// `acp.capabilities.probe`: populate the option catalog for one agent (or every
-/// currently-undiscovered registry agent when no `agent_id` is given) via a
-/// handshake-only ACP probe, then return the same shape as
-/// `acp.capabilities.get`. Each probe degrades to a no-op on failure, so a
-/// missing adapter or an agent that needs credentials the daemon lacks simply
-/// stays `Undiscovered` instead of erroring the whole call.
 async fn capabilities_probe(params: &Value) -> Result<Value, DispatchError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -286,7 +257,6 @@ async fn admit_and_create(
     let catalog = load_catalog().await;
     let entry = catalog.agents.get(&req.agent_id);
 
-    // Agent must be a registry agent or one the catalog has observed.
     let known_agent = crate::acp::AgentRegistry::with_defaults()
         .get(&req.agent_id)
         .is_some()
@@ -299,7 +269,6 @@ async fn admit_and_create(
         ));
     }
 
-    // Host-side approval classification; the plugin cannot self-label.
     let class = match classify_mode(&req.agent_id, req.mode_id.as_deref(), entry) {
         ModeDecision::Class(class) => class,
         ModeDecision::UnknownMode => {
@@ -341,8 +310,40 @@ async fn admit_and_create(
         });
     }
 
-    // Model must be advertised when the catalog is discovered; with an
-    // undiscovered catalog it passes through and the adapter arbitrates.
+    let requested_model = req
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(model) = requested_model {
+        let profile = deps.profile.clone();
+        let agent_id = req.agent_id.clone();
+        let pinned = tokio::task::spawn_blocking(move || {
+            crate::acp::pinned_model_for_tool(
+                &crate::session::config::profile_config::resolve_config_or_warn(&profile),
+                &agent_id,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| DispatchError::internal(format!("resolve profile config: {e}")))?;
+        if let Some(pinned) = pinned.filter(|pinned| pinned != model) {
+            return Err(DispatchError {
+                code: codes::INVALID_PARAMS,
+                message: format!(
+                    "model {model:?} is refused: profile {:?} pins {:?} to {pinned:?}",
+                    deps.profile, req.agent_id
+                ),
+                data: Some(serde_json::json!({
+                    "kind": "model_pinned",
+                    "agent_id": req.agent_id,
+                    "model_id": model,
+                    "pinned_model": pinned,
+                })),
+            });
+        }
+    }
+
     if let (Some(model), Some(entry)) = (req.model_id.as_deref(), entry) {
         let advertised = entry.options.iter().any(|opt| {
             opt.category == ConfigOptionCategory::Model
@@ -361,12 +362,6 @@ async fn admit_and_create(
         ctx.require(CAP_SESSION_PROMPT)?;
     }
 
-    // Resolve the project selection into (path, extra_repo_paths, scratch).
-    // No project -> a scratch session (no repo, hence no trust anchor). One or
-    // more projects -> the first is the trust-checked primary repo and the rest
-    // are extra repos. Canonicalize immediately before the trust-checked spawn;
-    // a dangling path is the caller's error. Repo trust itself is enforced
-    // inside the service, fail-closed for plugin callers.
     let primary = req
         .project_path
         .as_deref()
@@ -374,8 +369,6 @@ async fn admit_and_create(
         .filter(|p| !p.is_empty());
     let (project_path, extra_repo_paths, scratch) = match primary {
         None => {
-            // A scratch session has no repo, so extra repos are meaningless and
-            // the builder refuses the combination; reject early and clearly.
             if req.extra_project_paths.iter().any(|p| !p.trim().is_empty()) {
                 return Err(DispatchError::invalid_params(
                     "extra_project_paths requires a project_path; a scratch session takes no extra repos",
@@ -384,8 +377,6 @@ async fn admit_and_create(
             (String::new(), Vec::new(), true)
         }
         Some(primary) => {
-            // Cap the extras before any blocking work so one call cannot tie up
-            // a runtime worker with a long canonicalization chain.
             let extras_in: Vec<String> = req
                 .extra_project_paths
                 .iter()
@@ -399,8 +390,6 @@ async fn admit_and_create(
                 )));
             }
             let primary = primary.to_string();
-            // Filesystem canonicalization is blocking; run it off the async
-            // runtime rather than stalling a worker thread.
             tokio::task::spawn_blocking(move || {
                 let canon = |p: &str| -> Result<String, DispatchError> {
                     std::fs::canonicalize(p)
@@ -432,9 +421,6 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing; the host resolves the image from its
-        // own config (a plugin cannot pick an image). Sandboxing only contains
-        // the agent, so it rides on session.create.
         sandbox: req.sandbox,
         sandbox_image: None,
         yolo_mode: false,
@@ -442,25 +428,15 @@ async fn admit_and_create(
         extra_args: String::new(),
         command_override: String::new(),
         extra_repo_paths,
-        // A plugin cannot request a worktree, so there is no branch to fork and
-        // no per-repo base to honor.
         repo_base_branches: Vec::new(),
         scratch,
-        // The service forces this to Some(false) for plugin callers; set
-        // explicitly anyway so the intent is local.
         trust_hooks: Some(false),
         custom_instruction: None,
-        // Plugin-created sessions have no request-level dispatcher callback
-        // or idempotency key; that surface is REST-only (#3156). Plugin
-        // create-idempotency uses the separate `plugin_create_idempotency`
-        // record below.
         callback_url: None,
         idempotency_key: None,
         profile: deps.profile.clone(),
         created_by_plugin: None,
         plugin_create_idempotency: None,
-        // Set here (not just inside the service) so the idempotency probe below
-        // hashes the same payload the create will.
         pending_initial_turn: req.initial_turn.as_ref().map(|t| t.text.clone()),
         acp_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
@@ -471,10 +447,6 @@ async fn admit_and_create(
         fork_seed: None,
     };
 
-    // Resolve an idempotent replay/conflict BEFORE charging admission, so a
-    // retry after a lost response returns the prior result without consuming
-    // rate or concurrency capacity (#2897). A brand-new key falls through to
-    // the reservation and create below.
     if let Some(key) = req.idempotency_key.as_deref() {
         match deps
             .session_service
@@ -504,8 +476,6 @@ async fn admit_and_create(
             })
             .count()
     };
-    // Held until the create resolves so concurrent different-key creates
-    // cannot overshoot the cap.
     let _reservation = deps.policy.admit_create(plugin_id, active_sessions)?;
 
     let initial_turn_text = req.initial_turn.as_ref().map(|t| t.text.as_str());
@@ -557,16 +527,44 @@ async fn sessions_turn_send(
 
     let result = async {
         deps.policy.admit_turn(&plugin_id)?;
+        let caller = SessionCaller::Plugin {
+            plugin_id: plugin_id.clone(),
+        };
+        let _submission = deps
+            .session_service
+            .admit_prompt_submission(&caller, &req.session_id)
+            .await
+            .map_err(|e| map_send_error(e.into()))?;
+        let woke_idle_dormant = deps
+            .session_service
+            .touch_and_wake_on_prompt(&req.session_id, false)
+            .await
+            .idle_dormant();
+        let dispatch = deps
+            .session_service
+            .prompt_dispatch_under_submission(&req.session_id, woke_idle_dormant)
+            .await;
+        if let crate::acp::dispatch::PromptDispatch::Queued { reason } = dispatch {
+            if !matches!(reason, crate::acp::dispatch::QueueReason::WorkerDown) {
+                return Err(DispatchError::with_kind(
+                    codes::SERVICE_UNAVAILABLE,
+                    "agent_busy",
+                    "the session's agent is mid-turn; retry when it finishes",
+                ));
+            }
+        }
         deps.session_service
             .send_turn(
-                &SessionCaller::Plugin {
-                    plugin_id: plugin_id.clone(),
-                },
+                &caller,
                 &req.session_id,
-                &req.text,
-                &[],
-                false,
-                None,
+                SendTurnRequest {
+                    text: &req.text,
+                    attachments: &[],
+                    woke_idle_dormant,
+                    prompt_id: None,
+                    synthesized: false,
+                    no_revive: false,
+                },
             )
             .await
             .map_err(map_send_error)
@@ -615,6 +613,12 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "worker_not_ready",
             "worker not ready; retry",
         ),
+        // Unreachable: this plugin surface never sets `no_revive`.
+        SendTurnError::RevivalRefused => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "no_revive",
+            "reviving a stopped worker is required",
+        ),
         SendTurnError::Send(e) => DispatchError::internal(format!("prompt forward failed: {e}")),
     }
 }
@@ -635,20 +639,37 @@ mod tests {
     }
 
     fn test_deps(prior: Vec<Instance>) -> (Arc<SessionRpcDeps>, tempfile::TempDir) {
+        let (deps, _state, dir) = test_deps_with_state(prior);
+        (deps, dir)
+    }
+
+    fn test_deps_with_state(
+        prior: Vec<Instance>,
+    ) -> (
+        Arc<SessionRpcDeps>,
+        Arc<crate::server::AppState>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let session_service = crate::server::test_support::build_test_app_state(prior)
-            .session_service
-            .clone();
+        let state = crate::server::test_support::build_test_app_state(prior);
         let policy =
             Arc::new(AutomationPolicy::open(&dir.path().join("plugin_events.db")).expect("policy"));
         (
             Arc::new(SessionRpcDeps {
-                session_service,
+                session_service: state.session_service.clone(),
                 policy,
                 profile: "test".to_string(),
             }),
+            state,
             dir,
         )
+    }
+
+    fn write_app_config(body: &str) {
+        let path = crate::session::get_app_dir()
+            .expect("isolated app dir")
+            .join("config.toml");
+        std::fs::write(&path, body).expect("write config");
     }
 
     fn kind(e: &DispatchError) -> String {
@@ -660,8 +681,6 @@ mod tests {
             .to_string()
     }
 
-    /// Every method refuses a caller missing its gating capability, before
-    /// touching any state.
     #[tokio::test]
     async fn authz_matrix_capability_gates() {
         let (deps, _dir) = test_deps(Vec::new());
@@ -678,7 +697,6 @@ mod tests {
             assert_eq!(err.code, codes::FORBIDDEN, "{method}");
             assert_eq!(kind(&err), "capability_missing", "{method}");
         }
-        // The wrong capability does not substitute for the right one.
         let wrong = ctx_with(&["session.prompt"]);
         let err = dispatch(&deps, &wrong, "sessions.create", &serde_json::json!({}))
             .await
@@ -686,9 +704,6 @@ mod tests {
         assert_eq!(err.code, codes::FORBIDDEN);
     }
 
-    /// An unattended-classified mode needs the distinct session.unattended
-    /// grant; session.create alone is refused with the stable policy kind.
-    /// Uses a trusted-table bypass id so the decision is catalog-independent.
     #[tokio::test]
     async fn unattended_mode_requires_the_distinct_grant() {
         let (deps, _dir) = test_deps(Vec::new());
@@ -705,12 +720,51 @@ mod tests {
         assert_eq!(kind(&err), "unattended_grant_required");
     }
 
-    /// A payload smuggling an unknown field (a would-be bypass flag) is
-    /// rejected at decode, before any capability-gated work.
     #[tokio::test]
-    async fn create_rejects_unknown_payload_fields() {
+    async fn invalid_params_are_rejected() {
+        let (deps, _dir) = test_deps(Vec::new());
+        let cases = [
+            (
+                "unknown create field",
+                "session.create",
+                "sessions.create",
+                serde_json::json!({
+                    "agent_id": "claude",
+                    "project_path": "/tmp",
+                    "allow_untrusted": true,
+                }),
+            ),
+            (
+                "scratch session with extra repos",
+                "session.create",
+                "sessions.create",
+                serde_json::json!({ "agent_id": "claude", "extra_project_paths": ["/tmp"] }),
+            ),
+            (
+                "unknown probe param",
+                "acp.capabilities.probe",
+                "acp.capabilities.probe",
+                serde_json::json!({ "bogus": 1 }),
+            ),
+        ];
+        for (label, capability, method, params) in cases {
+            let err = dispatch(&deps, &ctx_with(&[capability]), method, &params)
+                .await
+                .expect_err(label);
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn create_refuses_a_model_off_the_profile_pin() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        write_app_config(
+            "[acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
+        );
         let (deps, _dir) = test_deps(Vec::new());
         let ctx = ctx_with(&["session.create"]);
+
         let err = dispatch(
             &deps,
             &ctx,
@@ -718,55 +772,69 @@ mod tests {
             &serde_json::json!({
                 "agent_id": "claude",
                 "project_path": "/tmp",
-                "allow_untrusted": true,
+                "model_id": "claude-other",
             }),
         )
         .await
-        .expect_err("unknown fields must be rejected");
+        .expect_err("a model off the pin must be refused");
         assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert_eq!(kind(&err), "model_pinned");
+        let data = err.data.expect("typed error data");
+        assert_eq!(data["agent_id"], "claude");
+        assert_eq!(data["model_id"], "claude-other");
+        assert_eq!(data["pinned_model"], "claude-pinned");
+
+        for params in [
+            serde_json::json!({
+                "agent_id": "claude",
+                "project_path": "/nonexistent/aoe-pin-gate",
+                "model_id": "claude-pinned",
+            }),
+            serde_json::json!({
+                "agent_id": "claude",
+                "project_path": "/nonexistent/aoe-pin-gate",
+            }),
+        ] {
+            let err = dispatch(&deps, &ctx, "sessions.create", &params)
+                .await
+                .expect_err("a missing project path is refused");
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{params}");
+            assert_ne!(kind(&err), "model_pinned", "{params}");
+            assert!(err.message.contains("project_path"), "{}", err.message);
+        }
     }
 
-    /// The probe RPC decodes params strictly: an unknown field is a client
-    /// error, refused before any spawn work.
     #[tokio::test]
-    async fn probe_rejects_unknown_params() {
+    #[serial_test::serial]
+    async fn create_reads_the_pin_of_the_agent_a_wrapper_spawns() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        write_app_config(
+            "[session.agent_detect_as]\nmy-claude = \"claude\"\n\n\
+             [acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
+        );
+        crate::acp::option_catalog::record("my-claude", &[], "2026-01-01T00:00:00Z".into())
+            .expect("seed catalog");
         let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["acp.capabilities.probe"]);
-        let err = dispatch(
-            &deps,
-            &ctx,
-            "acp.capabilities.probe",
-            &serde_json::json!({ "bogus": 1 }),
-        )
-        .await
-        .expect_err("unknown probe param must be rejected");
-        assert_eq!(err.code, codes::INVALID_PARAMS);
-    }
+        let ctx = ctx_with(&["session.create", "session.unattended"]);
 
-    /// A scratch create (no project_path) may not carry extra repos: the
-    /// session builder refuses that combination, so the RPC rejects it up front
-    /// with a clear invalid-params error, before any spawn.
-    #[tokio::test]
-    async fn scratch_with_extra_repos_is_rejected() {
-        let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["session.create"]);
         let err = dispatch(
             &deps,
             &ctx,
             "sessions.create",
             &serde_json::json!({
-                "agent_id": "claude",
-                "extra_project_paths": ["/tmp"],
+                "agent_id": "my-claude",
+                "project_path": "/tmp",
+                "model_id": "claude-other",
             }),
         )
         .await
-        .expect_err("scratch + extra repos must be refused");
-        assert_eq!(err.code, codes::INVALID_PARAMS);
+        .expect_err("a model off the base agent's pin must be refused");
+        assert_eq!(kind(&err), "model_pinned", "{}", err.message);
+        let data = err.data.expect("typed error data");
+        assert_eq!(data["agent_id"], "my-claude");
+        assert_eq!(data["pinned_model"], "claude-pinned");
     }
 
-    /// A registry-unknown `agent_id` never spawns anything (the probe bails on
-    /// an unknown agent), so this stays hermetic while still exercising the RPC
-    /// end to end and confirming it returns the capability catalog shape.
     #[tokio::test]
     async fn probe_unknown_agent_is_noop_and_returns_catalog() {
         let (deps, _dir) = test_deps(Vec::new());
@@ -782,11 +850,6 @@ mod tests {
         assert!(out.get("agents").is_some());
     }
 
-    /// A brand-new create at the active-session limit is denied with the stable
-    /// concurrency kind. The idempotency probe runs before admission (see
-    /// `admit_and_create`), so an idempotent retry replays instead of hitting
-    /// this path; the replay/conflict/new resolution itself is unit-tested in
-    /// `server::session_service::tests::probe_resolves_replay_conflict_and_new`.
     #[tokio::test]
     async fn create_at_concurrency_limit_denies_a_new_key() {
         use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
@@ -800,8 +863,6 @@ mod tests {
             .collect();
         let (deps, _dir) = test_deps(prior);
         let ctx = ctx_with(&["session.create"]);
-        // "claude" with no mode classifies Interactive (reviewed adapter), so no
-        // unattended grant is needed and the request reaches the limit check.
         let err = dispatch(
             &deps,
             &ctx,
@@ -814,8 +875,6 @@ mod tests {
         assert_eq!(kind(&err), "concurrency_limited");
     }
 
-    /// turn.send maps the service's ownership and existence denials to the
-    /// stable error kinds.
     #[tokio::test]
     async fn turn_send_maps_ownership_and_missing_session() {
         let mut user_session = Instance::new("user-owned", "/tmp/aoe-2897-project");
@@ -842,5 +901,225 @@ mod tests {
             assert_eq!(err.code, expected_code, "{session}");
             assert_eq!(kind(&err), expected_kind, "{session}");
         }
+    }
+
+    #[tokio::test]
+    async fn turn_send_refuses_a_turn_another_submission_already_started() {
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("plugin-3649", "/tmp/aoe-3649-plugin");
+        inst.id = "sess-3649".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.created_by_plugin = Some("cron".to_string());
+        let (deps, _dir) = test_deps(vec![inst]);
+        let cmds = deps
+            .session_service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording("sess-3649")
+            .await;
+
+        let winner = deps.session_service.prompt_submission("sess-3649").await;
+        let mut claims = deps.session_service.watch_submission_claims();
+        let context = ctx_with(&["session.prompt"]);
+        let params = serde_json::json!({ "session_id": "sess-3649", "text": "hi" });
+        let send = dispatch(&deps, &context, "sessions.turn.send", &params);
+        tokio::pin!(send);
+        assert!(
+            futures_util::poll!(&mut send).is_pending(),
+            "the contender must reach the held submission lock before deciding"
+        );
+        assert_eq!(claims.try_recv().unwrap(), "sess-3649");
+
+        deps.session_service
+            .acp_supervisor
+            .publish_user_prompt_with_attachments(
+                "sess-3649",
+                "the winning turn".into(),
+                &[],
+                None,
+                false,
+            )
+            .await;
+        drop(winner);
+
+        let err = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .expect("the RPC must finish once the winner releases the session")
+            .expect_err("a turn that cannot start must not report success");
+        assert_eq!(err.code, codes::SERVICE_UNAVAILABLE);
+        assert_eq!(kind(&err), "agent_busy");
+        assert_eq!(
+            *cmds.lock().expect("cmd log mutex poisoned"),
+            Vec::<&'static str>::new(),
+            "nothing may reach the agent behind the running turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_send_refuses_a_foreign_session_in_every_control_state() {
+        use crate::acp::state::Event;
+        use crate::acp::supervisor::BroadcastSink;
+
+        let mut foreign = Instance::new("other-owned", "/tmp/aoe-3685-plugin");
+        foreign.id = "sess-3685".to_string();
+        foreign.view = crate::session::View::Structured;
+        foreign.agent_name = Some("claude".to_string());
+        foreign.created_by_plugin = Some("other-plugin".to_string());
+        let (deps, state, _dir) = test_deps_with_state(vec![foreign]);
+        deps.session_service
+            .acp_supervisor
+            .test_insert_worker("sess-3685")
+            .await;
+        let sink = crate::acp::supervisor::ChannelSink {
+            tx: state.acp_events_tx.clone(),
+            event_store: Arc::clone(&state.acp_event_store),
+            control_cache: Arc::clone(&state.acp_control_cache),
+        };
+        let ctx = ctx_with(&["session.prompt"]);
+
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            assert!(
+                sink.publish_persisted("sess-3685", seq, &event),
+                "publish must reach the event store"
+            );
+        };
+        let prompt = || Event::UserPromptSent {
+            text: "the owner's turn".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+        };
+        for (label, events, expected) in [
+            ("idle", vec![], crate::acp::dispatch::PromptDispatch::Sent),
+            (
+                "busy",
+                vec![prompt()],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::TurnActive,
+                },
+            ),
+            (
+                "cancelling",
+                vec![Event::CancelRequested {
+                    escalates_at: chrono::Utc::now(),
+                }],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::Cancelling,
+                },
+            ),
+            (
+                "compacting",
+                vec![
+                    Event::Stopped {
+                        reason: "cancelled".into(),
+                    },
+                    prompt(),
+                    Event::ConversationCompactionStarted,
+                ],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::Compacting,
+                },
+            ),
+        ] {
+            for event in events {
+                record(event);
+            }
+            assert_eq!(
+                crate::acp::dispatch::decide(
+                    &deps.session_service.fold_control_state("sess-3685").await,
+                    crate::acp::dispatch::WorkerLiveness {
+                        running: true,
+                        idle_dormant: false,
+                        rate_limit_parked: false,
+                    },
+                ),
+                expected,
+                "{label}: the session is not in the state this row exercises"
+            );
+            let err = dispatch(
+                &deps,
+                &ctx,
+                "sessions.turn.send",
+                &serde_json::json!({ "session_id": "sess-3685", "text": "hi" }),
+            )
+            .await
+            .expect_err("a foreign session must be refused");
+            assert_eq!(kind(&err), "not_owner", "{label}");
+            assert_eq!(err.code, codes::FORBIDDEN, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_send_wakes_a_parked_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        type Park = (&'static str, fn(&mut Instance));
+        let parks: Vec<Park> = vec![
+            ("idle-dormant", |i| i.mark_idle_dormant()),
+            ("archived", |i| i.archived_at = Some(chrono::Utc::now())),
+            ("snoozed", |i| {
+                i.snoozed_until = Some(chrono::Utc::now() + chrono::Duration::hours(1))
+            }),
+            ("stopped by the user, nothing to clear", |_| {}),
+        ];
+        for (label, park) in parks {
+            let mut parked = Instance::new("parked-owned", "/tmp/aoe-3686-plugin");
+            parked.id = "sess-3686".to_string();
+            parked.view = crate::session::View::Structured;
+            parked.agent_name = Some("aoe-no-such-agent-3686".to_string());
+            parked.created_by_plugin = Some("cron".to_string());
+            park(&mut parked);
+            let (deps, state, _dir) = test_deps_with_state(vec![parked]);
+            let ctx = ctx_with(&["session.prompt"]);
+
+            let result = dispatch(
+                &deps,
+                &ctx,
+                "sessions.turn.send",
+                &serde_json::json!({ "session_id": "sess-3686", "text": "wake up" }),
+            )
+            .await;
+            if let Err(err) = &result {
+                assert_ne!(
+                    kind(err),
+                    "session_not_found",
+                    "{label}: a parked session is resumed, not reported missing: {err:?}"
+                );
+            }
+            let instances = state.instances.read().await;
+            let inst = instances.iter().find(|i| i.id == "sess-3686").unwrap();
+            assert!(
+                !inst.is_idle_dormant() && !inst.is_archived() && !inst.is_snoozed(),
+                "{label}: the turn clears the park"
+            );
+            assert!(inst.last_accessed_at.is_some(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_send_does_not_grow_the_lock_registry_for_nonexistent_sessions() {
+        let (deps, _dir) = test_deps(Vec::new());
+        let ctx = ctx_with(&["session.prompt"]);
+
+        for i in 0..5 {
+            let err = dispatch(
+                &deps,
+                &ctx,
+                "sessions.turn.send",
+                &serde_json::json!({ "session_id": format!("sess-gone-{i}"), "text": "hi" }),
+            )
+            .await
+            .expect_err("must be refused");
+            assert_eq!(kind(&err), "session_not_found");
+        }
+
+        assert_eq!(
+            deps.session_service.prompt_locks_len().await,
+            0,
+            "an id that was never admitted must not leave a lock-registry entry behind"
+        );
     }
 }

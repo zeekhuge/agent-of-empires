@@ -1,22 +1,15 @@
-//! Pure fork-eligibility logic for terminal sessions, plus the one-shot fork
-//! seed a new session carries. The TUI, CLI, and server share
-//! `terminal_fork_seed` so terminal fork eligibility is answered identically
-//! across those surfaces. Structured (ACP) fork eligibility is decided where
-//! the ACP session id is known (the create handler and the web sidebar), not
-//! here.
+//! Pure fork-eligibility logic for terminal sessions, plus the one-shot fork seed a new session
+//! carries.
 
 use crate::agents::{get_agent, ForkStrategy};
 
-/// The kind of one-shot fork a freshly-created session should perform on its
-/// first launch. Terminal sessions resume the parent agent id with a fork
-/// flag and a pre-pinned child id; structured sessions ask the ACP adapter to
-/// fork and capture the minted id.
+/// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkSeed {
     /// Terminal fork: resume `parent_agent_session_id` with the agent's fork
     /// flag, writing to the pre-generated `child_session_id`.
     Terminal {
-        parent_agent_session_id: String,
+        parent: Box<crate::session::ConversationBinding>,
         child_session_id: String,
     },
     /// Structured fork: send ACP `session/fork` against
@@ -34,71 +27,44 @@ pub enum ForkDenied {
     NoParentSession,
 }
 
-/// Process-wide default ACP registry, used only to answer "does this built-in
-/// tool have an ACP adapter?" for capability checks that have no
-/// profile-resolved config handy. Cached so the check doesn't rebuild the
-/// registry per call. Structured fork is a serve-only concept (the `acp`
-/// module is serve-gated), so this and `structured_fork_capable` are too.
-#[cfg(feature = "serve")]
+/// Process-wide default ACP registry, used only to answer "does this built-in tool have an ACP
+/// adapter?" for capability checks that have no profile-resolved config handy.
 fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
     static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
     REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
 }
 
-/// True when `tool`/`agent_name` can run the structured ACP `session/fork`
-/// handshake: it maps to a built-in ACP adapter AND that adapter is verified
-/// to implement ACP `session/fork`. This is the single source of truth shared
-/// by the server create-time guard, the `SessionResponse.acp_can_fork`
-/// projection (the web "Fork" affordance), and the TUI structured-fork branch,
-/// so no surface offers a structured fork the live handshake would then refuse.
-///
-/// Deliberately narrower than "has a terminal `ForkStrategy`": `codex` and
-/// `opencode` both have a real terminal fork strategy (used by the CLI
-/// `--fork-from` path) but their ACP adapters have not been verified to
-/// implement `session/fork`, so gating on `fork_strategy != Unsupported` would
-/// have offered a structured fork for them that the live handshake could then
-/// refuse. Only `ClaudeFork` is checked here until another agent's ACP adapter
-/// is confirmed to support the handshake.
-///
-/// The bundled `aoe-agent` is ACP-capable (it is in the ACP registry) but is
-/// not a fork-capable agent, so it reads false: it is absent from `get_agent`
-/// (only agents with a published fork strategy are members), so the
-/// `get_agent(..).is_some_and(..)` clause is false for it, the same path custom
-/// agents take (no custom agent currently exposes a structured fork). Treating
-/// either as forkable would diverge from the web `acp_can_fork` signal and
-/// accept a create the live handshake then rejects.
-#[cfg(feature = "serve")]
+/// True when `tool`/`agent_name` can run the structured ACP `session/fork` handshake: it maps to a
+/// built-in ACP adapter AND that adapter is verified to implement ACP `session/fork`.
 pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
     builtin_acp_registry().get(resolved).is_some()
         && get_agent(resolved).is_some_and(|a| matches!(a.fork_strategy, ForkStrategy::ClaudeFork))
 }
 
-/// True when `tool` is a terminal agent whose CLI can fork (claude/codex/
-/// opencode). Unlike [`terminal_fork_seed`] this ignores whether a parent
-/// conversation exists, so callers can gate an affordance (e.g. the context
-/// menu row) purely on the agent's static capability.
-pub fn terminal_agent_can_fork(tool: &str) -> bool {
-    get_agent(tool).is_some_and(|a| !matches!(a.fork_strategy, ForkStrategy::Unsupported))
+/// Whether a canonical native agent supports terminal forking.
+pub fn terminal_agent_can_fork(agent: &str) -> bool {
+    get_agent(agent).is_some_and(|a| !matches!(a.fork_strategy, ForkStrategy::Unsupported))
 }
 
-/// Decide whether a TERMINAL session can be forked, and if so produce the
-/// seed. `child_session_id` is pre-generated by the caller (a fresh Claude
-/// UUID) so the forked id is durable before launch.
+/// Decide whether a terminal session can be forked, and produce its one-shot seed.
 pub fn terminal_fork_seed(
-    tool: &str,
-    parent_agent_session_id: Option<&str>,
+    parent: Option<&crate::session::ConversationBinding>,
     child_session_id: String,
 ) -> Result<ForkSeed, ForkDenied> {
-    let agent = get_agent(tool).ok_or(ForkDenied::AgentCannotFork)?;
+    let parent = parent
+        .filter(|parent| parent.is_known())
+        .ok_or(ForkDenied::NoParentSession)?;
+    let agent = parent
+        .execution
+        .as_ref()
+        .and_then(|execution| get_agent(&execution.agent))
+        .ok_or(ForkDenied::AgentCannotFork)?;
     if matches!(agent.fork_strategy, ForkStrategy::Unsupported) {
         return Err(ForkDenied::AgentCannotFork);
     }
-    let parent = parent_agent_session_id
-        .filter(|s| !s.is_empty())
-        .ok_or(ForkDenied::NoParentSession)?;
     Ok(ForkSeed::Terminal {
-        parent_agent_session_id: parent.to_string(),
+        parent: Box::new(parent.clone()),
         child_session_id,
     })
 }
@@ -106,35 +72,46 @@ pub fn terminal_fork_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
 
     #[test]
-    fn claude_with_parent_id_yields_terminal_seed() {
-        let seed = terminal_fork_seed("claude", Some("parent-uuid"), "child-uuid".into());
+    fn fork_requires_a_proven_parent_and_matching_native_capability() {
+        let mut parent = ConversationBinding {
+            session_id: "parent-uuid".into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/store".into()],
+                configuration: Vec::new(),
+                exported_default_store: false,
+                cwd: "/work".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        assert!(matches!(
+            terminal_fork_seed(Some(&parent), "child-uuid".into()),
+            Ok(ForkSeed::Terminal { .. })
+        ));
+        for provenance in [
+            ConversationProvenance::Unknown,
+            ConversationProvenance::Preallocated,
+        ] {
+            parent.provenance = provenance;
+            assert_eq!(
+                terminal_fork_seed(Some(&parent), "child-uuid".into()),
+                Err(ForkDenied::NoParentSession)
+            );
+        }
+        parent.provenance = ConversationProvenance::Observed;
+        parent.execution.as_mut().unwrap().agent = "gemini".into();
         assert_eq!(
-            seed,
-            Ok(ForkSeed::Terminal {
-                parent_agent_session_id: "parent-uuid".into(),
-                child_session_id: "child-uuid".into(),
-            })
-        );
-    }
-
-    #[test]
-    fn resume_only_agent_is_denied() {
-        assert_eq!(
-            terminal_fork_seed("gemini", Some("parent-uuid"), "child-uuid".into()),
+            terminal_fork_seed(Some(&parent), "child-uuid".into()),
             Err(ForkDenied::AgentCannotFork)
         );
-    }
-
-    #[test]
-    fn missing_parent_id_is_denied() {
         assert_eq!(
-            terminal_fork_seed("claude", None, "child-uuid".into()),
-            Err(ForkDenied::NoParentSession)
-        );
-        assert_eq!(
-            terminal_fork_seed("claude", Some(""), "child-uuid".into()),
+            terminal_fork_seed(None, "child-uuid".into()),
             Err(ForkDenied::NoParentSession)
         );
     }
