@@ -1552,7 +1552,11 @@ mod tests {
     /// is an attacker's budget, so a restart must not reset it.
     #[tokio::test]
     async fn persisted_sessions_rehydrate_but_elevation_does_not() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let secret = binding(0xA1);
 
         let id = {
@@ -1586,7 +1590,10 @@ mod tests {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = dir.path().join(SESSIONS_FILE);
         let file = PersistedFile {
             schema_version: SESSIONS_SCHEMA_VERSION,
@@ -1632,7 +1639,10 @@ mod tests {
     async fn a_symlinked_session_store_is_refused_not_followed() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let target = dir.path().join("outside.toml");
         std::fs::write(&target, "original").unwrap();
         let store = dir.path().join(SESSIONS_FILE);
