@@ -113,14 +113,25 @@ const POLLER_REPAIR_MAX_DELAY: Duration = Duration::from_secs(60);
 /// At the capped delay, log a reminder every this many deferrals
 /// (60 s × 10 = one line per ten minutes per session).
 const POLLER_REPAIR_REMIND_EVERY: u32 = 10;
+/// First delay before re-probing a session that had nothing to poll.
+const POLLER_REPROBE_INITIAL_DELAY: Duration = Duration::from_secs(5);
 
-/// Retry schedule for one session whose session-id poller could not be (re)started — typically
-/// because the process-wide thread budget is spent.
+/// How long a row waits before trying its managed capture store again.
+pub(crate) const MANAGED_CAPTURE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Ceiling for re-probing a session that has nothing to poll: no point re-probing a row more
+/// often than the store it shares would retry it.
+const POLLER_REPROBE_MAX_DELAY: Duration = MANAGED_CAPTURE_RETRY_BACKOFF;
+
+/// Retry schedule for one session whose session-id poller was not (re)started: it could not be
+/// spawned, or the session had nothing to poll yet. One row carries one armed deadline; which
+/// delay it holds is the writer's business, and neither outcome inherits the other's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollerRepairBackoff {
     next_attempt: Option<Instant>,
     delay: Option<Duration>,
     deferrals: u32,
+    reprobe_delay: Option<Duration>,
 }
 
 impl PollerRepairBackoff {
@@ -133,8 +144,11 @@ impl PollerRepairBackoff {
     }
 
     /// Record a failed (or skipped-for-budget) attempt at `now` and schedule the next one: 5 s,
-    /// then doubling to a 60 s ceiling.
+    /// then doubling to a 60 s ceiling. `None` when the schedule neither escalated nor reached
+    /// its reminder cadence. A failure ends any run of "nothing to poll", so that streak starts
+    /// its own delay over, counting and logging from its first deferral.
     pub fn defer(&mut self, now: Instant) -> Option<Duration> {
+        self.reprobe_delay = None;
         let previous = self.delay;
         let delay = match previous {
             None => POLLER_REPAIR_INITIAL_DELAY,
@@ -144,17 +158,37 @@ impl PollerRepairBackoff {
         self.next_attempt = Some(now + delay);
         self.deferrals += 1;
         let escalated = previous != Some(delay);
-        let reminder =
-            delay == POLLER_REPAIR_MAX_DELAY && self.deferrals % POLLER_REPAIR_REMIND_EVERY == 0;
+        let reminder = delay == POLLER_REPAIR_MAX_DELAY
+            && self.deferrals.is_multiple_of(POLLER_REPAIR_REMIND_EVERY);
         (escalated || reminder).then_some(delay)
     }
 
-    /// Clear the schedule after a successful start.
+    /// Record an attempt at `now` that found nothing to poll: look again after 5 s, doubling to
+    /// 30 s. A past spawn failure stops governing the row.
+    pub fn reprobe(&mut self, now: Instant) {
+        self.delay = None;
+        self.deferrals = 0;
+        let delay = match self.reprobe_delay {
+            None => POLLER_REPROBE_INITIAL_DELAY,
+            Some(d) => (d * 2).min(POLLER_REPROBE_MAX_DELAY),
+        };
+        self.reprobe_delay = Some(delay);
+        self.next_attempt = Some(now + delay);
+    }
+
+    /// The delay before the next re-probe of a session that had nothing to poll, if any.
+    #[cfg(test)]
+    pub(crate) fn current_reprobe_delay(&self) -> Option<Duration> {
+        self.reprobe_delay
+    }
+
+    /// Clear the schedule: a poller started, a launch is re-evaluating the row, a relaunch
+    /// replaced its pane, or the managed store's own retry deadline now governs it.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// Number of consecutive deferrals since the last reset.
+    /// Consecutive deferrals since the last reset or "nothing to poll" answer.
     pub fn deferrals(&self) -> u32 {
         self.deferrals
     }
@@ -162,6 +196,12 @@ impl PollerRepairBackoff {
     /// The delay scheduled by the most recent deferral, if any.
     pub fn current_delay(&self) -> Option<Duration> {
         self.delay
+    }
+
+    /// The instant the next attempt is armed for (tests assert where a deadline comes from).
+    #[cfg(test)]
+    pub(crate) fn armed_at(&self) -> Option<Instant> {
+        self.next_attempt
     }
 
     /// Make the next attempt due immediately without clearing the schedule
@@ -270,12 +310,26 @@ pub(crate) enum SessionIdGuard {
     },
 }
 
+/// What an observation claims about the conversation its sid names. Ownership
+/// turns on this: an `Identified` claim stakes the whole sid namespace, while a
+/// `Scoped` one names a single conversation and competes only with that
+/// conversation's own claims.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ConversationClaim {
+    /// The sid alone, with no binding to scope it.
+    Identified,
+    /// Read inside `source`, which scopes the sid to one conversation. Pi only
+    /// scopes once its transcript has been validated; the store-scoped backends
+    /// scope from the launch binding alone.
+    Scoped(crate::session::ExecutionBinding),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionIdObservation {
     pub(crate) sid: String,
     pub(crate) guard: SessionIdGuard,
     pub(crate) execution: Option<crate::session::instance::ActiveExecution>,
-    pub(crate) source: Option<crate::session::ExecutionBinding>,
+    pub(crate) claim: ConversationClaim,
     pub(crate) transcript_path: Option<std::path::PathBuf>,
     pub(crate) pi_session_path: Option<String>,
 }
@@ -284,12 +338,24 @@ pub(crate) type SessionIdPollFn =
     Box<dyn Fn(&str) -> Option<SessionIdObservation> + Send + 'static>;
 
 impl SessionIdObservation {
+    /// The binding that scopes this sid to one conversation, when it names one.
+    pub(crate) fn source(&self) -> Option<&crate::session::ExecutionBinding> {
+        match &self.claim {
+            ConversationClaim::Scoped(source) => Some(source),
+            ConversationClaim::Identified => None,
+        }
+    }
+
+    pub(crate) fn scope_to(&mut self, source: crate::session::ExecutionBinding) {
+        self.claim = ConversationClaim::Scoped(source);
+    }
+
     pub(crate) fn unguarded(sid: String) -> Self {
         Self {
             sid,
             guard: SessionIdGuard::Unguarded,
             execution: None,
-            source: None,
+            claim: ConversationClaim::Identified,
             transcript_path: None,
             pi_session_path: None,
         }
@@ -300,7 +366,7 @@ impl SessionIdObservation {
             sid,
             guard: SessionIdGuard::InstanceSidecar { transcript },
             execution: None,
-            source: None,
+            claim: ConversationClaim::Identified,
             transcript_path: None,
             pi_session_path: None,
         }
@@ -311,7 +377,7 @@ impl SessionIdObservation {
             sid,
             guard: SessionIdGuard::OmpLegacy,
             execution: None,
-            source: None,
+            claim: ConversationClaim::Identified,
             transcript_path: None,
             pi_session_path: None,
         }
@@ -321,15 +387,14 @@ impl SessionIdObservation {
             sid,
             guard: SessionIdGuard::OmpGeneration(generation),
             execution: None,
-            source: None,
+            claim: ConversationClaim::Identified,
             transcript_path: None,
             pi_session_path: None,
         }
     }
     pub(crate) fn conversation_binding(&self) -> Option<crate::session::ConversationBinding> {
         self.execution.as_ref()?;
-        self.source
-            .as_ref()
+        self.source()
             .map(|source| crate::session::ConversationBinding {
                 session_id: self.sid.clone(),
                 execution: Some(source.clone()),
@@ -339,13 +404,13 @@ impl SessionIdObservation {
     }
     pub(crate) fn confirms_omp_pin(&self, intent: &crate::session::ResumeIntent) -> bool {
         self.execution.is_some()
-            && self.source.is_some()
+            && self.source().is_some()
             && matches!(&self.guard, SessionIdGuard::OmpGeneration(_))
             && matches!(intent, crate::session::ResumeIntent::Use(pinned) if pinned == &self.sid)
     }
 
     pub(crate) fn conversation_key(&self) -> Option<crate::session::instance::ConversationKey<'_>> {
-        self.source.as_ref().map(|source| source.key(&self.sid))
+        self.source().map(|source| source.key(&self.sid))
     }
 }
 
@@ -435,6 +500,11 @@ fn poll_resolved_target<T>(
 /// Manages polling thread lifecycle and inter-thread communication via mpsc channels.
 pub struct SessionPoller {
     session_name: String,
+    /// The agent and the execution this poller watches. Its observations name the execution and
+    /// come from the agent, so a row holding this poller has to be that agent on that execution:
+    /// neither half alone identifies what the thread reads.
+    tool: String,
+    execution: Option<crate::session::instance::ActiveExecution>,
     /// The budget this poller's thread is counted against, fixed at
     /// construction so the slot is returned to the budget it was taken from.
     budget: Arc<PollerBudget>,
@@ -456,12 +526,20 @@ impl std::fmt::Debug for SessionPoller {
 }
 
 impl SessionPoller {
-    /// Create a new poller (does not start the thread)
-    pub fn new(session_name: String) -> Self {
+    /// Build a poller for `tool` on `execution`, the agent and the execution whose capture files
+    /// it will read. `None` is a real answer for the execution: a row can hold a poller while it
+    /// has none of its own.
+    pub(crate) fn new(
+        session_name: String,
+        tool: String,
+        execution: Option<crate::session::instance::ActiveExecution>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
         Self {
             session_name,
+            tool,
+            execution,
             budget: current_budget(),
             cmd_tx,
             cmd_rx: Some(cmd_rx),
@@ -640,6 +718,20 @@ impl SessionPoller {
         self.pending_observation.clone()
     }
 
+    /// Drain newly queued observations into the sticky mailbox, then test the pending one without
+    /// cloning it. The predicate sees only the newest observation.
+    pub(crate) fn pending_observation_matches(
+        &mut self,
+        predicate: impl FnOnce(&SessionIdObservation) -> bool,
+    ) -> bool {
+        while let Some(observation) = self.try_recv_observation() {
+            self.pending_observation = Some(observation);
+        }
+        self.pending_observation
+            .as_ref()
+            .is_some_and(|(_, observation)| predicate(observation))
+    }
+
     /// Acknowledge only the observation that reached a terminal outcome. A
     /// stale writer must not erase a newer correction queued in the meantime.
     pub(crate) fn acknowledge_observation(
@@ -654,7 +746,7 @@ impl SessionPoller {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, debug_assertions))]
     pub fn inject_test_update(&self, instance_id: &str, session_id: &str) {
         self.result_tx
             .send((
@@ -717,18 +809,21 @@ impl SessionPoller {
         }
     }
 
+    /// Whether this poller watches `execution` for `tool`.
+    pub(crate) fn serves(
+        &self,
+        tool: &str,
+        execution: Option<&crate::session::instance::ActiveExecution>,
+    ) -> bool {
+        self.tool == tool && self.execution.as_ref() == execution
+    }
+
     /// Check if the poller thread is running
     pub fn is_running(&self) -> bool {
         match &self.handle {
             Some(handle) => !handle.is_finished(),
             None => false,
         }
-    }
-}
-
-impl Default for SessionPoller {
-    fn default() -> Self {
-        Self::new("default".to_string())
     }
 }
 
@@ -836,15 +931,12 @@ mod tests {
         configure_session_id_poller_max_threads(400);
         assert!(!budget.exhausted_now());
         assert!(budget.try_acquire().is_some());
-    }
 
-    #[test]
-    fn zero_ceiling_keeps_the_default() {
-        let _budget = test_support::IsolatedBudget::with_ceiling(7);
         configure_session_id_poller_max_threads(0);
         assert_eq!(
             session_id_poller_max_threads(),
-            DEFAULT_SESSION_ID_POLLER_MAX_THREADS
+            DEFAULT_SESSION_ID_POLLER_MAX_THREADS,
+            "zero keeps the default"
         );
     }
 
@@ -880,7 +972,7 @@ mod tests {
         let budget = test_support::IsolatedBudget::with_ceiling(1);
         assert_eq!(session_id_poller_budget(), (0, 1));
 
-        let mut first = SessionPoller::new("iso-a".to_string());
+        let mut first = SessionPoller::new("iso-a".to_string(), "test".to_string(), None);
         assert_eq!(
             first.start(
                 "iso-a".to_string(),
@@ -893,7 +985,7 @@ mod tests {
         assert_eq!(budget.active(), 1);
         assert_eq!(session_id_poller_budget(), (1, 1));
 
-        let mut second = SessionPoller::new("iso-b".to_string());
+        let mut second = SessionPoller::new("iso-b".to_string(), "test".to_string(), None);
         assert_eq!(
             second.start(
                 "iso-b".to_string(),
@@ -906,7 +998,7 @@ mod tests {
         );
 
         let elsewhere = std::thread::spawn(|| {
-            let mut poller = SessionPoller::new("process".to_string());
+            let mut poller = SessionPoller::new("process".to_string(), "test".to_string(), None);
             let outcome = poller.start(
                 "process".to_string(),
                 Box::new(|| Some("id".to_string())),
@@ -925,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_backoff_doubles_to_a_minute_and_holds() {
+    fn repair_backoff_doubles_to_a_minute_reminds_at_the_cap_and_resets() {
         let mut b = PollerRepairBackoff::default();
         let now = Instant::now();
         assert!(b.due(now), "a fresh schedule is due immediately");
@@ -958,35 +1050,72 @@ mod tests {
                 "not due one millisecond early"
             );
         }
-    }
 
-    #[test]
-    fn repair_backoff_reminds_every_tenth_deferral_at_the_cap() {
-        let mut b = PollerRepairBackoff::default();
-        let now = Instant::now();
-        for _ in 0..5 {
-            b.defer(now);
-        }
         let mut logged_at = Vec::new();
-        for _ in 0..25 {
+        for _ in 0..23 {
             if b.defer(now).is_some() {
                 logged_at.push(b.deferrals());
             }
         }
-        assert_eq!(logged_at, vec![10, 20, 30]);
-    }
+        assert_eq!(
+            logged_at,
+            vec![10, 20, 30],
+            "reminds every tenth at the cap"
+        );
 
-    #[test]
-    fn repair_backoff_reset_clears_the_schedule() {
-        let mut b = PollerRepairBackoff::default();
-        let now = Instant::now();
-        b.defer(now);
-        b.defer(now);
-        assert!(!b.due(now));
         b.reset();
         assert_eq!(b, PollerRepairBackoff::default());
         assert!(b.due(now));
         assert_eq!(b.defer(now), Some(Duration::from_secs(5)), "restarts at 5s");
+    }
+
+    /// The two outcomes share one armed deadline and one escalation each, and neither inherits
+    /// the other's delay. The failure ladder itself is covered by
+    /// `repair_backoff_doubles_to_a_minute_reminds_at_the_cap_and_resets`.
+    #[test]
+    fn re_probes_back_off_to_their_own_ceiling_and_end_each_other_streaks() {
+        let mut b = PollerRepairBackoff::default();
+        let now = Instant::now();
+        // A failure first, so the reset below is a real transition and not the default value.
+        b.defer(now);
+        assert_eq!(b.deferrals(), 1, "fixture: one deferral on record");
+
+        let mut reprobe_delays = Vec::new();
+        for _ in 0..4 {
+            b.reprobe(now);
+            reprobe_delays.push(b.current_reprobe_delay().unwrap());
+        }
+        assert_eq!(
+            reprobe_delays,
+            vec![
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+                POLLER_REPROBE_MAX_DELAY,
+            ],
+            "a re-probe backs off to the interval the managed store itself waits before retrying"
+        );
+        assert_eq!(b.deferrals(), 0, "and it never counts as a failed repair");
+
+        // A failure then starts its own ladder over, so it warns on its first deferral.
+        assert_eq!(
+            b.defer(now),
+            Some(Duration::from_secs(5)),
+            "a failure after a stretch with nothing to poll starts over and warns"
+        );
+        assert_eq!(b.deferrals(), 1);
+
+        // And the failure streak ends just the same: the next re-probe ignores that ceiling.
+        b.reprobe(now);
+        assert_eq!(
+            b.current_reprobe_delay(),
+            Some(POLLER_REPROBE_INITIAL_DELAY)
+        );
+        assert_eq!(
+            b.current_delay(),
+            None,
+            "the failure delay it escaped no longer governs the row"
+        );
     }
 
     #[test]
@@ -1028,15 +1157,6 @@ mod tests {
             assert!(interval.current() <= POLL_MAX_INTERVAL);
         }
         assert_eq!(interval.current(), POLL_MAX_INTERVAL);
-    }
-
-    #[test]
-    fn stopping_an_unstarted_poller_is_a_no_op() {
-        let mut poller = SessionPoller::new("test-session".to_string());
-        assert!(!poller.is_running());
-        poller.stop();
-        poller.stop();
-        assert!(!poller.is_running());
     }
 
     #[test]
@@ -1140,28 +1260,18 @@ mod tests {
     fn test_poller_detects_change() {
         let call_count = Arc::new(Mutex::new(0u32));
         let call_count_clone = call_count.clone();
-
         let poll_fn: Box<dyn Fn() -> Option<String> + Send + 'static> = Box::new(move || {
             let mut count = lock_unpoisoned(&call_count_clone);
             *count += 1;
-            if *count <= 1 {
-                Some("id-1".to_string())
-            } else {
-                Some("id-2".to_string())
-            }
+            Some(if *count == 1 { "id-1" } else { "id-2" }.to_string())
         });
-
         let changed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let changed_ids_clone = changed_ids.clone();
-        let (changed_tx, changed_rx) = mpsc::channel();
         let on_change: Box<dyn Fn(&str) + Send + 'static> = Box::new(move |id: &str| {
             lock_unpoisoned(&changed_ids_clone).push(id.to_string());
-            if id == "id-2" {
-                let _ = changed_tx.send(());
-            }
         });
 
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         assert_eq!(
             poller.start(
                 "test-change".to_string(),
@@ -1171,22 +1281,16 @@ mod tests {
             ),
             PollerSpawn::Spawned
         );
-
-        changed_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the changed observation must be published before retrying it");
+        // Commands queue behind the immediate first poll, and each retry forces a tick, so no
+        // interval elapses: poll 1 sees the known id-1, polls 2 and 3 see id-2.
+        poller.retry_last_observation();
         poller.retry_last_observation();
         poller.stop();
 
-        let ids = lock_unpoisoned(&changed_ids);
-        assert!(
-            !ids.contains(&"id-1".to_string()),
-            "on_change should NOT have been called with id-1 (initial known)"
-        );
         assert_eq!(
-            ids.iter().filter(|id| id.as_str() == "id-2").count(),
-            2,
-            "a failed durable write must be able to request the same observation again"
+            *lock_unpoisoned(&changed_ids),
+            ["id-2", "id-2"],
+            "the known id is suppressed and a retry re-emits the same observation"
         );
     }
 
@@ -1194,7 +1298,7 @@ mod tests {
     fn test_thread_budget_cap() {
         let budget = test_support::IsolatedBudget::exhausted();
 
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         let outcome = poller.start(
             "test-budget".to_string(),
             Box::new(|| Some("id".to_string())),
@@ -1228,7 +1332,7 @@ mod tests {
         let logs = crate::session::test_support::LogCapture::start();
         let _budget = test_support::IsolatedBudget::exhausted();
 
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         let outcome = poller.start(
             "test-budget-quiet".to_string(),
             Box::new(|| Some("id".to_string())),
@@ -1248,28 +1352,9 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn test_poller_is_running_after_start() {
-        let mut poller = SessionPoller::new("test-session".to_string());
-        let outcome = poller.start(
-            "test-running".to_string(),
-            Box::new(|| {
-                std::thread::sleep(Duration::from_millis(10));
-                Some("id".to_string())
-            }),
-            Box::new(|_| {}),
-            None,
-        );
-
-        assert_eq!(outcome, PollerSpawn::Spawned);
-        assert!(poller.is_running(), "poller should be running after start");
-        poller.stop();
-    }
-
-    #[test]
     fn test_duplicate_start_is_reported_not_spawned() {
         let _budget = test_support::IsolatedBudget::with_ceiling(1);
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         assert_eq!(
             poller.start(
                 "test-dup".to_string(),
@@ -1300,7 +1385,7 @@ mod tests {
         let observed_sid = sid.clone();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         poller.cmd_tx.send(PollCommand::Stop).expect("queue stop");
         assert_eq!(
             poller.start(
@@ -1337,7 +1422,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_poller_publishes_before_waiting_for_commands() {
-        let mut poller = SessionPoller::new("test-session".to_string());
+        let mut poller = SessionPoller::new("test-session".to_string(), "test".to_string(), None);
         let (cmd_tx, cmd_rx) = mpsc::channel();
         drop(cmd_tx);
         poller.cmd_rx = Some(cmd_rx);

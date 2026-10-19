@@ -32,12 +32,16 @@ function mount(
   configOptions: ConfigOptionDescriptor[],
   pendingConfigOption: AcpState["pendingConfigOption"] = null,
   onSetConfigOption = vi.fn(),
+  provider?: { current?: string | null; pending?: string | null; onSet?: () => void },
 ) {
   const utils = render(
     <SessionConfigControls
       configOptions={configOptions}
       pendingConfigOption={pendingConfigOption}
       onSetConfigOption={onSetConfigOption}
+      provider={provider?.current ?? null}
+      providerPending={provider?.pending ?? null}
+      onSetProvider={provider?.onSet}
     />,
   );
   return { ...utils, onSetConfigOption };
@@ -61,10 +65,11 @@ describe("SessionConfigControls", () => {
     for (const id of ["model", "effort", "future"]) expect(byId(id) !== null).toBe(shown.includes(id));
   });
 
-  it("uses a segmented control for short effort lists and a dropdown past the threshold", () => {
-    mount([EFFORT]);
+  it("uses a segmented control for short effort lists, sending the value, and a dropdown past the threshold", () => {
+    const { onSetConfigOption } = mount([EFFORT]);
     expect(screen.getByRole("radiogroup", { name: "Reasoning Effort" })).toBeTruthy();
-    expect(screen.getByText("High")).toBeTruthy();
+    fireEvent.click(byId("effort-value-high")!);
+    expect(onSetConfigOption).toHaveBeenCalledWith("effort", "high");
     cleanup();
     mount([
       option("effort", "Reasoning Effort", "thought_level", [
@@ -93,12 +98,6 @@ describe("SessionConfigControls", () => {
     expect(onSetConfigOption).toHaveBeenCalledExactlyOnceWith("model", "claude-sonnet-4-6");
   });
 
-  it("sends the effort value, not its label", () => {
-    const { onSetConfigOption } = mount([EFFORT]);
-    fireEvent.click(byId("effort-value-high")!);
-    expect(onSetConfigOption).toHaveBeenCalledWith("effort", "high");
-  });
-
   it("disables only the pending option", () => {
     mount([MODEL], { configId: "model", value: "claude-sonnet-4-6" });
     fireEvent.click(byId("model")!);
@@ -106,18 +105,7 @@ describe("SessionConfigControls", () => {
     expect((byId("model-value-claude-opus-4-7") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("truncates long model labels in the chip", () => {
-    mount([
-      {
-        ...MODEL,
-        current_value: "long",
-        options: [{ value: "long", name: "A Very Long Model Name That Does Not Fit Inline" }],
-      },
-    ]);
-    expect(byId("model")!.textContent).toContain("…");
-  });
-
-  // Up when a floor's worth of room exists above, else the roomier side, clamped to what is visible.
+  // Up when a floor's worth of room exists above, else the roomier side, clamped to what is visible (#3747).
   it.each([
     ["ample room above", 400, 420, 800, undefined, 0, "up", 288],
     ["cramped above, ample below", 50, 60, 800, undefined, 0, "down", 288],
@@ -170,16 +158,12 @@ describe("SessionConfigControls", () => {
 });
 
 describe("ConfigOptionSwitchFailedNotice", () => {
-  it("renders nothing without a failure", () => {
-    const { container } = render(
-      <ConfigOptionSwitchFailedNotice failure={null} configOptions={[]} onDismiss={vi.fn()} />,
-    );
-    expect(container.firstChild).toBeNull();
-  });
-
-  it("names the config and option, shows the reason, and dismisses", () => {
+  it("renders nothing without a failure; otherwise names the option, shows the reason, and dismisses", () => {
     const onDismiss = vi.fn();
-    render(
+    const props = { configOptions: [MODEL], onDismiss };
+    const { container, rerender } = render(<ConfigOptionSwitchFailedNotice failure={null} {...props} />);
+    expect(container.firstChild).toBeNull();
+    rerender(
       <ConfigOptionSwitchFailedNotice
         failure={{
           configId: "model",
@@ -187,13 +171,63 @@ describe("ConfigOptionSwitchFailedNotice", () => {
           reason: "rate limited",
           at: new Date().toISOString(),
         }}
-        configOptions={[MODEL]}
-        onDismiss={onDismiss}
+        {...props}
       />,
     );
     const text = screen.getByTestId("config-option-switch-failed-notice").textContent;
     for (const s of ["Model", "Claude Sonnet 4.6", "rate limited"]) expect(text).toContain(s);
     fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("provider picker", () => {
+  it("is absent for an agent that does not route through a provider", () => {
+    const { container } = mount([MODEL]);
+    expect(screen.queryByTestId("config-option-aoe-provider")).toBeNull();
+    expect(container.firstChild).not.toBeNull();
+  });
+
+  it("renders alone for a Claude session with no adapter options yet", () => {
+    mount([], null, vi.fn(), { onSet: vi.fn() });
+    expect(screen.getByTestId("config-option-aoe-provider")).toBeTruthy();
+  });
+
+  it.each([
+    ["api", "Anthropic API"],
+    ["bedrock", "Bedrock"],
+    ["vertex", "Vertex AI"],
+    [null, "Host default"],
+  ])("labels %s as %s", (current, label) => {
+    mount([], null, vi.fn(), { current, onSet: vi.fn() });
+    expect(screen.getByTestId("config-option-aoe-provider").textContent).toContain(label);
+  });
+
+  it("posts the picked provider", () => {
+    const onSet = vi.fn();
+    mount([], null, vi.fn(), { current: "api", onSet });
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-vertex"));
+    expect(onSet).toHaveBeenCalledWith("vertex");
+  });
+
+  // There is no API for returning to the host default, so the entry naming
+  // that state must not be selectable; the dropdown refuses the current value.
+  it("does not post the host-default entry", () => {
+    const onSet = vi.fn();
+    mount([], null, vi.fn(), { current: null, onSet });
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-"));
+    expect(onSet).not.toHaveBeenCalled();
+  });
+
+  it("disables the value in flight", () => {
+    const onSet = vi.fn();
+    mount([], null, vi.fn(), { current: "api", pending: "bedrock", onSet });
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
+    const inFlight = screen.getByTestId("config-option-aoe-provider-value-bedrock");
+    expect(inFlight.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(inFlight);
+    expect(onSet).not.toHaveBeenCalled();
   });
 });

@@ -51,8 +51,10 @@
                 ./acp-worker/aoe-agent/package.json
                 ./acp-worker/aoe-agent/package-lock.json
                 ./acp-worker/aoe-agent/src
+                ./acp-worker/test-shim/shim.mjs
                 ./assets
                 ./docker
+                ./web/tests/helpers/fakeAcpAgent.mjs
               ];
             };
             strictDeps = true;
@@ -102,7 +104,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-nVi4srOxYxJX8CkALNfZQdyjPe8i473+9BeuOgf0VAE=";
+            npmDepsHash = "sha256-Ch439r2CEiTaqTZR0NpzrZknm9/YqX4uv/COCQwzYkA=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out

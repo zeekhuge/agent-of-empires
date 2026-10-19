@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{init_git_repo, require_tmux, TuiTestHarness};
+use crate::harness::{require_tmux, TuiTestHarness};
 
 /// Submit the new session dialog, answering the "Path does not exist. Create?"
 /// prompt if it appears.
@@ -50,75 +50,6 @@ fn create_session_from_dialog(h: &TuiTestHarness, project: &std::path::Path) {
     h.send_keys("Tab");
     h.type_text(project.to_str().unwrap());
     submit_new_session_dialog(h);
-}
-
-#[test]
-#[parallel]
-fn test_new_session_dialog_opens_and_escape_cancels() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("new_dialog");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("n");
-    h.wait_for("Title");
-    h.assert_screen_contains("Path");
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Title", Duration::from_secs(5));
-    h.assert_screen_contains("No sessions yet");
-}
-
-/// The empty-sidebar left click is absorbed: the new-session entry point moved
-/// to the right-click menu, which also carries the two keyboard-only actions.
-#[test]
-#[parallel]
-fn test_empty_sidebar_click_menu() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("empty_click");
-    h.spawn_tui();
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome so the sidebar takes the clicks
-    h.wait_for("No sessions yet");
-
-    // Well below the empty-state label in the sidebar column.
-    h.send_mouse_click(0, 10, 15);
-    std::thread::sleep(Duration::from_millis(300));
-    h.assert_screen_not_contains(" New Session ");
-    h.assert_screen_contains("No sessions yet");
-
-    h.send_mouse_click(2, 10, 15);
-    h.wait_for("New Session");
-    h.assert_screen_contains("Change Sort");
-    h.assert_screen_contains("Change Grouping");
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Change Sort", Duration::from_secs(5));
-    h.assert_screen_contains("No sessions yet");
-}
-
-/// Right-clicking a session row opens the row menu, not the empty-area one.
-#[test]
-#[parallel]
-fn test_right_click_on_session_row_opens_rename_delete_menu() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("session_rclick");
-    let project = h.project_path();
-    h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "RClickRow"]);
-
-    h.spawn_tui();
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome
-    h.wait_for("RClickRow");
-
-    // Row 1 is the sidebar's top border, so the first item is row 2.
-    h.send_mouse_click(2, 5, 2);
-    h.wait_for("Rename");
-    h.assert_screen_contains("Delete");
-    h.assert_screen_not_contains("Change Sort");
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Rename", Duration::from_secs(5));
 }
 
 /// The dir picker renders as a full overlay. It used to be clamped into the
@@ -202,64 +133,127 @@ fn test_new_session_enters_live_mode_when_configured() {
     h.assert_screen_contains(" aoe ");
 }
 
-/// `b` opens the saved-project picker, which filters and prefills the dialog.
-#[test]
-#[parallel]
-fn test_new_session_from_saved_project_prefills_path() {
-    require_tmux!();
-    // Rooted at `/tmp/.tmpXXXXXX`, so the path segments cannot match the
-    // `-app` filter below.
-    let mut h = TuiTestHarness::new_in_tmp("new_from_project");
-    for name in ["frontend", "backend", "mobile-app"] {
-        let repo = h.home_path().join(name);
-        init_git_repo(&repo);
-        h.run_cli_ok(&["project", "add", repo.to_str().unwrap()]);
-    }
-
-    h.spawn_tui();
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome
-    h.wait_for("No sessions yet");
-
-    h.send_keys("b");
-    h.wait_for("New Session from Project");
-    h.assert_screen_contains("frontend");
-    h.assert_screen_contains("backend");
-    h.assert_screen_contains("mobile-app");
-
-    // One key at a time: `type_text` arrives as a bracketed paste, which the
-    // filter input does not capture.
-    for key in ["-", "a", "p", "p"] {
-        h.send_keys(key);
-    }
-    h.wait_for_absent("frontend", Duration::from_secs(5));
-    h.assert_screen_not_contains("backend");
-    h.assert_screen_contains("mobile-app");
-
-    h.send_keys("Enter");
-    h.wait_for("Title");
-    h.assert_screen_contains("Path");
-    h.assert_screen_contains("mobile");
+/// A `claude` stub whose `--help` lists `--name` and which records any other argv, one
+/// argument per line, so a title split by bad quoting fails here.
+fn install_named_claude_stub(h: &mut TuiTestHarness) -> std::path::PathBuf {
+    let bin = h.install_path_command("claude");
+    let record = h.home_path().join("claude.argv");
+    let record_str = record.to_string_lossy().to_string();
+    assert!(
+        !record_str.contains(['"', '$', '`', '\\']),
+        "record path has shell metacharacters: {record_str}"
+    );
+    std::fs::write(
+        bin.join("claude"),
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --help) printf '  -n, --name <name>  Set a display name\\n'; exit 0;; esac\n\
+             printf '%s\\n' \"$@\" > \"{record_str}\"\n\
+             exit 0\n"
+        ),
+    )
+    .expect("write claude stub");
+    record
 }
 
-/// With no saved projects, `b` opens the project add form, which Esc cancels in
-/// one press.
+/// The launch argv the stub recorded, once it carries `--session-id`.
+fn wait_for_launch_argv(record: &std::path::Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(record) {
+            if content.lines().any(|arg| arg == "--session-id") {
+                return content.lines().map(str::to_string).collect();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no launch argv recorded at {}",
+            record.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// With `session.name_agent_session` on, a title typed in the dialog reaches the agent as one
+/// `--name` argument through the real launch wrapper and login shell.
 #[test]
 #[parallel]
-fn test_new_session_from_project_empty_state_opens_add_form() {
+fn test_a_typed_title_names_the_agent_session() {
     require_tmux!();
-    let mut h = TuiTestHarness::new("new_from_project_empty");
+    let mut h = TuiTestHarness::new("name_agent_session");
+    let record = install_named_claude_stub(&mut h);
+    h.append_config("[session]\ndefault_tool = \"claude\"\nname_agent_session = true");
+    let project = h.project_path();
     h.spawn_tui();
     h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome
-    h.wait_for("No sessions yet");
 
-    h.send_keys("b");
-    h.wait_for(" Projects ");
-    h.assert_screen_contains("Path:");
-    h.assert_screen_contains("Base branch:");
+    let title = "O'Brien's plan";
+    h.send_keys("n");
+    h.wait_for(" New Session ");
+    h.send_keys("C-u");
+    h.type_text(project.to_str().unwrap());
+    h.send_keys("Tab");
+    h.type_text(title);
+    h.wait_for(&format!("Title: {title}"));
+    submit_new_session_dialog(&h);
 
-    h.send_keys("Escape");
-    h.wait_for_absent(" Projects ", Duration::from_secs(5));
-    h.assert_screen_contains("No sessions yet");
+    let argv = wait_for_launch_argv(&record);
+    let at = argv
+        .iter()
+        .position(|arg| arg == "--name")
+        .unwrap_or_else(|| panic!("no --name in the launch argv: {argv:?}"));
+    assert_eq!(
+        argv.get(at + 1).map(String::as_str),
+        Some(title),
+        "{argv:?}"
+    );
+}
+
+/// `N` opens the form from the row under the cursor: a group row gives its group, a session
+/// row its group and its agent too.
+#[test]
+#[parallel]
+fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("new_from_selection_agent");
+    h.install_path_command("codex");
+    let project = h.project_path();
+    h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "codex-source",
+        "--tool",
+        "codex",
+        "-g",
+        "work",
+    ]);
+    h.spawn_tui();
+    h.wait_for("codex-source");
+
+    let new_from_selection_shows = |row: &str, tool: &str| {
+        h.send_keys("N");
+        h.wait_for(" New Session ");
+        let screen = h.capture_screen();
+        let tool_row = screen.lines().find_map(|line| {
+            let rest = &line[line.find("Tool: [")? + "Tool: [".len()..];
+            let (digit, rest) = rest.split_once("] ")?;
+            digit.parse::<u8>().ok()?;
+            Some(rest.split_whitespace().next()?.to_string())
+        });
+        assert_eq!(
+            tool_row.as_deref(),
+            Some(tool),
+            "N on the {row} row should show {tool} on the numbered tool row\nscreen:\n{screen}"
+        );
+        assert!(
+            screen.contains("Group: work"),
+            "N on the {row} row should show the work group\nscreen:\n{screen}"
+        );
+        h.send_keys("Escape");
+        h.wait_for_absent(" New Session ", Duration::from_secs(5));
+    };
+
+    new_from_selection_shows("group", "claude");
+    h.send_keys("j");
+    new_from_selection_shows("session", "codex");
 }

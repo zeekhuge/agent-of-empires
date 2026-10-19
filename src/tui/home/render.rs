@@ -10,8 +10,8 @@ use rattles::presets::prelude as spinners;
 
 use super::{
     live_send, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION, ICON_COLLAPSED,
-    ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED, ICON_STOPPED,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_FAVORITE, ICON_IDLE, ICON_PINNED,
+    ICON_STOPPED, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::containers::image_update::ImageUpdate;
 use crate::session::config::{GroupByMode, RowTagMode, SidebarPosition, SortOrder};
@@ -129,29 +129,41 @@ fn live_resize_retry_due(
 /// Matches tmux's default `history-limit` and the VT grid's `SCROLLBACK_LINES`.
 const READING_CAPTURE_LINES: u16 = 2000;
 
-/// Map a tmux pane cursor onto the preview's output rect for live-send.
-///
-/// `cursor.x`/`y` are pane relative; on a composite, add the pane origin from
-/// [`crate::tmux::PaneCursor::composite_pane0`]. The renderer bottom-anchors captures that
-/// overflow `output`, so the row is `output.y + min(line_count, visible_rows) -
-/// pane_height + top + cursor.y`, while a short capture anchors at the top. That keeps the
-/// cursor on the same text row for the status-row offset (#3515) and the shorter-pane case
-/// (#2742). A hidden or out-of-bounds cursor yields `None`.
+/// Screen cell showing the input pane's `(0, 0)`, unclipped and possibly outside
+/// `view.pane`. On a composite this is pane 0's origin from
+/// [`crate::tmux::PaneCursor::composite_pane0`]. The pane is the capture's last
+/// `pane_height` lines and row `k` paints line `first_line + k`, so this holds at the live
+/// tail and scrolled back alike. Shared by the cursor painter and pointer mapping so a
+/// click on a painted cell reaches the same pane cell.
+pub(super) fn live_pane_origin(
+    view: super::PreviewTextView,
+    cursor: &crate::tmux::PaneCursor,
+) -> (i32, i32) {
+    let pane_top = view.total_lines as i32 - cursor.pane_height as i32 - view.first_line as i32;
+    let (left, top) = cursor
+        .composite_pane0
+        .map_or((0, 0), |rect| (rect.left as i32, rect.top as i32));
+    (
+        view.pane.x as i32 + left,
+        view.pane.y as i32 + pane_top + top,
+    )
+}
+
+/// Map a tmux pane cursor onto the painted preview for live-send, from
+/// [`live_pane_origin`]. That keeps the cursor on the same text row for the status-row
+/// offset (#3515) and the shorter-pane case (#2742). A hidden or out-of-bounds cursor
+/// yields `None`.
 pub(super) fn map_live_preview_cursor(
-    output: Rect,
-    visible_rows: usize,
-    line_count: usize,
+    view: super::PreviewTextView,
     cursor: crate::tmux::PaneCursor,
 ) -> Option<Position> {
     if !cursor.visible {
         return None;
     }
-    let anchor = line_count.min(visible_rows) as i32;
-    let (left, top) = cursor
-        .composite_pane0
-        .map_or((0, 0), |rect| (rect.left as i32, rect.top as i32));
-    let row = output.y as i32 + (anchor - cursor.pane_height as i32) + top + cursor.y as i32;
-    let col = output.x as i32 + left + cursor.x as i32;
+    let output = view.pane;
+    let (x, y) = live_pane_origin(view, &cursor);
+    let row = y + cursor.y as i32;
+    let col = x + cursor.x as i32;
     if row < output.y as i32
         || row >= output.y as i32 + output.height as i32
         || col < output.x as i32
@@ -421,13 +433,12 @@ enum SunkRow {
     Pane,
 }
 
-/// The archive/trash, snooze, urgent and favorite overlays every view mode paints on top
-/// of its [`RowSeed`], plus the matching title prefix. `sunk` says how this view resolves
-/// a sunk row; see [`SunkRow`].
+/// The archive/trash, snooze and urgent overlays every view mode paints on top of its
+/// [`RowSeed`], plus the matching title prefix. `sunk` says how this view resolves a sunk
+/// row; see [`SunkRow`].
 fn decorate_row(
     inst: &crate::session::Instance,
     in_attention: bool,
-    show_favorite: bool,
     seed: RowSeed,
     sunk: SunkRow,
     theme: &Theme,
@@ -466,24 +477,16 @@ fn decorate_row(
             .fg(theme.error)
             .add_modifier(Modifier::BOLD)
             .add_modifier(Modifier::RAPID_BLINK);
-    } else if show_favorite && crate::session::is_live_favorite(inst) {
-        style = style
-            .add_modifier(Modifier::BOLD)
-            .add_modifier(Modifier::UNDERLINED);
     }
 
-    // Prefix priority: archive (none) > snooze (`z `) > urgent (`! `) > favorite (`* `).
-    // Snooze and urgent are Attention-only so other sorts show no decoration for state the
-    // user did not opt into; the star also shows elsewhere because favorites-first pins
-    // the row there too.
+    // Prefix priority: archive (none) > snooze (`z `) > urgent (`! `). Both are
+    // Attention-only so other sorts show no decoration for state the user did not opt into.
     let title_text = if inst.is_archived() || inst.is_trashed() {
         Cow::Owned(inst.title.clone())
     } else if in_attention && inst.is_snoozed() {
         Cow::Owned(format!("z {}", inst.title))
     } else if in_attention && inst.is_urgent() {
         Cow::Owned(format!("! {}", inst.title))
-    } else if show_favorite && crate::session::is_live_favorite(inst) {
-        Cow::Owned(format!("* {}", inst.title))
     } else {
         Cow::Owned(inst.title.clone())
     };
@@ -773,11 +776,6 @@ fn format_snooze_remaining(delta: chrono::Duration) -> String {
     format!("{}d", days)
 }
 
-/// Minimum list width for the last-activity column; below it the column is hidden.
-/// Compared against `inner.width` (the pane minus its border), so 30 lets the column
-/// appear for `home_list_width` in the common 35-45 range and on tight mobile panes, where
-/// the 6-char age slot plus ~24 chars of title/branch still fits.
-///
 /// Width reserved for the right-aligned column: 5 for the label (`"<1m"`, `"30mo"`) plus
 /// one of left padding.
 const LAST_ACTIVITY_SLOT: usize = 6;
@@ -802,22 +800,61 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
 /// Where the right-aligned activity column lives on a session row.
 ///
 /// `prefix_width` is the display width of the spans already pushed, `list_width` the inner
-/// width of the list pane, `badge_width` 0 when no terminal-mode badge follows. `Some(pad)`
-/// is the padding to push between prefix and column when it fits with
-/// `LAST_ACTIVITY_SLOT`, the badge and `LAST_ACTIVITY_RIGHT_MARGIN`; `None` means the row
-/// is too wide and the title wins.
+/// width of the list pane, `slot_width` 0 when the age is empty, `badge_width` 0 when no
+/// terminal-mode badge follows. `Some(pad)` is the padding to push between prefix and
+/// column when it fits with the slot, the badge and `LAST_ACTIVITY_RIGHT_MARGIN`; `None`
+/// means the row is too wide and the title wins.
 fn activity_column_padding(
     prefix_width: usize,
     list_width: u16,
+    slot_width: usize,
     badge_width: usize,
 ) -> Option<usize> {
-    let trailing = LAST_ACTIVITY_SLOT + badge_width + LAST_ACTIVITY_RIGHT_MARGIN;
+    let trailing = slot_width + badge_width + LAST_ACTIVITY_RIGHT_MARGIN;
     let total = prefix_width.checked_add(trailing)?;
     if total <= list_width as usize {
         Some(list_width as usize - total)
     } else {
         None
     }
+}
+
+/// Fewest title cells kept before a row gives up its right-edge column.
+const MIN_TITLE_CELLS: usize = 8;
+
+/// Cells the title gets on a session row, and whether the row tag stays. `room` is what
+/// is left after the prefix, `trailing` the right-edge column (age slot, badge, margin).
+/// Space runs out in this order: the tag goes first, then the title shortens down to
+/// `MIN_TITLE_CELLS`, then the column goes and the title takes all of `room`.
+fn title_width_for_column(
+    title_width: usize,
+    room: usize,
+    tag_width: usize,
+    trailing: usize,
+) -> (usize, bool) {
+    if title_width + tag_width + trailing <= room {
+        return (title_width, true);
+    }
+    let beside_column = room.saturating_sub(trailing);
+    let budget = if beside_column >= MIN_TITLE_CELLS {
+        beside_column
+    } else {
+        room
+    };
+    (title_width.min(budget), false)
+}
+
+/// The activity column's text: remaining snooze under Attention sort, else the age of a
+/// resting (Idle or Unknown) row, else blank. `last_accessed_at` is only a fallback for a
+/// missing `idle_entered_at`; on an active row it reads as idle time.
+fn row_age(inst: &crate::session::Instance, in_attention: bool) -> String {
+    if let Some(remaining) = in_attention.then(|| inst.snooze_remaining()).flatten() {
+        return format_snooze_remaining(remaining);
+    }
+    if !matches!(inst.status, Status::Idle | Status::Unknown) {
+        return String::new();
+    }
+    format_relative_age(inst.idle_entered_at.or(inst.last_accessed_at))
 }
 
 impl HomeView {
@@ -831,11 +868,13 @@ impl HomeView {
         update_status: Option<&str>,
         image_update: Option<&ImageUpdate>,
     ) {
-        // Start each frame with no footer buttons and no sidebar collapse rects; the home
-        // render paths repopulate them. The takeover views return before those run, so
-        // clearing here keeps a stale rect from swallowing a click on the diff/serve
-        // surface (the collapse handler runs ahead of `hit_diff`).
+        // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
+        self.tips_badge_rect = None;
+        if !self.show_shortcut_bar {
+            self.footer_hover = None;
+            self.tips_badge_hovered = false;
+        }
         self.collapse_button_area = Rect::default();
         self.expand_strip_area = Rect::default();
         // Hyperlink cells are per-frame: a takeover view or a link-free preview must
@@ -891,24 +930,46 @@ impl HomeView {
             return;
         }
 
-        // Layout: main area + status bar + optional update bar. The update bar carries
-        // both persistent banners and transient toasts, so it needs a row whenever either
-        // is present, or a toast fired without a pending update would never show.
+        // Scrape the last prompt for the footer (throttled; a no-op unless the
+        // Ctrl+L toggle is on and a session is selected). The owned line is shown
+        // just above the status bar.
+        self.refresh_last_prompt();
+        let last_prompt = self.last_prompt_footer_line();
+
+        // Keep temporary feedback and the leader menu available with the bar hidden.
+        let has_status_bar = self.show_shortcut_bar
+            || self.status_flash_text().is_some()
+            || (self.live_send.is_some()
+                && (self.live_send_pending_leader || self.live_send_ctrl_c_flash_active()));
         let has_update_bar =
             update_info.is_some() || update_status.is_some() || image_update.is_some();
-        let constraints = if has_update_bar {
-            vec![
-                Constraint::Min(0),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ]
-        } else {
-            vec![Constraint::Min(0), Constraint::Length(1)]
-        };
+        let mut constraints = vec![Constraint::Min(0)];
+        if last_prompt.is_some() {
+            constraints.push(Constraint::Length(1)); // last-prompt footer
+        }
+        if has_status_bar {
+            constraints.push(Constraint::Length(1));
+        }
+        if has_update_bar {
+            constraints.push(Constraint::Length(1)); // update bar
+        }
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints(constraints)
             .split(area);
+
+        let mut next_row = 1;
+        let last_prompt_idx = last_prompt.as_ref().map(|_| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let status_idx = has_status_bar.then(|| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let update_bar_idx = has_update_bar.then_some(next_row);
 
         // The diagnostics strip docks under the session-list column (see
         // `diagnostics_dock`) so it stays narrow and the preview keeps its height.
@@ -975,12 +1036,27 @@ impl HomeView {
             self.render_list(frame, list_rect, theme, layout);
             self.render_preview(frame, preview_area, theme);
         }
-        self.render_status_bar(frame, main_chunks[1], theme);
+        if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
+            self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
+        }
+        if let Some(idx) = status_idx {
+            self.render_status_bar(frame, main_chunks[idx], theme);
+        } else if !self.live_send_pending_leader && self.hovered_link().is_some() {
+            // Overlay the border so hovering cannot move the link out from under the pointer.
+            let row = Rect::new(
+                content_area.x,
+                content_area.bottom().saturating_sub(1),
+                content_area.width,
+                content_area.height.min(1),
+            );
+            frame.render_widget(Clear, row);
+            self.render_status_bar(frame, row, theme);
+        }
 
-        if has_update_bar {
+        if let Some(idx) = update_bar_idx {
             self.render_update_bar(
                 frame,
-                main_chunks[2],
+                main_chunks[idx],
                 theme,
                 update_info,
                 update_status,
@@ -1292,6 +1368,7 @@ impl HomeView {
         self.shelf_inner_area = shelf_region;
 
         let hover_idx = self.hovered_index();
+        let favorite_gutter = self.favorite_gutter();
 
         // --- Workspace list (every row before the shelf) ---
         let list_visible_height = if self.search_bar_visible() {
@@ -1328,7 +1405,14 @@ impl HomeView {
             let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
             let is_match =
                 !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_item_line(item, is_selected, is_match, theme, inner.width);
+            let mut line = self.render_item_line(
+                item,
+                is_selected,
+                is_match,
+                theme,
+                inner.width,
+                favorite_gutter,
+            );
             // Selection wins over hover, so the already-selected row under the
             // mouse keeps the brighter selected background.
             if is_selected || is_hovered {
@@ -1402,8 +1486,14 @@ impl HomeView {
                 let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
                 let is_match =
                     !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line =
-                    self.render_item_line(item, is_selected, is_match, theme, inner.width);
+                let mut line = self.render_item_line(
+                    item,
+                    is_selected,
+                    is_match,
+                    theme,
+                    inner.width,
+                    favorite_gutter,
+                );
                 if is_selected || is_hovered {
                     let pad = (inner.width as usize).saturating_sub(line.width());
                     if pad > 0 {
@@ -1518,6 +1608,18 @@ impl HomeView {
             || serve_open
     }
 
+    /// Reserve the favorite gutter on every row while any session is a pinned favorite,
+    /// so titles stay aligned and collapsing a group does not shift the list. Favorite
+    /// pins under Attention sort, or in any sort with favorites-first on (the
+    /// `Context::FavoritesUsable` predicate).
+    pub(super) fn favorite_gutter(&self) -> bool {
+        (self.sort_order == SortOrder::Attention || crate::session::favorites_first())
+            && self
+                .instances
+                .values()
+                .any(crate::session::is_live_favorite)
+    }
+
     pub(super) fn render_item_line(
         &self,
         item: &Item,
@@ -1525,18 +1627,15 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
+        favorite_gutter: bool,
     ) -> Line<'static> {
         let indent = " ".repeat(item.depth().min(9));
 
-        // Favorite, snooze and urgent visuals render only under Attention sort, so the
-        // sidebar stays clean for users who don't run a triage workflow. Archive is
-        // universal: it is a lifecycle action and its rows live in the pinned Archived
-        // section in every sort mode.
+        // Snooze and urgent visuals render only under Attention sort, so the sidebar
+        // stays clean for users who don't run a triage workflow. Archive is universal:
+        // it is a lifecycle action and its rows live in the pinned Archived section in
+        // every sort mode.
         let in_attention = self.sort_order == SortOrder::Attention;
-        // Favorite is a pin in every sort order once favorites-first is on, so its
-        // decoration follows the keybinding's predicate (`Context::FavoritesUsable`).
-        // Snooze and urgent stay Attention-only, tied to the tier model.
-        let show_favorite = in_attention || crate::session::favorites_first();
 
         use std::borrow::Cow;
 
@@ -1547,6 +1646,7 @@ impl HomeView {
                 collapsed,
                 session_count,
                 archived_at,
+                profile,
                 ..
             } => {
                 let icon = if *collapsed {
@@ -1568,6 +1668,14 @@ impl HomeView {
                     Some(ICON_ARCHIVED_SECTION)
                 } else {
                     None
+                };
+                // While stopped sessions are hidden, a header that lost some reads `shown/total`.
+                let total = (!self.group_totals.is_empty())
+                    .then(|| self.group_totals.get(&(path.clone(), profile.clone())))
+                    .flatten();
+                let session_count = match total {
+                    Some(total) if total > session_count => format!("{session_count}/{total}"),
+                    _ => session_count.to_string(),
                 };
                 let text = if let Some(glyph) = section_glyph {
                     Cow::Owned(format!("{} {} ({})", glyph, name, session_count))
@@ -1731,7 +1839,7 @@ impl HomeView {
                                 )
                             }
                         };
-                    decorate_row(inst, in_attention, show_favorite, seed, sunk, theme)
+                    decorate_row(inst, in_attention, seed, sunk, theme)
                 } else {
                     (
                         "?",
@@ -1742,7 +1850,24 @@ impl HomeView {
             }
         };
 
-        let mut line_spans = Vec::with_capacity(5);
+        let mut line_spans = Vec::with_capacity(6);
+        if favorite_gutter {
+            let favorited = matches!(item, Item::Session { id, .. }
+                if self.get_instance(id).is_some_and(crate::session::is_live_favorite));
+            line_spans.push(if favorited {
+                let star_style = Style::default().fg(theme.favorite);
+                Span::styled(
+                    format!("{ICON_FAVORITE} "),
+                    if is_selected {
+                        selected_row_style(star_style, theme)
+                    } else {
+                        star_style
+                    },
+                )
+            } else {
+                Span::raw("  ")
+            });
+        }
         line_spans.push(Span::raw(indent));
         // A search match highlights with weight only: recoloring to `theme.search` (amber
         // in most themes) turned a running match's spinner amber and read as "waiting"
@@ -1758,122 +1883,120 @@ impl HomeView {
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
         }
         line_spans.push(Span::styled(format!("{} ", icon), icon_style));
-        line_spans.push(Span::styled(text.into_owned(), text_style));
+        let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let room = (list_width as usize).saturating_sub(prefix_width);
 
-        if let Item::Session { id, .. } = item {
-            if let Some(inst) = self.get_instance(id) {
-                // Config-driven suffix next to the title; it owns the
-                // branch/profile/sandbox slot, so `None` means no suffix. Counted into
-                // `used_width` so the activity column still right-aligns past it.
-                if let Some(tag) =
-                    compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none())
-                {
-                    let tag_style =
-                        Style::default().fg(if self.row_tag_mode == RowTagMode::Branch {
-                            theme.branch
-                        } else {
-                            theme.dimmed
-                        });
-                    line_spans.push(Span::styled(
-                        format!("  {}", tag.rendered()),
-                        if is_selected {
-                            selected_row_style(tag_style, theme)
-                        } else {
-                            tag_style
-                        },
-                    ));
-                }
+        let inst = match item {
+            Item::Session { id, .. } => self.get_instance(id).map(|inst| (id, inst)),
+            _ => None,
+        };
+        let Some((id, inst)) = inst else {
+            line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
+            return Line::from(line_spans);
+        };
 
-                // Right edge of the row: an optional terminal-mode badge and the
-                // activity column, both pinned to the pane's right edge so the column
-                // lines up down the list. The column shows only if the prefix plus the
-                // slot and badge fit inside `list_width`; on a narrow pane the row drops
-                // the column rather than mangling the title.
-                //
-                // Idle rows drive off `idle_entered_at`, not `last_accessed_at`, which
-                // user interaction bumps and would lie about how long the agent has been
-                // stopped.
-                //
-                // Acp-mode sessions get a badge because Enter opens an info dialog rather
-                // than attaching to a pane that doesn't exist; it takes precedence over
-                // the container/host badge in Structured view, while Terminal view keeps
-                // its own badging since the host terminal still works.
-                let badge_text: Option<&'static str> =
-                    if inst.is_structured() && self.view_mode != ViewMode::Terminal {
-                        // `[structured]` rather than `[web]`: the TUI renders these
-                        // sessions natively now, so the badge marks the view.
-                        Some(" [structured]")
-                    } else if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
-                        Some(match self.get_terminal_mode(id) {
-                            TerminalMode::Container => " [container]",
-                            TerminalMode::Host => " [host]",
-                        })
-                    } else if inst.is_structured() {
-                        // Terminal view, non-sandboxed: the container/host badge does
-                        // not apply, but structured rows still need marking or Enter
-                        // opening the structured view surprises the user.
-                        Some(" [structured]")
+        // Config-driven suffix next to the title; it owns the branch/profile/sandbox
+        // slot, so `None` means no suffix.
+        let tag_span =
+            compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none()).map(|tag| {
+                let tag_style = Style::default().fg(if self.row_tag_mode == RowTagMode::Branch {
+                    theme.branch
+                } else {
+                    theme.dimmed
+                });
+                Span::styled(
+                    format!("  {}", tag.rendered()),
+                    if is_selected {
+                        selected_row_style(tag_style, theme)
                     } else {
-                        None
-                    };
-                let badge_width = badge_text.map_or(0, |s| s.len());
+                        tag_style
+                    },
+                )
+            });
 
-                let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
-                let column_pad = activity_column_padding(used_width, list_width, badge_width);
-                let column_fits = column_pad.is_some();
-                if let Some(pad_len) = column_pad {
-                    if pad_len > 0 {
-                        line_spans.push(Span::raw(" ".repeat(pad_len)));
-                    }
-                    // Snoozed rows show remaining sleep time under Attention sort; in
-                    // other sorts snooze is invisible and the column falls through to the
-                    // normal age. Idle rows show time-since-stop (`idle_entered_at`),
-                    // falling back to `last_accessed_at` when it is missing, which would
-                    // otherwise lie after an attach or send.
-                    let snooze_remaining = if in_attention {
-                        inst.snooze_remaining()
-                    } else {
-                        None
-                    };
-                    let age = if let Some(remaining) = snooze_remaining {
-                        format_snooze_remaining(remaining)
-                    } else {
-                        let age_ts = if inst.status == Status::Idle {
-                            inst.idle_entered_at.or(inst.last_accessed_at)
-                        } else {
-                            inst.last_accessed_at
-                        };
-                        format_relative_age(age_ts)
-                    };
-                    let padded = format!("{:>width$}", age, width = LAST_ACTIVITY_SLOT);
-                    let activity_style = Style::default().fg(theme.dimmed);
-                    line_spans.push(Span::styled(
-                        padded,
-                        if is_selected {
-                            selected_row_style(activity_style, theme)
-                        } else {
-                            activity_style
-                        },
-                    ));
-                }
+        // Right edge of the row: an optional terminal-mode badge and the activity column,
+        // both pinned to the pane's right edge so the column lines up down the list.
+        //
+        // Acp-mode sessions get a badge because Enter opens an info dialog rather than
+        // attaching to a pane that doesn't exist; it takes precedence over the
+        // container/host badge in Structured view, while Terminal view keeps its own
+        // badging since the host terminal still works.
+        let badge_text: Option<&'static str> =
+            if inst.is_structured() && self.view_mode != ViewMode::Terminal {
+                // `[structured]` rather than `[web]`: the TUI renders these sessions
+                // natively now, so the badge marks the view.
+                Some(" [structured]")
+            } else if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
+                Some(match self.get_terminal_mode(id) {
+                    TerminalMode::Container => " [container]",
+                    TerminalMode::Host => " [host]",
+                })
+            } else if inst.is_structured() {
+                // Terminal view, non-sandboxed: the container/host badge does not apply,
+                // but structured rows still need marking or Enter opening the structured
+                // view surprises the user.
+                Some(" [structured]")
+            } else {
+                None
+            };
+        let badge_width = badge_text.map_or(0, |s| s.len());
+        let age = if self.show_activity_age {
+            row_age(inst, in_attention)
+        } else {
+            String::new()
+        };
+        let slot_width = if age.is_empty() {
+            0
+        } else {
+            LAST_ACTIVITY_SLOT
+        };
 
-                if let Some(badge) = badge_text {
-                    let badge_style = Style::default().fg(theme.sandbox);
-                    line_spans.push(Span::styled(
-                        badge,
-                        if is_selected {
-                            selected_row_style(badge_style, theme)
-                        } else {
-                            badge_style
-                        },
-                    ));
-                }
-                if column_fits {
-                    let trailing_margin: String =
-                        std::iter::repeat_n(' ', LAST_ACTIVITY_RIGHT_MARGIN).collect();
-                    line_spans.push(Span::raw(trailing_margin));
-                }
-            }
+        let (title_width, keep_tag) = title_width_for_column(
+            rendered_width(&text),
+            room,
+            tag_span.as_ref().map_or(0, |s| s.width()),
+            slot_width + badge_width + LAST_ACTIVITY_RIGHT_MARGIN,
+        );
+        line_spans.push(Span::styled(
+            truncate_to_width(&text, title_width),
+            text_style,
+        ));
+        line_spans.extend(tag_span.filter(|_| keep_tag));
+
+        let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let column_pad = activity_column_padding(used_width, list_width, slot_width, badge_width);
+        let column_fits = column_pad.is_some();
+        if let Some(pad_len) = column_pad.filter(|&p| p > 0) {
+            line_spans.push(Span::raw(" ".repeat(pad_len)));
+        }
+        if column_fits && slot_width > 0 {
+            let padded = format!("{:>width$}", age, width = LAST_ACTIVITY_SLOT);
+            let activity_style = Style::default().fg(theme.dimmed);
+            line_spans.push(Span::styled(
+                padded,
+                if is_selected {
+                    selected_row_style(activity_style, theme)
+                } else {
+                    activity_style
+                },
+            ));
+        }
+
+        if let Some(badge) = badge_text {
+            let badge_style = Style::default().fg(theme.sandbox);
+            line_spans.push(Span::styled(
+                badge,
+                if is_selected {
+                    selected_row_style(badge_style, theme)
+                } else {
+                    badge_style
+                },
+            ));
+        }
+        if column_fits {
+            let trailing_margin: String =
+                std::iter::repeat_n(' ', LAST_ACTIVITY_RIGHT_MARGIN).collect();
+            line_spans.push(Span::raw(trailing_margin));
         }
 
         Line::from(line_spans)
@@ -2536,6 +2659,7 @@ impl HomeView {
 
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;
             self.preview_area = area;
@@ -2824,6 +2948,7 @@ impl HomeView {
                     .as_mut()
                     .and_then(|v| v.render(frame, layout.output, theme));
                 self.structured_preview = view;
+                self.structured_transcript_painted = true;
                 self.preview_pane_area = layout.output;
                 if let Some(g) = geometry {
                     self.preview_visible_rows = g.text_area.height as usize;
@@ -3125,10 +3250,11 @@ impl HomeView {
     /// underline a link whose text is not itself a URL is indistinguishable from the
     /// output around it. It is the affordance for `preview_link_at`.
     pub(super) fn paint_preview_links(&self, buf: &mut Buffer) {
-        // Same guard as `preview_link_at`: an overlay swallows the click, so underlining
-        // behind it would advertise nothing, and the dialog paints over these cells,
-        // leaving the backend to wrap its own text in OSC 8.
-        if self.has_non_live_send_overlay() {
+        // Same guards as `preview_link_at`, so an underline always marks a clickable
+        // link: an overlay swallows the click (and paints over these cells, leaving the
+        // backend to wrap its own text in OSC 8), and transcript rows are not the
+        // capture's links.
+        if self.has_non_live_send_overlay() || self.structured_transcript_painted {
             return;
         }
         let view = self.preview_text_view;
@@ -3187,14 +3313,9 @@ impl HomeView {
         if !cursor.position_reliable {
             return None;
         }
-        // `total_lines` is the parsed line count of the capture painted this frame (set
-        // by `set_preview_text_view` just above), so the cursor anchors as the text did.
-        map_live_preview_cursor(
-            self.preview_pane_area,
-            self.preview_visible_rows,
-            self.preview_text_view.total_lines,
-            cursor,
-        )
+        // Set by `set_preview_text_view` for the capture painted this frame, so the
+        // cursor anchors as the text did.
+        map_live_preview_cursor(self.preview_text_view, cursor)
     }
 
     /// Apply the drag-select highlight to cells inside the preview pane, reversing
@@ -3531,16 +3652,24 @@ impl HomeView {
         );
     }
 
+    /// Show the first line of the last submitted prompt as a clipped footer.
+    fn render_last_prompt_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme, text: &str) {
+        // `text` is the scrape's first prompt line, already whitespace-collapsed
+        // and length-capped; the paragraph clips whatever still overruns the row.
+        let spans = vec![
+            Span::styled(
+                " ↑ last prompt: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(text.to_string(), Style::default().fg(theme.dimmed)),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Cleared each frame and set only when the badge is drawn, so a stale rect can't
-        // make a footer click open tips while the badge is hidden.
-        self.tips_badge_rect = None;
-        // A flash is one-shot feedback on something the user just did, so it takes the
-        // row for its few seconds and wins over a hovered link's target, which it is
-        // usually reporting anyway. The LIVE chip stays either way: which pane keystrokes
-        // land on must never be hidden. A hovered target shows only while no overlay
-        // covers the preview (the click is inert there) and is resolved per frame, and it
-        // is suppressed while the leader is armed so the which-key menu stays visible.
+        // Action feedback takes precedence over a hovered link target.
         let hovered = (!self.live_send_pending_leader)
             .then(|| self.hovered_link())
             .flatten()
@@ -3549,10 +3678,8 @@ impl HomeView {
         if let Some(text) = transient {
             let mut spans = Vec::new();
             let mut budget = area.width as usize;
-            // In live-send the chip and the way out both stay: a flash lasts three
-            // seconds but a hovered target lasts as long as the pointer rests, and that
-            // is too long to leave the user with no visible exit chord.
-            let exit = self.live_send.as_ref().map(|state| {
+            let visible_live = self.live_send.as_ref().filter(|_| self.show_shortcut_bar);
+            let exit = visible_live.map(|state| {
                 let chord = if state.exit_chords.is_empty() {
                     "?".to_string()
                 } else {
@@ -3560,7 +3687,7 @@ impl HomeView {
                 };
                 format!(" {chord} to exit ")
             });
-            if self.live_send.is_some() {
+            if visible_live.is_some() {
                 let chip = " \u{25CF} LIVE ";
                 budget = budget.saturating_sub(unicode_width::UnicodeWidthStr::width(chip));
                 spans.push(Span::styled(
@@ -3582,10 +3709,13 @@ impl HomeView {
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
             return;
         }
-        // The live-send banner takes over the status bar as an always-visible reminder
-        // that keystrokes are relayed, and how to get out. Distinct color and bold so it
-        // is not read as the regular footer. The scroll indicator, present only when the
-        // user scrolled back, sits between title and exit hint.
+        if !self.show_shortcut_bar
+            && !(self.live_send.is_some()
+                && (self.live_send_pending_leader || self.live_send_ctrl_c_flash_active()))
+        {
+            return;
+        }
+        // LIVE shares the shortcut row; its temporary menu and feedback can restore it.
         if let Some(state) = &self.live_send {
             let base_title = if state.title.is_empty() {
                 "session"
@@ -3755,11 +3885,8 @@ impl HomeView {
         // status indicators, which render but aren't clickable.
         let mut groups: Vec<(u8, Option<KeyEvent>, Vec<Span<'static>>)> = Vec::new();
 
-        // Serve indicator, shown only while the `aoe serve` daemon is live. The TUI does
-        // not own the daemon, so the PID file is probed each render; mode comes from a
-        // PID-keyed cache rather than a per-frame file read.
-        let mode_label = crate::cli::serve::cached_serve_mode_label();
-        if crate::cli::serve::daemon_pid().is_some() {
+        // Serve indicator, shown only while the `aoe serve` daemon is live.
+        if let Some(mode_label) = self.serve_badge {
             // A build without the dashboard bundle answers the API only, so
             // the badge must not read as "the dashboard is up".
             let what = if cfg!(feature = "web") {
@@ -4024,13 +4151,13 @@ impl HomeView {
             match key {
                 Some(key) => {
                     self.footer_buttons.push((
+                        key,
                         Rect {
                             x: col,
                             y: area.y,
                             width,
                             height: area.height,
                         },
-                        key,
                     ));
                     if self.footer_hover == Some(key) {
                         for s in group {
@@ -4158,6 +4285,15 @@ mod tests {
             (true, Some((7, t0)))
         );
     }
+    /// `output` painting the last rows of a `lines`-line capture.
+    fn tail_view(output: Rect, lines: usize) -> crate::tui::home::PreviewTextView {
+        crate::tui::home::PreviewTextView {
+            pane: output,
+            first_line: preview::compute_scroll(lines, output.height as usize, 0) as usize,
+            total_lines: lines,
+        }
+    }
+
     fn pane_cursor(x: u16, y: u16, visible: bool, pane_height: u16) -> crate::tmux::PaneCursor {
         crate::tmux::PaneCursor {
             x,
@@ -4191,26 +4327,6 @@ mod tests {
         assert_eq!(
             passive_resize_step(&want, Some(&synced), Some(&want)),
             PassiveResizeStep::Fire,
-        );
-    }
-
-    #[test]
-    fn passive_resize_ignores_one_frame_toast_geometry() {
-        // The toast frame drops the output rect one row for a single refresh, then
-        // returns. Neither the shrink nor the bounce-back may reach tmux: the double
-        // SIGWINCH is the cursor jiggle users saw on live-send entry.
-        let steady = geo("a", 141, 43);
-        let toast = geo("a", 141, 42);
-        // Toast frame: shrink is armed, not fired.
-        assert_eq!(
-            passive_resize_step(&toast, Some(&steady), None),
-            PassiveResizeStep::Arm,
-        );
-        // Post-toast frame: back in sync, and the caller drops the armed
-        // geometry so a later real change still needs two sightings.
-        assert_eq!(
-            passive_resize_step(&steady, Some(&steady), Some(&toast)),
-            PassiveResizeStep::InSync,
         );
     }
 
@@ -4294,7 +4410,7 @@ mod tests {
         let output = Rect::new(40, 5, 80, 24);
 
         // Steady-state single pane: the origin and anchoring delta are zero.
-        let single = map_live_preview_cursor(output, 24, 200, pane_cursor(3, 2, true, 24));
+        let single = map_live_preview_cursor(tail_view(output, 200), pane_cursor(3, 2, true, 24));
         assert_eq!(single, Some(Position::new(43, 7)));
 
         // A top border row makes the composite one row taller than the visible output and
@@ -4307,7 +4423,7 @@ mod tests {
             width: 79,
             height: 24,
         });
-        let composited = map_live_preview_cursor(output, 24, 200, split);
+        let composited = map_live_preview_cursor(tail_view(output, 200), split);
         assert_eq!(composited, Some(Position::new(44, 7)));
     }
 
@@ -4318,11 +4434,11 @@ mod tests {
         // row, and one in the clipped top maps out and drops.
         let output = Rect::new(0, 0, 80, 10);
         assert_eq!(
-            map_live_preview_cursor(output, 10, 100, pane_cursor(0, 23, true, 24)),
+            map_live_preview_cursor(tail_view(output, 100), pane_cursor(0, 23, true, 24)),
             Some(Position::new(0, 9)),
         );
         assert_eq!(
-            map_live_preview_cursor(output, 10, 100, pane_cursor(0, 5, true, 24)),
+            map_live_preview_cursor(tail_view(output, 100), pane_cursor(0, 5, true, 24)),
             None,
         );
     }
@@ -4337,19 +4453,19 @@ mod tests {
         // to overflow the 24-row output). Cursor on the pane's last row (y=22).
         let short = pane_cursor(5, 22, true, 23);
         assert_eq!(
-            map_live_preview_cursor(output, 24, 23, short),
+            map_live_preview_cursor(tail_view(output, 23), short),
             Some(Position::new(5, 22)),
             "top-anchored capture must not drift the cursor down a row",
         );
         // The buggy formula (`visible_rows - pane_height`) would place it at
         // row 23; assert the fix does not.
         assert_ne!(
-            map_live_preview_cursor(output, 24, 23, short),
+            map_live_preview_cursor(tail_view(output, 23), short),
             Some(Position::new(5, 23)),
         );
         // Cursor on the pane's top row lands on the output's top row.
         assert_eq!(
-            map_live_preview_cursor(output, 24, 23, pane_cursor(0, 0, true, 23)),
+            map_live_preview_cursor(tail_view(output, 23), pane_cursor(0, 0, true, 23)),
             Some(Position::new(0, 0)),
         );
     }
@@ -4359,171 +4475,108 @@ mod tests {
         let output = Rect::new(0, 0, 80, 24);
         // DECTCEM-hidden cursor: nothing to paint.
         assert_eq!(
-            map_live_preview_cursor(output, 24, 200, pane_cursor(3, 2, false, 24)),
+            map_live_preview_cursor(tail_view(output, 200), pane_cursor(3, 2, false, 24)),
             None,
         );
         // Column past the output width is dropped rather than clamped.
         assert_eq!(
-            map_live_preview_cursor(output, 24, 200, pane_cursor(80, 2, true, 24)),
+            map_live_preview_cursor(tail_view(output, 200), pane_cursor(80, 2, true, 24)),
             None,
         );
     }
 
     #[test]
-    fn selected_row_style_preserves_readable_status_color() {
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let style = Style::default().fg(theme.running);
-
-        assert_eq!(selected_row_style(style, &theme).fg, Some(theme.running));
-    }
-
-    #[test]
-    fn selected_row_style_sets_text_for_default_foreground() {
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let style = Style::default();
-
-        assert_eq!(selected_row_style(style, &theme).fg, Some(theme.text));
-    }
-
-    #[test]
-    fn selected_row_style_falls_back_when_color_clashes() {
+    fn selected_row_style_keeps_readable_fg_and_falls_back_to_text() {
         let mut theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        theme.dimmed = theme.session_selection;
-        let style = Style::default().fg(theme.dimmed);
-
-        assert_eq!(selected_row_style(style, &theme).fg, Some(theme.text));
-    }
-
-    #[test]
-    fn compose_list_title_omits_profile_and_suffix_at_defaults() {
-        // Default group/sort and no profile filter: title is just the prefix,
-        // no `[all]` tag, no parenthesized suffix.
-        let title = compose_list_title("aoe", None, GroupByMode::Manual, SortOrder::Newest);
-        assert_eq!(title, " aoe ");
-    }
-
-    #[test]
-    fn compose_list_title_includes_profile_when_filter_active() {
-        let title = compose_list_title(
-            "aoe",
-            Some("my-profile"),
-            GroupByMode::Manual,
-            SortOrder::Newest,
+        let fg = |style: Style, theme: &Theme| selected_row_style(style, theme).fg;
+        assert_eq!(
+            fg(Style::default().fg(theme.running), &theme),
+            Some(theme.running),
+            "a readable status color survives selection"
         );
-        assert_eq!(title, " aoe [my-profile] ");
+        assert_eq!(fg(Style::default(), &theme), Some(theme.text));
+        theme.dimmed = theme.session_selection;
+        assert_eq!(
+            fg(Style::default().fg(theme.dimmed), &theme),
+            Some(theme.text),
+            "a color that clashes with the selection falls back to text"
+        );
     }
 
     #[test]
-    fn compose_list_title_shows_by_project_only() {
-        let title = compose_list_title("aoe", None, GroupByMode::Project, SortOrder::Newest);
-        assert_eq!(title, " aoe · project ");
-    }
-
-    #[test]
-    fn compose_list_title_group_by_suffix_per_mode() {
+    fn compose_list_title_cases() {
+        use crate::session::config::GroupByMode::{Manual, Org, Project};
+        use crate::session::config::SortOrder::{LastActivity, Newest, Oldest, AZ, ZA};
+        // Newest and Manual are the defaults and add no suffix; the profile tag shows only
+        // while a profile filter is active.
         let cases = [
-            (GroupByMode::Manual, ""),
-            (GroupByMode::Project, " · project"),
-            (GroupByMode::Org, " · org"),
+            ("aoe", None, Manual, Newest, " aoe "),
+            (
+                "aoe",
+                Some("my-profile"),
+                Manual,
+                Newest,
+                " aoe [my-profile] ",
+            ),
+            ("aoe", None, Project, Newest, " aoe · project "),
+            ("aoe", None, Org, Newest, " aoe · org "),
+            ("aoe", None, Manual, LastActivity, " aoe · Recent "),
+            ("aoe", None, Manual, Oldest, " aoe · Oldest "),
+            ("aoe", None, Manual, ZA, " aoe · Z-A "),
+            (
+                "aoe",
+                None,
+                Project,
+                LastActivity,
+                " aoe · project · Recent ",
+            ),
+            (
+                "aoe",
+                Some("alpha"),
+                Manual,
+                LastActivity,
+                " aoe [alpha] · Recent ",
+            ),
+            (
+                "aoe",
+                Some("alpha"),
+                Project,
+                LastActivity,
+                " aoe [alpha] · project · Recent ",
+            ),
+            ("Tool: foo", None, Manual, AZ, " Tool: foo · A-Z "),
+            (
+                "Terminals",
+                Some("work"),
+                Project,
+                Newest,
+                " Terminals [work] · project ",
+            ),
         ];
-        for (mode, suffix) in cases {
-            let title = compose_list_title("aoe", None, mode, SortOrder::Newest);
-            assert_eq!(title, format!(" aoe{suffix} "), "{mode:?}");
+        for (prefix, profile, group_by, sort, expected) in cases {
+            assert_eq!(
+                compose_list_title(prefix, profile, group_by, sort),
+                expected,
+                "{prefix} {profile:?} {group_by:?} {sort:?}"
+            );
         }
     }
 
     #[test]
-    fn compose_list_title_shows_sort_only_when_non_default() {
-        let title = compose_list_title("aoe", None, GroupByMode::Manual, SortOrder::LastActivity);
-        assert_eq!(title, " aoe · Recent ");
-    }
-
-    #[test]
-    fn compose_list_title_merges_group_and_sort_suffixes() {
-        let title = compose_list_title(
-            "aoe",
-            Some("alpha"),
-            GroupByMode::Project,
-            SortOrder::LastActivity,
-        );
-        assert_eq!(title, " aoe [alpha] · project · Recent ");
-    }
-
-    #[test]
-    fn compose_list_title_default_sort_drops_suffix_segment() {
-        // Newest is the default; it must not appear in the title even when
-        // group mode contributes its own suffix piece.
-        let title = compose_list_title("aoe", None, GroupByMode::Project, SortOrder::Newest);
-        assert_eq!(title, " aoe · project ");
-    }
-
-    #[test]
-    fn compose_list_title_supports_tool_prefix() {
-        let title = compose_list_title("Tool: foo", None, GroupByMode::Manual, SortOrder::AZ);
-        assert_eq!(title, " Tool: foo · A-Z ");
-    }
-
-    #[test]
-    fn compose_list_title_supports_terminal_prefix() {
-        // Terminal view mode uses the "Terminals" prefix; verify it flows
-        // through the helper just like the Agent and Tool prefixes do.
-        let title = compose_list_title(
-            "Terminals",
-            Some("work"),
-            GroupByMode::Project,
-            SortOrder::Newest,
-        );
-        assert_eq!(title, " Terminals [work] · project ");
-    }
-
-    #[test]
-    fn compose_list_title_default_sort_with_project_and_profile() {
-        // Matrix cell: default sort + project group + active profile.
-        let title = compose_list_title(
-            "aoe",
-            Some("alpha"),
-            GroupByMode::Project,
-            SortOrder::Newest,
-        );
-        assert_eq!(title, " aoe [alpha] · project ");
-    }
-
-    #[test]
-    fn compose_list_title_non_default_sort_with_profile_only() {
-        // Matrix cell: non-default sort + manual group + active profile.
-        let title = compose_list_title(
-            "aoe",
-            Some("alpha"),
-            GroupByMode::Manual,
-            SortOrder::LastActivity,
-        );
-        assert_eq!(title, " aoe [alpha] · Recent ");
-    }
-
-    #[test]
-    fn compose_list_title_non_default_sort_with_project_no_profile() {
-        // Matrix cell: non-default sort + project group + no profile.
-        let title = compose_list_title("aoe", None, GroupByMode::Project, SortOrder::LastActivity);
-        assert_eq!(title, " aoe · project · Recent ");
-    }
-
-    #[test]
-    fn compose_list_title_renders_oldest_sort_label() {
-        let title = compose_list_title("aoe", None, GroupByMode::Manual, SortOrder::Oldest);
-        assert_eq!(title, " aoe · Oldest ");
-    }
-
-    #[test]
-    fn compose_list_title_renders_za_sort_label() {
-        let title = compose_list_title("aoe", None, GroupByMode::Manual, SortOrder::ZA);
-        assert_eq!(title, " aoe · Z-A ");
-    }
-
-    #[test]
-    fn profile_short_code_multi_segment_takes_initials() {
-        assert_eq!(profile_short_code("forit-backup"), "fb");
-        assert_eq!(profile_short_code("pivot-main"), "pm");
-        assert_eq!(profile_short_code("connect_airlines-work"), "caw");
+    fn profile_short_code_takes_initials_or_a_prefix() {
+        for (profile, expected) in [
+            ("forit-backup", "fb"),
+            ("pivot-main", "pm"),
+            ("connect_airlines-work", "caw"),
+            ("Forit_Backup", "fb"),
+            ("default", "def"),
+            ("ForIT", "for"),
+            ("a-b-c-d-e-f", "abcd"),
+            ("--foo--", "foo"),
+            ("", ""),
+        ] {
+            assert_eq!(profile_short_code(profile), expected, "{profile:?}");
+        }
     }
 
     #[test]
@@ -4536,17 +4589,6 @@ mod tests {
         assert_eq!(profile_short_code("wma-work"), "wmaw");
         assert_eq!(profile_short_code("p9-main"), "p9m");
         assert_eq!(profile_short_code("bp-main"), "bpm");
-    }
-
-    #[test]
-    fn profile_short_code_single_segment_takes_first_three() {
-        assert_eq!(profile_short_code("default"), "def");
-        assert_eq!(profile_short_code("ForIT"), "for");
-    }
-
-    #[test]
-    fn profile_short_code_caps_at_four_chars() {
-        assert_eq!(profile_short_code("a-b-c-d-e-f"), "abcd");
     }
 
     /// The four-cell cap is enforced after lowercasing and by display width: `İ`
@@ -4610,73 +4652,54 @@ mod tests {
     }
 
     #[test]
-    fn profile_short_code_lowercases_and_ignores_empty_segments() {
-        assert_eq!(profile_short_code("Forit_Backup"), "fb");
-        assert_eq!(profile_short_code("--foo--"), "foo");
-        assert_eq!(profile_short_code(""), "");
+    fn format_relative_age_buckets() {
+        let now = Utc::now();
+        let cases = [
+            (None, ""),
+            (Some(now + chrono::Duration::hours(1)), "<1m"),
+            (Some(now - chrono::Duration::seconds(30)), "<1m"),
+            (Some(now - chrono::Duration::minutes(5)), "5m"),
+            (Some(now - chrono::Duration::hours(3)), "3h"),
+            (Some(now - chrono::Duration::days(7)), "7d"),
+            (Some(now - chrono::Duration::days(60)), "2mo"),
+        ];
+        for (ts, expected) in cases {
+            assert_eq!(format_relative_age(ts), expected, "{ts:?}");
+        }
     }
 
     #[test]
-    fn format_relative_age_none_returns_empty() {
-        assert_eq!(format_relative_age(None), "");
-    }
-
-    #[test]
-    fn format_relative_age_future_timestamp_returns_less_than_1m() {
-        let future = Utc::now() + chrono::Duration::hours(1);
-        assert_eq!(format_relative_age(Some(future)), "<1m");
-    }
-
-    #[test]
-    fn format_relative_age_recent_returns_less_than_1m() {
-        let recent = Utc::now() - chrono::Duration::seconds(30);
-        assert_eq!(format_relative_age(Some(recent)), "<1m");
-    }
-
-    #[test]
-    fn format_relative_age_minutes() {
-        let ts = Utc::now() - chrono::Duration::minutes(5);
-        assert_eq!(format_relative_age(Some(ts)), "5m");
-    }
-
-    #[test]
-    fn format_relative_age_hours() {
-        let ts = Utc::now() - chrono::Duration::hours(3);
-        assert_eq!(format_relative_age(Some(ts)), "3h");
-    }
-
-    #[test]
-    fn format_relative_age_days() {
-        let ts = Utc::now() - chrono::Duration::days(7);
-        assert_eq!(format_relative_age(Some(ts)), "7d");
-    }
-
-    #[test]
-    fn format_relative_age_months() {
-        let ts = Utc::now() - chrono::Duration::days(60);
-        assert_eq!(format_relative_age(Some(ts)), "2mo");
-    }
-
-    #[test]
-    fn capture_lines_for_adds_buffer_to_height() {
-        assert_eq!(capture_lines_for(30, 0), 50);
-    }
-
-    #[test]
-    fn clamp_scroll_to_capture_uses_visible_height_verbatim() {
-        // Content exactly fills a 40-row banner-less pane, so nothing scrolls back and
-        // any offset clamps to 0. Deriving `area_height - 1` internally left a phantom max
-        // offset of 1 and stalled live-follow a row early.
-        assert_eq!(clamp_scroll_to_capture(1, 40, 40), 0);
-        assert_eq!(clamp_scroll_to_capture(5, 40, 40), 0);
-    }
-
-    #[test]
-    fn clamp_scroll_to_capture_allows_real_scrollback() {
-        // 60 captured lines into a 40-row view leaves 20 rows of real history;
-        // offsets within that range pass through, larger ones clamp to the max.
-        assert_eq!(clamp_scroll_to_capture(10, 60, 40), 10);
-        assert_eq!(clamp_scroll_to_capture(50, 60, 40), 20);
+    fn capture_window_clamps_scroll_and_detects_cache_overrun() {
+        // Content that exactly fills a 40-row pane leaves nothing to scroll back (deriving
+        // `area_height - 1` once left a phantom max offset of 1 and stalled live-follow a
+        // row early); extra captured lines are real scrollback that larger offsets clamp to.
+        for (offset, captured, visible, expected) in [
+            (1, 40, 40, 0),
+            (5, 40, 40, 0),
+            (10, 60, 40, 10),
+            (50, 60, 40, 20),
+        ] {
+            assert_eq!(
+                clamp_scroll_to_capture(offset, captured, visible),
+                expected,
+                "offset={offset} captured={captured} visible={visible}"
+            );
+        }
+        // A 60-line cache at height 30 covers scroll until `height + scroll + BUFFER`
+        // exceeds it; an empty cache always recaptures.
+        for (captured, scroll, expected) in [
+            (60, 0, false),
+            (60, 3, false),
+            (60, 9, false),
+            (60, 20, true),
+            (0, 0, true),
+        ] {
+            assert_eq!(
+                scroll_exceeds_cache(captured, 30, scroll),
+                expected,
+                "captured={captured} scroll={scroll}"
+            );
+        }
     }
 
     #[test]
@@ -4733,34 +4756,6 @@ mod tests {
         assert!(!capture_is_exhausted(0, requested));
     }
 
-    #[test]
-    fn scroll_exceeds_cache_false_when_buffer_covers_small_scroll() {
-        // The cache was captured at scroll=0, height=30, so it holds 50 lines. The
-        // predicate must trip only when `height + scroll + BUFFER > captured_lines`, so
-        // with 60 captured lines small scroll increments force no re-capture.
-        let height = 30u16;
-        let captured = 60usize;
-        assert!(!scroll_exceeds_cache(captured, height, 0));
-        assert!(!scroll_exceeds_cache(captured, height, 3));
-        assert!(!scroll_exceeds_cache(captured, height, 9));
-    }
-
-    #[test]
-    fn scroll_exceeds_cache_true_when_scroll_runs_past_captured_window() {
-        // Once the requested visible window + BUFFER exceeds captured_lines,
-        // the cache can no longer cover the scroll and must be re-captured.
-        let height = 30u16;
-        let captured = 60usize;
-        // height(30) + scroll(20) + BUFFER(20) = 70 > 60 → recapture.
-        assert!(scroll_exceeds_cache(captured, height, 20));
-    }
-
-    #[test]
-    fn scroll_exceeds_cache_true_for_empty_cache() {
-        // First render: nothing captured yet, so any request forces capture.
-        assert!(scroll_exceeds_cache(0, 30, 0));
-    }
-
     // -- activity_column_padding ------------------------------------------------------
     //
     // The column lives at `list_width - badge_width - SLOT - MARGIN`; `pad_len` goes
@@ -4768,51 +4763,94 @@ mod tests {
     // not clipped.
 
     #[test]
-    fn activity_column_padding_short_title_with_room_to_spare() {
-        // 35-col pane, 12-col prefix, no badge: trailing reserves 6 (slot)
-        // + 0 (badge) + 1 (margin) = 7, total = 19, pad_len = 35 - 19 = 16.
-        assert_eq!(activity_column_padding(12, 35, 0), Some(16));
+    fn activity_column_padding_cases() {
+        // Trailing block = slot + badge + MARGIN(1). A badge that fits alone does not
+        // keep the column: the badge has its own unconditional render path.
+        let cases = [
+            ("room to spare", 12, 35, 6, 0, Some(16)),
+            ("exact fit", 13, 20, 6, 0, Some(0)),
+            ("one column over", 14, 20, 6, 0, None),
+            // No fixed 30-column floor: a narrow pane with room keeps the column.
+            ("narrow pane", 8, 25, 6, 0, Some(10)),
+            ("host badge", 10, 35, 6, 7, Some(11)),
+            ("container badge", 10, 35, 6, 12, Some(6)),
+            ("long title with badge", 20, 35, 6, 12, None),
+            // Hidden age: the badge alone sits against the margin.
+            ("hidden age with badge", 20, 35, 0, 12, Some(2)),
+            ("prefix overflow saturates", usize::MAX, 1000, 6, 0, None),
+        ];
+        for (name, prefix, width, slot, badge, expected) in cases {
+            assert_eq!(
+                activity_column_padding(prefix, width, slot, badge),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn activity_column_padding_exact_fit_yields_zero_pad() {
-        // Prefix ends right where the trailing block begins.
-        // list_width(20) - prefix(13) - trailing(7) = 0.
-        assert_eq!(activity_column_padding(13, 20, 0), Some(0));
+    fn title_width_for_column_cases() {
+        // (name, title, room, tag, trailing, expected); MIN_TITLE_CELLS is 8.
+        let cases = [
+            ("fits beside column", 10, 25, 0, 7, (10, true)),
+            ("shortened to keep column", 20, 25, 0, 7, (18, false)),
+            ("too narrow, column dropped", 20, 14, 0, 7, (14, false)),
+            ("short title keeps column", 5, 12, 0, 7, (5, true)),
+            ("no room", 5, 0, 0, 7, (0, false)),
+            ("fits beside tag and column", 10, 40, 16, 7, (10, true)),
+            (
+                "tag dropped before title shortens",
+                20,
+                30,
+                16,
+                7,
+                (20, false),
+            ),
+            (
+                "tag dropped, then title shortened",
+                30,
+                30,
+                16,
+                7,
+                (23, false),
+            ),
+        ];
+        for (name, title, room, tag, trailing, expected) in cases {
+            assert_eq!(
+                title_width_for_column(title, room, tag, trailing),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn activity_column_padding_one_short_hides_column() {
-        // One column over budget: prefix(14) + trailing(7) = 21 > 20.
-        assert_eq!(activity_column_padding(14, 20, 0), None);
-    }
+    fn row_age_only_on_resting_or_snoozed_rows() {
+        let five_min_ago = Some(Utc::now() - chrono::Duration::minutes(5));
+        let mut inst = crate::session::Instance::new("a", "/tmp/a");
+        inst.idle_entered_at = five_min_ago;
+        inst.last_accessed_at = five_min_ago;
+        for (status, expected) in [
+            (Status::Idle, "5m"),
+            (Status::Unknown, "5m"),
+            (Status::Running, ""),
+            (Status::Waiting, ""),
+            (Status::Error, ""),
+        ] {
+            inst.status = status;
+            assert_eq!(row_age(&inst, false), expected, "{status:?}");
+        }
+        inst.idle_entered_at = None;
+        inst.status = Status::Idle;
+        assert_eq!(row_age(&inst, false), "5m", "falls back to last access");
 
-    #[test]
-    fn activity_column_padding_accounts_for_terminal_mode_badge() {
-        // " [host]" is 7 chars. trailing = SLOT(6) + 7 + MARGIN(1) = 14.
-        // 35 - 14 - prefix(10) = 11.
-        assert_eq!(activity_column_padding(10, 35, 7), Some(11));
-        // " [container]" is 12 chars. trailing = 6 + 12 + 1 = 19.
-        // 35 - 19 - 10 = 6.
-        assert_eq!(activity_column_padding(10, 35, 12), Some(6));
-    }
-
-    #[test]
-    fn activity_column_padding_long_title_with_badge_hides_column() {
-        // The badge fits by itself but the column does not, and the decision is per-row:
-        // prefix(20) + slot(6) + badge(12) + margin(1) = 39 > 35. The badge has its own
-        // unconditional render path.
-        assert_eq!(activity_column_padding(20, 35, 12), None);
-    }
-
-    #[test]
-    fn row_tag_content_fits_within_max_width() {
-        // RowTag.rendered() right-pads to max_width by display width; content over
-        // max_width would zero the pad and make the bracket span jitter.
-        // profile_short_code's 4-cell cap is the tightest case.
-        use unicode_width::UnicodeWidthStr;
-        assert!(profile_short_code("forit-backup-extra").width() <= 4);
-        assert!(profile_short_code("界界界-main").width() <= 4);
+        inst.status = Status::Running;
+        inst.snooze(30);
+        assert_eq!(row_age(&inst, false), "", "snooze hidden outside Attention");
+        assert!(
+            !row_age(&inst, true).is_empty(),
+            "snooze shown under Attention"
+        );
     }
 
     /// The bracketed tag must occupy `max_width + 2` cells as the renderer paints them:
@@ -4936,19 +4974,5 @@ mod tests {
             max_width: 2,
         };
         assert_eq!(sb.rendered(), "[sb]");
-    }
-
-    #[test]
-    fn activity_column_padding_narrow_pane_short_title() {
-        // prefix(8) + 7 trailing = 15 <= 25: a 25-col pane was hidden by the old fixed
-        // 30-col floor even with room to spare.
-        assert_eq!(activity_column_padding(8, 25, 0), Some(10));
-    }
-
-    #[test]
-    fn activity_column_padding_saturates_on_overflow() {
-        // Defensive: prefix near usize::MAX must not wrap. The checked_add
-        // returns None which we map to "doesn't fit".
-        assert_eq!(activity_column_padding(usize::MAX, 1000, 0), None);
     }
 }

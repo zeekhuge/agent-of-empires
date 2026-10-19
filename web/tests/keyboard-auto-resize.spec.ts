@@ -4,7 +4,7 @@ import { devices, type Page } from "@playwright/test";
 import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
 
 // #1432: the soft keyboard shrinks the mobile terminal visually but never resizes tmux (that flashed and clipped
-// scrollback). Rows latch to the no-keyboard height and the cursor stays near the viewport bottom. iOS Safari
+// scrollback). Rows latch to the no-keyboard height and the prompt stays in view. iOS Safari
 // pads by the live occlusion; where 100dvh shrinks natively the live view adds no inset.
 
 test.use({ ...devices["iPhone 13"] });
@@ -78,7 +78,9 @@ async function paneHeight(page: Page): Promise<number> {
 const openSession = (page: Page, handle: MockHandle) => openLiveSession(page, handle, { mobile: true, settings: null });
 
 test.describe("Keyboard auto-resize (#1432)", () => {
-  test("Safari mode: keyboard insets the pane but never resizes tmux", async ({ page }) => {
+  test("Safari mode: the keyboard insets the pane without resizing tmux and returns a reader to the prompt", async ({
+    page,
+  }) => {
     const handle = await mockTerminalApis(page);
     await openSession(page, handle);
 
@@ -103,11 +105,6 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     await observeFor(page, 800, async () => {
       expect(extractResizes(handle).length, "keyboard close must not resize tmux").toBe(baselineCount);
     });
-  });
-
-  test("Safari mode: opening the keyboard returns a scrollback reader to the visible prompt", async ({ page }) => {
-    const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
 
     // Opening the keyboard is an intent to type, so it returns to the prompt from a reading position.
     await page.evaluate(() => {
@@ -136,6 +133,28 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     await expect(page.getByRole("button", { name: "Back to live" })).toHaveCount(0);
   });
 
+  test("the keyboard keeps a subagent list drawn below the prompt in view when it fits", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    await openSession(page, handle);
+    const rows = lastResize(handle)!.rows;
+    // Claude Code lists running subagents under its input box.
+    const lines = Array.from({ length: rows }, (_, i) => `transcript ${i}`);
+    lines[rows - 6] = "> prompt";
+    for (let i = 1; i <= 5; i++) lines[rows - 6 + i] = `agent ${i} working`;
+    await handle.pushLiveFrame({ content: lines.join("\n") + "\n", rows, history: 0, cursor: { x: 2, y: rows - 6 } });
+
+    await page.locator('textarea[aria-label="Live terminal input"]').focus();
+    await setKeyboard(page, { open: true, px: 320, pwa: false });
+    const lastAgentFits = () =>
+      page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>("[data-live-terminal] > div")!;
+        const row = [...el.querySelectorAll("[data-live-content] > *")].find((r) => r.textContent?.includes("agent 5"));
+        return row != null && row.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom + 1;
+      });
+    await expect.poll(lastAgentFits).toBe(true);
+    await expect(page.locator("[data-live-content]")).toContainText("> prompt");
+  });
+
   test("PWA mode: dvh shrink owns the layout; no inset, no tmux resize", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await openSession(page, handle);
@@ -159,21 +178,7 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     expect(extractResizes(handle).length, "PWA keyboard open must not emit a tmux resize").toBe(baselineCount);
   });
 
-  test("App root is NOT pinned for live-view sessions (dvh shrink wanted)", async ({ page }) => {
-    const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
-
-    const rootInlineHeight = await page.evaluate(() => {
-      const root = document.querySelector<HTMLElement>("div.h-dvh.flex.flex-col");
-      return root?.style?.height ?? "";
-    });
-
-    // The live view wants the natural dvh shrink; only the single-pane paired shell pins the height.
-    expect(rootInlineHeight, "live sessions must keep the natural 100dvh root").toBe("");
-    expect(extractResizes(handle).length).toBeGreaterThan(0);
-  });
-
-  test("no persisted reservation: a closed keyboard on load starts full-size", async ({ page }) => {
+  test("a live-view session starts full-size: no pinned root, no stale persisted reservation", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     // A stale reservation key from older builds must be ignored.
     await page.addInitScript(() => {
@@ -185,11 +190,20 @@ test.describe("Keyboard auto-resize (#1432)", () => {
     });
     await openSession(page, handle);
 
-    const rootPaddingBottom = await page.evaluate(() => {
+    const layout = await page.evaluate(() => {
+      const root = document.querySelector<HTMLElement>('div[class~="h-(--app-height)"].flex.flex-col');
       const panel = document.querySelector('[data-term="agent"]');
-      const root = panel?.closest<HTMLElement>("div.flex-1.flex.flex-col");
-      return root ? getComputedStyle(root).paddingBottom : "";
+      const padded = panel?.closest<HTMLElement>("div.flex-1.flex.flex-col");
+      return {
+        rootFound: root != null,
+        rootInlineHeight: root?.style?.height ?? "",
+        paddingBottom: padded ? getComputedStyle(padded).paddingBottom : "",
+      };
     });
-    expect(["0px", "", "auto"]).toContain(rootPaddingBottom);
+    // The live view wants the natural dvh shrink; only the single-pane paired shell pins the height.
+    expect(layout.rootFound).toBe(true);
+    expect(layout.rootInlineHeight, "live sessions must keep the natural 100dvh root").toBe("");
+    expect(["0px", "", "auto"]).toContain(layout.paddingBottom);
+    expect(extractResizes(handle).length).toBeGreaterThan(0);
   });
 });

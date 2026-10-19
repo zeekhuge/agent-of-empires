@@ -59,8 +59,15 @@ function assistantParts(rows: ActivityRow[], ...opts: [boolean?, boolean?]): Par
   const messages = activityToThreadMessages([user(), ...rows], false, ...opts);
   return messages.filter((m) => m.role === "assistant").flatMap((m) => m.content as Part[]);
 }
+/** A busy agent's trailing run may still grow, so it stays flat. */
+const openToolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
+  activityToThreadMessages([user(), ...rows], true, ...opts)
+    .filter((m) => m.role === "assistant")
+    .flatMap((m) => m.content as Part[])
+    .filter((p) => p.type === "tool-call");
+/** Trailing text closes the final run, whether or not the agent is busy. */
 const toolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
-  assistantParts(rows, ...opts).filter((p) => p.type === "tool-call");
+  assistantParts([...rows, message("Done.", "m-close")], ...opts).filter((p) => p.type === "tool-call");
 const names = (parts: Part[]) => parts.map((p) => p.toolName);
 const payload = (part: Part) => JSON.parse(part.argsText!);
 
@@ -114,6 +121,33 @@ describe("tool-call grouping", () => {
     expect(names(toolParts(rows))).toEqual(expected);
   });
 
+  it.each<[string, ActivityRow[]]>([
+    ["generic", readRun("t", 12)],
+    ["todo", todoRun("td", 3)],
+  ])(
+    "keeps a still-growing trailing %s run flat until later content or the end of the turn closes it",
+    (_label, run) => {
+      expect(openToolParts(run)).toHaveLength(run.length);
+      expect(names(openToolParts(run)).every((n) => n !== TOOL_GROUP_NAME && n !== TODO_GROUP_NAME)).toBe(true);
+      expect(toolParts(run).length).toBeLessThan(run.length);
+      const finished = assistantParts(run).filter((p) => p.type === "tool-call");
+      expect(finished.length).toBeLessThan(run.length);
+    },
+  );
+
+  it.each([
+    ["busy, so it may still grow", true, ["read", "read", "read"]],
+    ["finished", false, [TOOL_GROUP_NAME]],
+  ])("folds an earlier run once the user prompts again, and the latest one only when %s", (_label, busy, latest) => {
+    const messages = activityToThreadMessages(
+      [user(), ...readRun("a", 3), user("next", "u2"), ...readRun("b", 3)],
+      busy,
+    );
+    const [first, second] = messages.filter((m) => m.role === "assistant").map((m) => names(m.content as Part[]));
+    expect(first).toEqual([TOOL_GROUP_NAME]);
+    expect(second).toEqual(latest);
+  });
+
   it("uses the generic group for todo-shaped runs when todos are disabled", () => {
     expect(names(toolParts(todoRun("td", 3), false, false))).toEqual([TOOL_GROUP_NAME]);
   });
@@ -134,6 +168,29 @@ describe("tool-call grouping", () => {
   ])("keeps the group id stable as the run grows (%#)", (three, four, id) => {
     expect(toolParts(three)[0]!.toolCallId).toBe(id);
     expect(toolParts(four)[0]!.toolCallId).toBe(id);
+  });
+
+  it("splits a long run into chunks of at most 10 whose ids hold as the run grows", () => {
+    const shape = (n: number) =>
+      toolParts(readRun("t", n)).map((p) =>
+        p.toolName === TOOL_GROUP_NAME
+          ? [
+              p.toolCallId,
+              payload(p)
+                .children.map((c: Part) => c.toolCallId)
+                .join(),
+            ]
+          : [p.toolCallId],
+      );
+    const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `t${from + i}`).join();
+    expect(shape(10)).toEqual([["group-t1", ids(1, 10)]]);
+    // A tail below the fold threshold stays inline until it grows into a group.
+    expect(shape(22)).toEqual([["group-t1", ids(1, 10)], ["group-t11", ids(11, 20)], ["t21"], ["t22"]]);
+    expect(shape(25)).toEqual([
+      ["group-t1", ids(1, 10)],
+      ["group-t11", ids(11, 20)],
+      ["group-t21", ids(21, 25)],
+    ]);
   });
 
   it("gives text-split runs distinct ids", () => {
@@ -256,7 +313,13 @@ describe("subagents", () => {
       return apply(state, { Append: done });
     }
     const partsFor = (state: AcpState, toolKey: string) =>
-      activityToThreadMessages(state.activity, false, false, true, resolveAgentProfile(toolKey))
+      activityToThreadMessages(
+        [...state.activity, message("Done.", "m-close")],
+        false,
+        false,
+        true,
+        resolveAgentProfile(toolKey),
+      )
         .flatMap((m) => m.content as Part[])
         .filter((p) => p.type === "tool-call");
 
@@ -304,6 +367,22 @@ describe("user and callout rows", () => {
     const parts = assistantParts([row("sum-1", "summary", "- fixed the login bug\n- next: wire the UI")]);
     expect(parts[0]!.text).toBe(
       "> 📝 **Summary of conversation so far**\n>\n> - fixed the login bug\n> - next: wire the UI",
+    );
+  });
+
+  it("keeps an advisory in the timeline after its banner is dismissed", () => {
+    const advisory: TranscriptRow = {
+      id: "notice-7",
+      group_id: "g-7",
+      kind: "advisory",
+      at: AT,
+      text: "warning: Model fallback: Switched to Sonnet.",
+    };
+    const action = transcriptDeltaAction({ Append: advisory }, "s");
+    let state = reducer(emptyAcpState(), action!);
+    state = reducer(state, { kind: "dismiss_session_notice", id: "notice-7" });
+    expect(assistantParts(state.activity)[0]!.text).toBe(
+      "> ℹ️ **Notice**; warning: Model fallback: Switched to Sonnet.",
     );
   });
 });

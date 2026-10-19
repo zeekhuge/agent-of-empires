@@ -5,6 +5,8 @@ mod config_file;
 pub mod progress;
 mod sessions_file;
 mod store_fs;
+#[cfg(test)]
+mod test_cases;
 mod v001_xdg_linux;
 mod v002_seed_sandbox_from_volumes;
 mod v003_yolo_mode_config;
@@ -38,6 +40,13 @@ mod v030_global_only_profile_settings;
 mod v031_conversation_provenance;
 mod v032_bound_capture_exclusions;
 pub(crate) mod v033_isolate_sandbox_content;
+mod v034_trash_retention_minutes;
+mod v035_custom_sort_order;
+mod v036_session_creation_count;
+mod v037_trash_lifecycle_id;
+mod v038_prime_native_runtime;
+mod v039_prime_control_path;
+mod v040_worker_ownership;
 
 /// Fixtures shared by the migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -83,7 +92,7 @@ use anyhow::Result;
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 33;
+const CURRENT_VERSION: u32 = 40;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -207,6 +216,21 @@ const MIGRATIONS: &[Migration] = &[
         "isolate_sandbox_content",
         v033_isolate_sandbox_content::run,
     ),
+    (
+        34,
+        "trash_retention_minutes",
+        v034_trash_retention_minutes::run,
+    ),
+    (35, "custom_sort_order", v035_custom_sort_order::run),
+    (
+        36,
+        "session_creation_count",
+        v036_session_creation_count::run,
+    ),
+    (37, "trash_lifecycle_id", v037_trash_lifecycle_id::run),
+    (38, "prime_native_runtime", v038_prime_native_runtime::run),
+    (39, "prime_control_path", v039_prime_control_path::run),
+    (40, "worker_ownership", v040_worker_ownership::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -371,6 +395,46 @@ mod tests {
         assert!(error.contains("refusing to downgrade"));
     }
 
+    /// Upgrading preserves the sort order, and a second run leaves state untouched.
+    #[test]
+    #[serial_test::serial]
+    fn schema_34_advances_and_keeps_its_sort_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "34").unwrap();
+        let state = "sort_order = \"oldest\"\n";
+        fs::write(app.join("state.toml"), state).unwrap();
+        assert_eq!(
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .sort_order,
+            Some(crate::session::config::SortOrder::Oldest),
+            "the fixture holds a non-default order the previous schema can read"
+        );
+
+        run_migrations().unwrap();
+        let advanced = get_current_version();
+        assert!(advanced > 34, "the version advances past 34, to {advanced}");
+        assert_eq!(advanced, CURRENT_VERSION);
+        assert_eq!(
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .sort_order,
+            Some(crate::session::config::SortOrder::Oldest)
+        );
+        let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
+
+        run_migrations().unwrap();
+        assert_eq!(get_current_version(), advanced, "a second run stays put");
+        assert_eq!(
+            fs::read_to_string(app.join("state.toml")).unwrap(),
+            migrated_state,
+            "and leaves the state alone"
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn schema_31_content_isolation_still_receives_upstream_provenance() {
@@ -398,5 +462,43 @@ mod tests {
             "old"
         );
         assert_eq!(get_current_version(), CURRENT_VERSION);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn oldest_migration_backup_of_an_upgrade_stays_readable_by_the_previous_release() {
+        // v1.16.1 typed both of these as plain strings.
+        #[derive(serde::Deserialize)]
+        struct Pre116 {
+            #[serde(default)]
+            retroactive_capture_excludes: std::collections::HashSet<String>,
+            pending_initial_turn: Option<String>,
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "28").unwrap();
+        fs::write(
+            app.join("sessions.json"),
+            r#"[{"retroactive_capture_excludes":["legacy-sid"],"pending_initial_turn":"go"}]"#,
+        )
+        .unwrap();
+
+        run_migrations().unwrap();
+
+        let backups = crate::session::migration_backups(&app.join("sessions.json")).unwrap();
+        assert!(
+            !backups.is_empty(),
+            "an upgrade that retypes a field must leave a migration backup"
+        );
+
+        let before: Vec<Pre116> =
+            serde_json::from_slice(&fs::read(&backups[0].1).unwrap()).unwrap();
+        assert!(before[0]
+            .retroactive_capture_excludes
+            .contains("legacy-sid"));
+        assert_eq!(before[0].pending_initial_turn.as_deref(), Some("go"));
     }
 }

@@ -26,13 +26,19 @@ function attachOk(worker: string, extra: Record<string, unknown> = {}) {
 }
 
 let fetchSpy: ReturnType<typeof stubFetch>;
-/** Answers the registry fetch, and every attach POST with `attach()`. */
-function mockAttach(attach: () => Response | Promise<Response>) {
-  fetchSpy.mockImplementation(async (input) =>
-    String(input).includes("/api/projects")
-      ? jsonResponse([{ name: "frontend", path: "/src/frontend", pinned: false, scope: "global" }])
-      : attach(),
-  );
+/** Answers the picker's fetches, and every attach POST with `attach()`. */
+function mockAttach(attach: () => Response | Promise<Response>, recent: { path: string; display_name: string }[] = []) {
+  fetchSpy.mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.includes(ATTACH_URL)) return attach();
+    if (url.includes("/api/projects"))
+      return jsonResponse([{ name: "frontend", path: "/src/frontend", pinned: false, scope: "global" }]);
+    return jsonResponse(
+      url.includes("/api/recent-projects")
+        ? { projects: recent.map((r) => ({ ...r, tool: "claude", last_used_at: "2025-01-02T00:00:00Z" })) }
+        : { sessions: [] },
+    );
+  });
 }
 const attachCalls = () => fetchSpy.mock.calls.filter(([url]) => String(url).includes(ATTACH_URL));
 
@@ -56,7 +62,6 @@ async function submit(value: string | null, { reuseBranch = false } = {}) {
 
 describe("SessionRow Add project entry", () => {
   it.each([
-    ["a normal row", {}, {}, true],
     // Running is decided by the server's turn probe; a 409 surfaces in the modal.
     ["a Running row", { status: "Running" }, {}, true],
     ["a read-only row", {}, { readOnly: true }, false],
@@ -86,12 +91,44 @@ describe("AddProjectModal", () => {
   it.each([
     ["frontend", false],
     ["/src/frontend", true],
+    ["/tmp/unlisted-project", false],
   ])("posts %j with attach_existing_branch=%s", async (project, reuseBranch) => {
     await submit(project, { reuseBranch });
     await waitFor(() => expect(attachCalls()).toHaveLength(1));
     const init = attachCalls()[0]![1] as RequestInit;
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body as string)).toEqual({ project, attach_existing_branch: reuseBranch });
+  });
+
+  it("lists saved projects in the picker instead of a native datalist", async () => {
+    await submit(null);
+    await waitFor(() => expect(screen.queryByTitle("/src/frontend")).not.toBeNull());
+    expect(screen.getByTestId("add-project-modal").querySelector("datalist")).toBeNull();
+  });
+
+  it("posts the path of a clicked picker row", async () => {
+    openRowMenu(ws());
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-add-project"));
+    fireEvent.click(await waitFor(() => screen.getByTitle("/src/frontend")));
+    fireEvent.click(screen.getByTestId("add-project-modal-submit"));
+    await waitFor(() => expect(attachCalls()).toHaveLength(1));
+    expect(JSON.parse((attachCalls()[0]![1] as RequestInit).body as string)).toEqual({
+      project: "/src/frontend",
+      attach_existing_branch: false,
+    });
+  });
+
+  it("lists a recent-only project and posts its path when clicked", async () => {
+    mockAttach(() => jsonResponse(attachOk("restarted")), [{ path: "/src/recent-only", display_name: "recent-only" }]);
+    openRowMenu(ws());
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-add-project"));
+    fireEvent.click(await waitFor(() => screen.getByTitle("/src/recent-only")));
+    fireEvent.click(screen.getByTestId("add-project-modal-submit"));
+    await waitFor(() => expect(attachCalls()).toHaveLength(1));
+    expect(JSON.parse((attachCalls()[0]![1] as RequestInit).body as string)).toEqual({
+      project: "/src/recent-only",
+      attach_existing_branch: false,
+    });
   });
 
   it("does not post an empty project", async () => {
@@ -116,18 +153,14 @@ describe("AddProjectModal", () => {
     await waitFor(() => expect(screen.queryByTestId("add-project-modal")).toBeNull());
   });
 
-  it("reports the new working directory after a conversion", async () => {
-    await submit("frontend");
-    const moved = await waitFor(() => screen.getByTestId("add-project-modal-moved-to"));
-    expect(moved.textContent).toContain("/src/feature-abc-workspace-abcd1234");
-    expect(moved.textContent).toContain("multi-repo workspace");
-  });
-
-  it("reports a failed restart instead of implying the agent sees the repo", async () => {
+  it("reports the new working directory and a failed restart", async () => {
     mockAttach(() => jsonResponse(attachOk("restart_failed", { worker_message: "worker respawn failed: boom" })));
     await submit("frontend");
     const result = await waitFor(() => screen.getByTestId("add-project-modal-result"));
     expect(result.textContent).toContain("frontend");
+    expect(screen.getByTestId("add-project-modal-moved-to").textContent).toContain(
+      "/src/feature-abc-workspace-abcd1234",
+    );
     expect(screen.getByTestId("add-project-modal").textContent).toContain("did not restart");
   });
 

@@ -18,7 +18,6 @@ import {
   listServerQueue,
   removeServerQueuedPrompt,
   reportAcpInteraction,
-  setSessionArchive,
   setSessionSnooze,
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
@@ -35,6 +34,8 @@ type PromptSendResult =
   /** 503 `worker_not_ready`: the daemon resumed, the worker did not arrive, and nothing was
    *  published. The caller owns the text and must re-queue it. */
   | { kind: "worker_not_ready" }
+  /** 409 `queued_prompt_gone`: the drain or another tab already delivered the named queue row. */
+  | { kind: "queued_gone" }
   | { kind: "retryable_failure" }
   | { kind: "non_retryable_failure" };
 
@@ -166,7 +167,7 @@ export function useAcpSession(
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
   const dispatchPromptNow = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendResult> => {
+    async (text: string, attachments?: PromptAttachmentInput[], queuedPromptId?: string): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure" };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
         id: `local-${Date.now()}-${i}`,
@@ -185,6 +186,7 @@ export function useAcpSession(
           jsonPost({
             text,
             prompt_id: promptId,
+            ...(queuedPromptId ? { queued_prompt_id: queuedPromptId } : {}),
             attachments: (attachments ?? []).map((a) => ({
               kind: a.kind,
               mime_type: a.mimeType,
@@ -195,6 +197,10 @@ export function useAcpSession(
         );
         if (!res.ok) {
           const detail = await safeText(res);
+          if (res.status === 409 && detail.startsWith("queued_prompt_gone")) {
+            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
+            return { kind: "queued_gone" };
+          }
           const rejected = res.status >= 400 && res.status < 500;
           // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
           const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
@@ -261,18 +267,18 @@ export function useAcpSession(
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
       if (!sessionId) return;
-      // The reconciler skips archived and snoozed sessions, so wake them before sending.
-      if (archivedAtRef.current || snoozedUntilRef.current) {
-        const woke = archivedAtRef.current
-          ? await setSessionArchive(sessionId, false)
-          : await setSessionSnooze(sessionId, null);
-        if (!woke) {
-          dispatch({
-            kind: "error",
-            message: "Could not wake this session. Please retry, or unarchive / unsnooze from the sidebar.",
-          });
-          return;
-        }
+      // An archived session never starts on a prompt; the daemon refuses it too.
+      if (archivedAtRef.current) {
+        dispatch({ kind: "error", message: "session is archived; unarchive it first" });
+        return;
+      }
+      // The reconciler skips snoozed sessions, so wake them before sending.
+      if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
+        dispatch({
+          kind: "error",
+          message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
+        });
+        return;
       }
       const result = await dispatchPromptNow(text, attachments);
       if (result.kind === "queued") {
@@ -303,7 +309,6 @@ export function useAcpSession(
           await enqueueServerPrompt(sessionId, {
             id: q.id,
             text: q.text,
-            createdAt: q.queuedAt,
             attachments: q.attachments,
           });
         }
@@ -357,17 +362,22 @@ export function useAcpSession(
       }
       // Removing a row whose bytes live only on the server would delete them before the send.
       if (prompt.attachments?.some((a) => !a.dataB64)) return;
-      // Remove server-side first so the drain can't also deliver it; a failed remove means it already did.
+      // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
+      // and a plugin-sent row keeps the sender it stored.
       dispatch({ kind: "dequeue_prompt", id: prompt.id });
-      if (!(await removeServerQueuedPrompt(sid, prompt.id))) return;
-      const result = await dispatchPromptNow(prompt.text, prompt.attachments);
+      const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
+      // The daemon keeps the row until it accepts the send, so a refusal or a re-park leaves it queued.
       if (result.kind === "queued") {
         showServerQueued(result.queuedId, prompt.text, prompt.attachments);
-      } else if (result.kind === "retryable_failure" || result.kind === "worker_not_ready") {
-        enqueueServer(prompt.text, prompt.attachments);
+      } else if (
+        result.kind === "retryable_failure" ||
+        result.kind === "worker_not_ready" ||
+        result.kind === "non_retryable_failure"
+      ) {
+        showServerQueued(prompt.id, prompt.text, prompt.attachments);
       }
     },
-    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, enqueueServer, showServerQueued],
+    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, showServerQueued],
   );
 
   // Pessimistic: the value changes when the adapter confirms; pending only dims the clicked option.
@@ -403,6 +413,7 @@ export function useAcpSession(
       dismissCompactionReminder: () => dispatch({ kind: "dismiss_compaction_reminder" }),
       dismissRejectedPrompt: (id: string) => dispatch({ kind: "dismiss_rejected_prompt", id }),
       dismissModeSwitchFailed: () => dispatch({ kind: "dismiss_mode_switch_failed" }),
+      dismissSessionNotice: (id: string) => dispatch({ kind: "dismiss_session_notice", id }),
       dismissConfigOptionSwitchFailed: () => dispatch({ kind: "dismiss_config_option_switch_failed" }),
     }),
     [],

@@ -149,6 +149,7 @@ impl Instance {
         if self.is_structured() {
             return Ok(StartOutcome::Fresh);
         }
+        self.ensure_startable()?;
         if !restart && self.tmux_session()?.exists() {
             return Ok(StartOutcome::Fresh);
         }
@@ -217,10 +218,16 @@ impl Instance {
         conversation_carry: Option<ConversationCarry>,
         expected: ConversationState,
     ) -> Result<PreparedLaunch> {
+        let publication = if restart {
+            self.prime_root_publication(true)
+        } else {
+            None
+        };
         if restart {
             self.kill_clean_locked()?;
         }
         if let Some(carry) = conversation_carry {
+            self.absorb_published_prime_session(publication);
             // Only the default conversation may be refreshed from a final
             // observation: under Use/Fork/Cleared the launch names a specific
             // conversation, and an outgoing sidecar must not rebind it
@@ -244,12 +251,12 @@ impl Instance {
             if let Some(binding) = excluded {
                 self.retroactive_capture_excludes.remove(&binding);
             }
-            prepared.carry_relocated = relocated;
+            prepared.require_conversation_publication |= relocated;
             return Ok(prepared);
         }
         let prepared = self.prepare_launch_command(expected)?;
         if restart {
-            return self.refresh_prepared_prime_launch_after_pane_stop(prepared);
+            return self.refresh_prepared_prime_launch_after_pane_stop(prepared, publication);
         }
         Ok(prepared)
     }
@@ -400,8 +407,11 @@ impl Instance {
                 self.id,
             );
         }
-        self.kill_clean_locked()
-            .with_context(|| format!("kill_clean before resume fallback for {}", self.id))?;
+        let killed = self.kill_clean_locked();
+        // Only the sid is kept for the retry; the reservation still fences
+        // a replacement from the sweep.
+        self.release_scope();
+        killed.with_context(|| format!("kill_clean before resume fallback for {}", self.id))?;
         self.status = Status::Error;
         self.last_error = Some(format!(
             "resume failed for sid {}; preserved for explicit retry",
@@ -417,7 +427,7 @@ mod tests {
     use super::*;
 
     use crate::session::instance::launch_command::build_resume_flags;
-    use crate::session::instance::test_helpers::install_aliases;
+    use crate::session::instance::test_helpers::{install_aliases, seed_claude_transcript};
     use serial_test::serial;
     use tempfile::tempdir;
     #[test]
@@ -787,8 +797,19 @@ mod tests {
                 .unwrap()
                 .launch_base_command();
             let base_command = command.clone();
-            let resumed =
-                inst.apply_session_flags(&mut command, "test", inst.resolved_agent(), None);
+            let resumed = inst.apply_session_flags(
+                &mut command,
+                "test",
+                inst.resolved_agent(),
+                None,
+                &super::execution::AgentLaunchContext::host(
+                    inst.resolved_agent(),
+                    inst.default_selector_agent()
+                        .and_then(|agent| inst.host_agent_command(agent, None))
+                        .as_ref(),
+                ),
+                &mut inst.conversation_state(),
+            );
             if resume_supported {
                 assert!(resumed.unwrap(), "{tool}: launch resume decision");
                 assert_ne!(command, base_command, "{tool}: resume selector missing");
@@ -969,24 +990,6 @@ mod tests {
         assert!(inst.tmux_session().unwrap().is_pane_dead());
     }
 
-    /// Seed a resumable Claude conversation in the isolated native store.
-    fn seed_claude_transcript(instance: &mut Instance, sid: &str) {
-        let home = std::env::var("CLAUDE_CONFIG_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| dirs::home_dir().expect("home dir").join(".claude"));
-        let canonical = std::fs::canonicalize(&instance.project_path)
-            .unwrap_or_else(|_| std::path::PathBuf::from(&instance.project_path));
-        let dir = home
-            .join("projects")
-            .join(crate::session::capture::encode_claude_project_path(
-                &canonical.to_string_lossy(),
-            ));
-        std::fs::create_dir_all(&dir).expect("create claude project dir");
-        std::fs::write(dir.join(format!("{sid}.jsonl")), "seed\n").expect("write transcript");
-        let binding = instance.asserted_resume_binding(sid, None).unwrap();
-        instance.set_agent_conversation(Some(sid.into()), Some(binding), None);
-    }
-
     #[test]
     #[serial]
     fn restart_outcome_for_acp_session_is_fresh() {
@@ -1006,147 +1009,75 @@ mod tests {
 
     #[test]
     #[serial]
-    fn fallback_marks_resume_failed_and_preserves_sid_when_pane_dies() {
+    fn resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
             eprintln!("tmux not available; skipping");
             return;
         }
-        let temp = tempdir().unwrap();
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        let project_path = project_dir.to_str().unwrap();
-        let _env = isolate_resume_environment(temp.path());
+        // (sid, fake agent): one dies on any launch; one would live, but only without the stale
+        // sid, and the fallback must still not launch fresh.
+        for (stale_sid, script) in [
+            ("11111111-1111-1111-1111-111111111111", "#!/bin/sh\nexit 1\n"),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "#!/bin/sh\ncase \"$*\" in *22222222-2222-2222-2222-222222222222*) exit 1 ;; esac\nexec sleep 30\n",
+            ),
+        ] {
+            let temp = tempdir().unwrap();
+            let project_dir = temp.path().join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _env = isolate_resume_environment(temp.path());
+            let storage = crate::session::storage::Storage::new_unwatched("fb-test").unwrap();
 
-        let storage = crate::session::storage::Storage::new_unwatched("fb-test").unwrap();
+            let mut inst = Instance::new("fallback_test", project_dir.to_str().unwrap());
+            inst.tool = "claude".to_string();
+            inst.source_profile = "fb-test".to_string();
+            let _fake_claude = install_fake_claude(temp.path(), script);
+            inst.command = "claude".to_string();
+            inst.agent_session_id = Some(stale_sid.to_string());
+            inst.status = Status::Idle;
+            // Real prior conversation on disk so acquire takes the --resume path.
+            seed_claude_transcript(&mut inst, stale_sid);
 
-        let stale_sid = "11111111-1111-1111-1111-111111111111".to_string();
-        let mut inst = Instance::new("fallback_dies_test", project_path);
-        inst.tool = "claude".to_string();
-        inst.source_profile = "fb-test".to_string();
-        let _fake_claude = install_fake_claude(temp.path(), "#!/bin/sh\nexit 1\n");
-        inst.command = "claude".to_string();
-        inst.agent_session_id = Some(stale_sid.clone());
-        inst.status = Status::Idle;
-        // Real prior conversation on disk so acquire takes the --resume path.
-        seed_claude_transcript(&mut inst, &stale_sid);
-        let id = inst.id.clone();
+            let xs = vec![inst.clone()];
+            storage
+                .update(|i, g| {
+                    *i = xs.to_vec();
+                    *g = crate::session::GroupTree::new_with_groups(&xs, &[]).get_all_groups();
+                    Ok(())
+                })
+                .unwrap();
 
-        let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &tmux_name])
-            .output();
+            let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _ = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &tmux_name])
+                .output();
+            let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
+            let _ = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &tmux_name])
+                .output();
 
-        let xs = vec![inst.clone()];
-        storage
-            .update(|i, g| {
-                *i = xs.to_vec();
-                *g = crate::session::GroupTree::new_with_groups(&xs, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-
-        let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
-
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &tmux_name])
-            .output();
-
-        assert_eq!(
-            outcome.unwrap(),
-            StartOutcome::ResumeFailed {
-                sid: stale_sid.clone(),
-            }
-        );
-        assert_eq!(inst.agent_session_id.as_deref(), Some(stale_sid.as_str()));
-        assert_eq!(
-            inst.resume_probe_failed_sid.as_deref(),
-            Some(stale_sid.as_str())
-        );
-        assert_eq!(inst.status, Status::Error);
-        assert_eq!(
-            inst.last_error.as_deref(),
-            Some(
-                format!("resume failed for sid {stale_sid}; preserved for explicit retry").as_str()
-            )
-        );
-        assert!(inst.last_error_check.is_some());
-        let loaded = storage.load().unwrap();
-        let row = loaded.iter().find(|i| i.id == id).expect("instance");
-        assert_eq!(row.agent_session_id.as_deref(), Some(stale_sid.as_str()));
-        assert_eq!(
-            row.resume_probe_failed_sid.as_deref(),
-            Some(stale_sid.as_str())
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn fallback_does_not_launch_fresh_when_command_would_live_without_stale_sid() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
-            return;
+            assert_eq!(
+                outcome.unwrap(),
+                StartOutcome::ResumeFailed {
+                    sid: stale_sid.to_string(),
+                }
+            );
+            assert_eq!(inst.agent_session_id.as_deref(), Some(stale_sid));
+            assert_eq!(inst.resume_probe_failed_sid.as_deref(), Some(stale_sid));
+            assert_eq!(inst.status, Status::Error);
+            assert_eq!(
+                inst.last_error,
+                Some(format!(
+                    "resume failed for sid {stale_sid}; preserved for explicit retry"
+                ))
+            );
+            assert!(inst.last_error_check.is_some());
+            let loaded = storage.load().unwrap();
+            let row = loaded.iter().find(|i| i.id == inst.id).expect("instance");
+            assert_eq!(row.agent_session_id.as_deref(), Some(stale_sid));
+            assert_eq!(row.resume_probe_failed_sid.as_deref(), Some(stale_sid));
         }
-        let temp = tempdir().unwrap();
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        let project_path = project_dir.to_str().unwrap();
-        let _env = isolate_resume_environment(temp.path());
-
-        let storage = crate::session::storage::Storage::new_unwatched("fb-test-live").unwrap();
-
-        let stale_sid = "22222222-2222-2222-2222-222222222222".to_string();
-        let mut inst = Instance::new("fallback_lives_test", project_path);
-        inst.tool = "claude".to_string();
-        inst.source_profile = "fb-test-live".to_string();
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in *{stale}*) exit 1 ;; esac\nexec sleep 30\n",
-            stale = stale_sid,
-        );
-        let _fake_claude = install_fake_claude(temp.path(), &script);
-        inst.command = "claude".to_string();
-        inst.agent_session_id = Some(stale_sid.clone());
-        inst.status = Status::Idle;
-        // Real prior conversation on disk so acquire takes the --resume path.
-        seed_claude_transcript(&mut inst, &stale_sid);
-
-        let xs = vec![inst.clone()];
-        storage
-            .update(|i, g| {
-                *i = xs.to_vec();
-                *g = crate::session::GroupTree::new_with_groups(&xs, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-
-        let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &tmux_name])
-            .output();
-
-        let outcome = inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow);
-
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &tmux_name])
-            .output();
-
-        assert_eq!(
-            outcome.unwrap(),
-            StartOutcome::ResumeFailed {
-                sid: stale_sid.clone(),
-            }
-        );
-        assert_eq!(inst.agent_session_id.as_deref(), Some(stale_sid.as_str()));
-        assert_eq!(
-            inst.resume_probe_failed_sid.as_deref(),
-            Some(stale_sid.as_str())
-        );
-        let loaded = storage.load().unwrap();
-        let row = loaded.iter().find(|i| i.id == inst.id).expect("instance");
-        assert_eq!(row.agent_session_id.as_deref(), Some(stale_sid.as_str()));
-        assert_eq!(
-            row.resume_probe_failed_sid.as_deref(),
-            Some(stale_sid.as_str())
-        );
     }
 
     #[test]
@@ -1192,10 +1123,29 @@ mod tests {
             .unwrap();
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
+        // The pane the failed resume discards has its scope released while
+        // the launch reservation still fences a replacement.
+        let held_at_release = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&held_at_release);
+        let _probe = crate::process::systemd::release_probe::install(move |id| {
+            let held = crate::session::storage::Storage::new_unwatched(profile)
+                .unwrap()
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.lifecycle_reservation)
+                .map(|reservation| reservation.op);
+            seen.borrow_mut().push((id.to_string(), held));
+        });
         let outcome = inst
             .start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
             .unwrap();
         assert_eq!(outcome, StartOutcome::ResumeFailed { sid: sid.into() });
+        assert_eq!(
+            *held_at_release.borrow(),
+            [(inst.id.clone(), Some(LifecycleOperation::Launch))]
+        );
         assert_eq!(inst.agent_session_binding, known);
         assert_eq!(inst.resume_probe_failed_sid.as_deref(), Some(sid));
         let saved = storage.load().unwrap();
@@ -1300,7 +1250,7 @@ mod tests {
             .output();
 
         // First attempt: reproduces the pre-existing `ResumeFailed` path,
-        // exactly like `fallback_marks_resume_failed_and_preserves_sid_when_pane_dies`.
+        // as in `resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh`.
         let first = inst
             .start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
             .unwrap();

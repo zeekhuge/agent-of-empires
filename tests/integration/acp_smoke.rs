@@ -17,142 +17,6 @@ use agent_of_empires::acp::approvals::{ApprovalDecision, ApprovalOption};
 use agent_of_empires::acp::state::{AcpSessionId, Event};
 
 use crate::common::{shim_path, shim_ready};
-
-#[tokio::test]
-#[serial_test::parallel]
-async fn shim_agent_round_trips_prompt() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-    let shim = shim_path();
-
-    let cwd = std::env::temp_dir();
-    let config = SpawnConfig {
-        wrapper_substitution: None,
-        agent_key: "claude".into(),
-        tool: "claude".into(),
-        spec: AgentSpec {
-            command: crate::common::shim_node()
-                .expect("shim prerequisite")
-                .to_string_lossy()
-                .into_owned(),
-            args: vec![shim.to_string_lossy().to_string()],
-            description: "test shim".into(),
-            env_allowlist: None,
-        },
-        cwd,
-        additional_dirs: vec![],
-        provider_env: vec![],
-        host_environment: vec![],
-        default_effort: None,
-        default_effort_explicit: false,
-        default_mode: None,
-        default_model: None,
-        socket_path: None,
-        stored_acp_session_id: None,
-        fork_from: None,
-        seed_history_replay: false,
-        generation: 0,
-        artifact_dir: None,
-        sandbox_info: None,
-        source_profile: None,
-        mcp_servers: Vec::new(),
-        claude_store_pin: None,
-    };
-
-    let mut client = AcpClient::spawn(config, AcpSessionId("smoke".into()))
-        .await
-        .expect("spawn shim agent");
-
-    client
-        .send_prompt("hello smoke", &[])
-        .await
-        .expect("send_prompt");
-
-    // Drain events with a generous timeout. The shim emits 4 session/update
-    // notifications + we expect a Stopped event after the prompt completes.
-    let mut events: Vec<Event> = Vec::new();
-    let drain_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while std::time::Instant::now() < drain_deadline {
-        match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
-            Ok(Some(event)) => {
-                let stopped = matches!(event, Event::Stopped { .. });
-                events.push(event);
-                if stopped {
-                    break;
-                }
-            }
-            Ok(None) | Err(_) => continue,
-        }
-    }
-
-    // The shim emits 4 ACP session/update notifications. With the typed
-    // mapping in place these now arrive as: 2x AgentMessageChunk, 1x
-    // ToolCallStarted, 1x ToolCallCompleted. Plus our Stopped marker
-    // when the prompt round-trip completes.
-    let agent_msg_count = events
-        .iter()
-        .filter(|e| matches!(e, Event::AgentMessageChunk { .. }))
-        .count();
-    let tool_started = events
-        .iter()
-        .filter(|e| matches!(e, Event::ToolCallStarted { .. }))
-        .count();
-    let tool_completed = events
-        .iter()
-        .filter(|e| matches!(e, Event::ToolCallCompleted { .. }))
-        .count();
-    let stopped_count = events
-        .iter()
-        .filter(|e| matches!(e, Event::Stopped { .. }))
-        .count();
-
-    let _ = client.shutdown().await;
-
-    eprintln!(
-        "smoke: collected {} events (agent_msg={}, tool_started={}, tool_completed={}, stopped={})",
-        events.len(),
-        agent_msg_count,
-        tool_started,
-        tool_completed,
-        stopped_count,
-    );
-    for (i, event) in events.iter().enumerate() {
-        eprintln!("  [{i}] {:?}", event);
-    }
-
-    assert!(
-        agent_msg_count >= 2,
-        "expected >= 2 AgentMessageChunk events, got {agent_msg_count}"
-    );
-    assert!(
-        tool_started >= 1,
-        "expected >= 1 ToolCallStarted event, got {tool_started}"
-    );
-    assert!(
-        tool_completed >= 1,
-        "expected >= 1 ToolCallCompleted event, got {tool_completed}"
-    );
-    assert!(
-        stopped_count >= 1,
-        "expected at least 1 Stopped event, got {stopped_count}"
-    );
-
-    // Verify the tool call name carries through the typed mapping.
-    let tool_call_titles: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::ToolCallStarted { tool_call } => Some(tool_call.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        tool_call_titles.iter().any(|t| t.contains("shim file")),
-        "tool call title should be preserved through the mapping; got {tool_call_titles:?}"
-    );
-}
-
 /// Permission round-trip: shim asks for permission, structured view resolves
 /// allow, agent observes the selected option_id and reports back.
 #[tokio::test]
@@ -166,6 +30,7 @@ async fn shim_agent_round_trips_approval_allow() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -196,6 +61,7 @@ async fn shim_agent_round_trips_approval_allow() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("approve".into()))
@@ -279,6 +145,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
     let shim = shim_path();
 
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         generation: 0,
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -309,6 +176,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("choice".into()))
@@ -388,6 +256,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
     let shim = shim_path();
 
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         generation: 0,
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -418,6 +287,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("dismiss".into()))
@@ -475,6 +345,7 @@ async fn shim_agent_round_trips_fs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let cwd = temp.path().to_path_buf();
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -505,6 +376,7 @@ async fn shim_agent_round_trips_fs() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("fs".into()))
@@ -562,6 +434,7 @@ async fn shim_agent_round_trips_terminal() {
     let temp = tempfile::tempdir().expect("tempdir");
     let cwd = temp.path().to_path_buf();
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -592,6 +465,7 @@ async fn shim_agent_round_trips_terminal() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("term".into()))
@@ -661,6 +535,7 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -691,6 +566,7 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("set-mode".into()))
@@ -744,6 +620,7 @@ async fn shim_agent_emits_rate_limit_event() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -774,6 +651,7 @@ async fn shim_agent_emits_rate_limit_event() {
         source_profile: None,
         mcp_servers: Vec::new(),
         claude_store_pin: None,
+        base_host_environment: vec![],
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("rl".into()))

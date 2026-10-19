@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Folder } from "lucide-react";
 import { archivableWorkspaces, type SidebarGroup } from "../../lib/sidebarGroups";
+import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import {
   REPO_COLOR_OPTIONS,
   repoColorStyle,
@@ -8,10 +9,11 @@ import {
   type RepoAppearanceUpdate,
 } from "../../lib/repoAppearance";
 import { STATUS_DOT_CLASS } from "../../lib/session";
+import { usePluginAttention } from "../../lib/pluginUiContext";
 import { workspaceAttentionCount, workspaceIsSunk } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
-import { ContextMenu, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
+import { ContextMenu, MenuChoiceRow, MenuItem, MenuSeparator, MenuSwatches } from "../ContextMenu";
 import { OwnerAvatar } from "../OwnerAvatar";
 import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
@@ -53,12 +55,15 @@ function useDragClickSuppression(isDragging: boolean) {
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle } = props;
+  const pluginAttention = usePluginAttention();
   // Appearance is repo-axis only; archive-all works on every axis.
   const canAppearance = group.capabilities.appearance;
   const archivableCount = props.onArchiveAll ? archivableWorkspaces(group).length : 0;
   const canPin = !!props.onPin && group.capabilities.create === "repo" && !!group.repoPath && !group.pinned;
   const canUnpin = !!props.onUnpin && group.kind === "repo" && group.pinned;
-  const canEditProject = !!props.onEditProject && group.capabilities.create === "repo" && !!group.repoPath;
+  const canEditProject =
+    !!props.onEditProject &&
+    (group.id === SCRATCH_GROUP_ID || (group.capabilities.create === "repo" && !!group.repoPath));
   const hasMenu = canAppearance || archivableCount > 0 || canPin || canUnpin || canEditProject;
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(group.alias ?? group.displayName);
@@ -105,7 +110,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
 
   // Sunk workspaces render in the footer, so they do not count toward the visible total.
   const sessionCount = group.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length;
-  const attentionCount = group.workspaces.reduce((n, v) => n + workspaceAttentionCount(v.workspace), 0);
+  const attentionCount = group.workspaces.reduce(
+    (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention),
+    0,
+  );
 
   return (
     <>
@@ -302,31 +310,14 @@ function GroupMenuItems({
             <MenuItem onClick={act(() => onUpdateAppearance(group.id, { alias: null }))}>Clear alias</MenuItem>
           )}
           <MenuSeparator />
-          <MenuHeading>Background</MenuHeading>
-          <div className="grid grid-cols-4 gap-1 px-3 py-1.5">
-            {REPO_COLOR_OPTIONS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                onClick={act(() => onUpdateAppearance(group.id, { color: option.id }))}
-                data-testid={`sidebar-group-color-${option.id}`}
-                aria-label={`Set ${option.label} background`}
-                className={`h-8 rounded-md border cursor-pointer transition-colors ${
-                  group.color === option.id ? "border-text-primary" : "border-surface-700"
-                }`}
-                style={repoSwatchStyle(option.id)}
-              />
-            ))}
-            <button
-              type="button"
-              onClick={act(() => onUpdateAppearance(group.id, { color: null }))}
-              data-testid="sidebar-group-color-clear"
-              aria-label="Clear background"
-              className="h-8 rounded-md border border-surface-700 bg-surface-900 text-[10px] font-mono text-text-dim cursor-pointer hover:bg-surface-700/40"
-            >
-              None
-            </button>
-          </div>
+          <MenuChoiceRow label="Color">
+            <MenuSwatches
+              options={REPO_COLOR_OPTIONS.map((o) => ({ key: o.id, label: o.label, style: repoSwatchStyle(o.id) }))}
+              value={group.color}
+              onPick={(color) => onUpdateAppearance(group.id, { color })}
+              testIdPrefix="sidebar-group-color"
+            />
+          </MenuChoiceRow>
         </>
       )}
     </>

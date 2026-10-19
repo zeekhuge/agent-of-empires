@@ -10,6 +10,8 @@ use super::{DialogResult, InfoDialog};
 use crate::session::config::update_app_state;
 use crate::session::projects;
 use crate::session::{Project, ProjectScope};
+use crate::tui::components::hint_buttons::HintButtons;
+use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
 
@@ -32,8 +34,9 @@ pub struct ProjectsDialog {
     /// Cycles None -> Some(true) -> Some(false) -> None; `None` inherits the configured default.
     add_worktree_override: Option<bool>,
     add_smart_rename_override: Option<bool>,
+    add_sandbox_override: Option<bool>,
     /// 0=path, 1=base-branch, 2=scope, 3=allow-override, 4=worktree-override,
-    /// 5=smart-rename-override.
+    /// 5=smart-rename-override, 6=sandbox-override.
     add_focused: usize,
     error: Option<String>,
     info: Option<String>,
@@ -42,6 +45,13 @@ pub struct ProjectsDialog {
     non_git_notice: Option<InfoDialog>,
     /// Close the dialog when Esc cancels the add form opened from a direct flow.
     close_on_add_cancel: bool,
+    /// `(item index, rect)` per drawn project row.
+    row_rects: Vec<(usize, Rect)>,
+    /// Add-form rows, indexed like `add_focused`.
+    field_rects: Vec<Rect>,
+    /// Visual only: `d` removes `selected`, so hover must not retarget it.
+    hover: HoverState,
+    footer: HintButtons,
 }
 
 impl ProjectsDialog {
@@ -57,11 +67,16 @@ impl ProjectsDialog {
             add_allow_override: false,
             add_worktree_override: None,
             add_smart_rename_override: None,
+            add_sandbox_override: None,
             add_focused: 0,
             error: None,
             info: None,
             non_git_notice: None,
             close_on_add_cancel: false,
+            row_rects: Vec::new(),
+            field_rects: Vec::new(),
+            hover: HoverState::default(),
+            footer: HintButtons::default(),
         };
         dialog.reload();
         dialog
@@ -81,6 +96,7 @@ impl ProjectsDialog {
         self.add_allow_override = false;
         self.add_worktree_override = None;
         self.add_smart_rename_override = None;
+        self.add_sandbox_override = None;
         self.add_focused = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
@@ -113,6 +129,53 @@ impl ProjectsDialog {
         match self.mode {
             Mode::Browse => self.handle_browse_key(key),
             Mode::Adding => self.handle_add_key(key),
+        }
+    }
+
+    /// Rows select; add-form rows take focus and flip toggles like Space.
+    pub fn handle_click(&mut self, col: u16, row: u16) -> Option<KeyEvent> {
+        if let Some(notice) = &self.non_git_notice {
+            return notice
+                .handle_click(col, row)
+                .map(|_| KeyEvent::from(KeyCode::Esc));
+        }
+        match self.mode {
+            Mode::Browse => {
+                if let Some(idx) = super::hit(&self.row_rects, col, row) {
+                    self.selected = idx;
+                    return None;
+                }
+            }
+            Mode::Adding => {
+                if let Some(field) = self
+                    .field_rects
+                    .iter()
+                    .position(|r| super::contains(*r, col, row))
+                {
+                    self.add_focused = field;
+                    if field >= 2 {
+                        self.handle_add_key(KeyEvent::from(KeyCode::Char(' ')));
+                    }
+                    return None;
+                }
+            }
+        }
+        self.footer.key_at(col, row)
+    }
+
+    pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
+        if let Some(notice) = &mut self.non_git_notice {
+            return notice.handle_hover(col, row);
+        }
+        let rects = self.hover_rects();
+        let target = self.hover.update(col, row, &rects);
+        self.footer.handle_hover(col, row) | target
+    }
+
+    fn hover_rects(&self) -> Vec<Rect> {
+        match self.mode {
+            Mode::Browse => super::target_rects(&self.row_rects),
+            Mode::Adding => self.field_rects.clone(),
         }
     }
 
@@ -161,11 +224,11 @@ impl ProjectsDialog {
                 DialogResult::Continue
             }
             KeyCode::Tab => {
-                self.add_focused = (self.add_focused + 1) % 6;
+                self.add_focused = (self.add_focused + 1) % 7;
                 DialogResult::Continue
             }
             KeyCode::BackTab => {
-                self.add_focused = (self.add_focused + 5) % 6;
+                self.add_focused = (self.add_focused + 6) % 7;
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 2 => {
@@ -211,6 +274,22 @@ impl ProjectsDialog {
                 };
                 DialogResult::Continue
             }
+            KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 6 => {
+                self.add_sandbox_override = match self.add_sandbox_override {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                DialogResult::Continue
+            }
+            KeyCode::Left if self.add_focused == 6 => {
+                self.add_sandbox_override = match self.add_sandbox_override {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
+                DialogResult::Continue
+            }
             KeyCode::Enter => {
                 let path = self.add_input.value().trim().to_string();
                 if path.is_empty() {
@@ -247,6 +326,7 @@ impl ProjectsDialog {
                 let overrides = crate::session::projects::ProjectOverrides {
                     worktree_enabled: self.add_worktree_override,
                     smart_rename: self.add_smart_rename_override,
+                    sandbox_enabled: self.add_sandbox_override,
                 };
                 let project =
                     Project::new(name.clone(), canonical.to_string_lossy(), self.add_scope)
@@ -323,7 +403,7 @@ impl ProjectsDialog {
         let dialog_width: u16 = 76;
         let list_height: u16 = (self.items.len() as u16).clamp(3, 12);
         let adding_extra: u16 = if matches!(self.mode, Mode::Adding) {
-            5
+            6
         } else {
             0
         };
@@ -348,6 +428,8 @@ impl ProjectsDialog {
             .constraints(constraints)
             .split(inner);
 
+        self.row_rects.clear();
+        self.field_rects.clear();
         if self.items.is_empty() {
             let p = Paragraph::new("No registered projects. Press 'a' to add one.")
                 .style(Style::default().fg(theme.dimmed));
@@ -386,6 +468,10 @@ impl ProjectsDialog {
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), chunks[0]);
+            let list = chunks[0];
+            self.row_rects = (0..self.items.len().min(list.height as usize))
+                .map(|i| (i, Rect::new(list.x, list.y + i as u16, list.width, 1)))
+                .collect();
         }
 
         frame.render_widget(
@@ -511,6 +597,23 @@ impl ProjectsDialog {
                         Style::default().fg(theme.accent).bold(),
                     ),
                 ]);
+                let sandbox_label_style = if self.add_focused == 6 {
+                    Style::default().fg(theme.accent).underlined()
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let sandbox_value = match self.add_sandbox_override {
+                    None => "(use global default)".to_string(),
+                    Some(true) => "on".to_string(),
+                    Some(false) => "off".to_string(),
+                };
+                let sandbox_line = Line::from(vec![
+                    Span::styled("Start in container: ", sandbox_label_style),
+                    Span::styled(
+                        format!("< {} >", sandbox_value),
+                        Style::default().fg(theme.accent).bold(),
+                    ),
+                ]);
                 let mut lines = vec![
                     path_line,
                     base_line,
@@ -518,6 +621,7 @@ impl ProjectsDialog {
                     override_line,
                     worktree_line,
                     smart_rename_line,
+                    sandbox_line,
                 ];
                 if let Some(err) = &self.error {
                     lines.push(Line::from(Span::styled(
@@ -526,13 +630,13 @@ impl ProjectsDialog {
                     )));
                 }
                 frame.render_widget(Paragraph::new(lines), chunks[2]);
-                // Each field owns a row in chunks[2], so offset the cursor rect
-                // by the field's line index.
+                // Each field owns a row in chunks[2], offset by its index.
                 let row = |offset: u16| Rect {
                     y: chunks[2].y.saturating_add(offset),
                     height: 1,
                     ..chunks[2]
                 };
+                self.field_rects = (0..7).map(row).collect();
                 if self.add_focused == 0 {
                     set_prefixed_input_cursor_position(frame, row(0), "Path: ", &self.add_input);
                 } else if self.add_focused == 1 {
@@ -546,29 +650,26 @@ impl ProjectsDialog {
             }
         }
 
-        let hint_spans: Vec<Span> = match self.mode {
-            Mode::Browse => vec![
-                Span::styled("a", Style::default().fg(theme.hint)),
-                Span::raw(" add  "),
-                Span::styled("d", Style::default().fg(theme.hint)),
-                Span::raw(" remove  "),
-                Span::styled("j/k", Style::default().fg(theme.hint)),
-                Span::raw(" move  "),
-                Span::styled("q/Esc", Style::default().fg(theme.hint)),
-                Span::raw(" close"),
+        if let Some(rect) = self.hover.current_in(&self.hover_rects()) {
+            paint_hover_bg(frame, rect, theme.selection);
+        }
+
+        let hints: &[(&str, &str, KeyCode)] = match self.mode {
+            Mode::Browse => &[
+                ("a", "add", KeyCode::Char('a')),
+                ("d", "remove", KeyCode::Char('d')),
+                ("j/k", "move", KeyCode::Null),
+                ("q/Esc", "close", KeyCode::Esc),
             ],
-            Mode::Adding => vec![
-                Span::styled("Tab", Style::default().fg(theme.hint)),
-                Span::raw(" next  "),
-                Span::styled("Space/←/→", Style::default().fg(theme.hint)),
-                Span::raw(" toggle  "),
-                Span::styled("Enter", Style::default().fg(theme.hint)),
-                Span::raw(" save  "),
-                Span::styled("Esc", Style::default().fg(theme.hint)),
-                Span::raw(" cancel"),
+            Mode::Adding => &[
+                ("Tab", "next", KeyCode::Tab),
+                ("Space/←/→", "toggle", KeyCode::Null),
+                ("Enter", "save", KeyCode::Enter),
+                ("Esc", "cancel", KeyCode::Esc),
             ],
         };
-        frame.render_widget(Paragraph::new(Line::from(hint_spans)), chunks[3]);
+        self.footer
+            .render(frame, chunks[3], theme, hints, Alignment::Left);
 
         // Rendered last so the notice sits on top of the dialog body.
         if let Some(notice) = &mut self.non_git_notice {
@@ -675,6 +776,48 @@ mod tests {
 
     #[test]
     #[serial]
+    fn clicks_select_rows_toggle_form_fields_and_press_hints() {
+        use crate::tui::dialogs::test_render::{draw, find};
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        for name in ["alpha", "beta"] {
+            let dir = temp.path().join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            let mut d = ProjectsDialog::new("test");
+            add_dir(&mut d, &dir);
+        }
+
+        let mut d = ProjectsDialog::new("test");
+        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
+        let (x, y) = find(&buf, "beta [");
+        assert!(d.handle_hover(x, y));
+        assert_eq!(d.selected, 0, "hover never retargets `d remove`");
+        assert_eq!(d.handle_click(x, y), None);
+        assert_eq!(d.selected, 1);
+        let (x, y) = find(&buf, "a add");
+        assert_eq!(
+            d.handle_click(x, y).map(|k| k.code),
+            Some(KeyCode::Char('a'))
+        );
+
+        d.handle_key(key(KeyCode::Char('a')));
+        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
+        let (x, y) = find(&buf, "Scope:");
+        assert_eq!(d.handle_click(x, y), None);
+        assert_eq!(d.add_focused, 2);
+        assert!(
+            d.add_scope == ProjectScope::Profile,
+            "a click flips like Space"
+        );
+        let (x, y) = find(&buf, "Path:");
+        d.handle_click(x, y);
+        assert_eq!(d.add_focused, 0);
+        let (x, y) = find(&buf, "Esc cancel");
+        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
+    }
+
+    #[test]
+    #[serial]
     fn add_form_sets_worktree_override_on_submit() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
@@ -699,6 +842,32 @@ mod tests {
             .expect("project should be saved");
         assert_eq!(project.overrides.worktree_enabled, Some(true));
         assert_eq!(project.overrides.smart_rename, None);
+    }
+
+    #[test]
+    #[serial]
+    fn add_form_sets_sandbox_override_on_submit() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let repo = temp.path().join("boxed");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let mut dialog = ProjectsDialog::new("test");
+        dialog.handle_key(key(KeyCode::Char('a')));
+        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+        // BackTab from path(0) wraps to the last row, sandbox_override(6).
+        dialog.handle_key(key(KeyCode::BackTab));
+        assert_eq!(dialog.add_focused, 6);
+        dialog.handle_key(key(KeyCode::Left)); // None -> Some(false)
+        dialog.handle_key(key(KeyCode::Enter));
+
+        let saved = crate::session::projects::load_global().expect("load global");
+        let project = saved
+            .iter()
+            .find(|p| p.name == "boxed")
+            .expect("project should be saved");
+        assert_eq!(project.overrides.sandbox_enabled, Some(false));
+        assert_eq!(project.overrides.worktree_enabled, None);
     }
 
     #[test]

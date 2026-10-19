@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 use crate::hooks::{
-    has_aoe_marker, install_codex_hooks_with_preserved_state, install_hooks, iter_hook_targets_in,
-    snapshot_codex_hooks_state, HookInstallTarget, HookTarget, HookTargetKind,
+    has_aoe_marker, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
+    install_hooks, iter_hook_targets_in, snapshot_codex_hooks_state, HookInstallTarget, HookTarget,
+    HookTargetKind,
 };
 
 /// Path of the legacy world-known hook directory swept by this migration.
@@ -137,8 +138,12 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
         anyhow::bail!("test-injected rewrite failure for {}", target.agent_name);
     }
     match target.kind {
-        HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
+        HookTargetKind::JsonSettings => {
             install_hooks(&target.path, &target.events, HookInstallTarget::Host)
+        }
+        HookTargetKind::CodexJson => {
+            install_codex_json_hooks(&target.path, &target.events, HookInstallTarget::Host)
+                .map(drop)
         }
         HookTargetKind::CodexToml => {
             let preserved = snapshot_codex_hooks_state(&target.path)?;
@@ -455,6 +460,7 @@ mod tests {
     use crate::migrations::hook_fixtures::{setup_dirs, unset_agent_home_env, write_json};
     use serde_json::Value;
     use std::fs;
+    #[cfg(target_os = "linux")]
     use tempfile::TempDir;
 
     /// Pre-#1844 hardened bytes (post-v015): the form we are migrating
@@ -535,8 +541,14 @@ mod tests {
         write_json(&claude, &pre_v017_claude_settings());
 
         run_in(&home, &app_dir).unwrap();
-
         assert_post_v017_canonical(&claude);
+        let after_first = fs::read_to_string(&claude).unwrap();
+        run_in(&home, &app_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&claude).unwrap(),
+            after_first,
+            "v017 must be byte-idempotent"
+        );
     }
 
     #[test]
@@ -564,22 +576,6 @@ mod tests {
             "echo user-only",
             "non-AoE file must be byte-untouched"
         );
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn idempotent_byte_identical_on_second_run() {
-        let _env = unset_agent_home_env();
-        let (_tmp, home, app_dir) = setup_dirs();
-        let claude = home.join(".claude").join("settings.json");
-        write_json(&claude, &pre_v017_claude_settings());
-
-        run_in(&home, &app_dir).unwrap();
-        let after_first = fs::read_to_string(&claude).unwrap();
-        run_in(&home, &app_dir).unwrap();
-        let after_second = fs::read_to_string(&claude).unwrap();
-
-        assert_eq!(after_first, after_second, "v017 must be byte-idempotent");
     }
 
     #[test]
@@ -740,5 +736,33 @@ mod tests {
             sandbox_before, sandbox_after,
             "v017 must not touch settings under .claude/sandbox/ (baked into image)"
         );
+    }
+
+    /// `[features].hooks = false` means the migration strips AoE entries
+    /// instead of rewriting them, and keeps the user's own hooks.
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn codex_opt_out_strips_aoe_entries() {
+        let _g = unset_agent_home_env();
+        let (_tmp, home, app_dir) = setup_dirs();
+        let codex = home.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("config.toml"), "[features]\nhooks = false\n").unwrap();
+        write_json(
+            &codex.join("hooks.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [
+                {"hooks": [{"type": "command", "command": PRE_V017_STATUS_CMD}]},
+                {"hooks": [{"type": "command", "command": "echo user-only"}]},
+            ]}}),
+        );
+
+        run_in(&home, &app_dir).unwrap();
+
+        let text = fs::read_to_string(codex.join("hooks.json")).unwrap();
+        assert!(
+            !text.contains("aoe-hooks"),
+            "AoE entries left behind: {text}"
+        );
+        assert!(text.contains("echo user-only"), "user hook lost: {text}");
     }
 }

@@ -30,43 +30,10 @@ pub struct ExecutionBinding {
     pub cwd: PathBuf,
     pub cwd_filesystem: String,
     pub filesystem: String,
-    /// The launch exported the store's routing variable although the store is the
-    /// agent's implicit default, so later launches keep exporting it (Claude, #4119).
-    /// Routing only: equality and hashing ignore it, so it never makes a binding
-    /// name a different conversation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exported_default_store: bool,
-}
-
-impl ExecutionBinding {
-    fn identity(
-        &self,
-    ) -> (
-        &str,
-        &[PathBuf],
-        &[ExecutionLocation],
-        &std::path::Path,
-        &str,
-        &str,
-    ) {
-        let Self {
-            agent,
-            stores,
-            configuration,
-            cwd,
-            cwd_filesystem,
-            filesystem,
-            exported_default_store: _,
-        } = self;
-        (
-            agent,
-            stores,
-            configuration,
-            cwd,
-            cwd_filesystem,
-            filesystem,
-        )
-    }
+    /// Whether the launch explicitly exported Claude's implicit default store.
+    /// `None` identifies bindings written before routing provenance existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_default_store: Option<bool>,
 }
 
 impl PartialEq for ExecutionBinding {
@@ -84,6 +51,26 @@ impl std::hash::Hash for ExecutionBinding {
 }
 
 impl ExecutionBinding {
+    fn identity(
+        &self,
+    ) -> (
+        &str,
+        &[PathBuf],
+        &[ExecutionLocation],
+        &std::path::Path,
+        &str,
+        &str,
+    ) {
+        (
+            &self.agent,
+            &self.stores,
+            &self.configuration,
+            &self.cwd,
+            &self.cwd_filesystem,
+            &self.filesystem,
+        )
+    }
+
     pub(crate) fn key<'a>(&'a self, sid: &'a str) -> ConversationKey<'a> {
         ConversationKey {
             session_id: sid,
@@ -124,6 +111,10 @@ impl ConversationBinding {
             )
     }
 
+    pub fn is_unattributed(&self) -> bool {
+        self.execution.is_none() && self.provenance == ConversationProvenance::Unknown
+    }
+
     pub(crate) fn excludes_capture(&self, sid: &str, source: Option<&ExecutionBinding>) -> bool {
         if self.session_id != sid {
             return false;
@@ -147,6 +138,181 @@ impl ConversationBinding {
             stores: &execution.stores,
             filesystem: &execution.filesystem,
         })
+    }
+}
+
+/// Attest the default-store route a launch observed onto a binding written
+/// before routing provenance existed (#4127).
+///
+/// The marker records what a worker was actually launched with, so only an
+/// observed launch may write it: a request never persists a guess about the
+/// configuration as it stands, and a marker already written is never
+/// overwritten. The observation must be a single-store host Claude launch
+/// carrying its own marker, and it must name the same store as the target, so
+/// a different agent, filesystem, or store attests nothing. Stores are compared
+/// canonically because two spellings of one directory are one store.
+///
+/// Nothing else about the binding moves — not the session id, the provenance,
+/// the transcript path, the store, the cwd — which is what keeps the
+/// conversation identity stable: `identity()` excludes the marker, so stamping
+/// it cannot reclassify the conversation it describes.
+pub(crate) fn attest_observed_default_store(
+    binding: &mut ConversationBinding,
+    observed: Option<&ExecutionBinding>,
+) -> bool {
+    let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host") else {
+        return false;
+    };
+    let Some(observed_store) = single_store(&observed.stores) else {
+        return false;
+    };
+    let Some(observed_marker) = observed.exported_default_store else {
+        return false;
+    };
+    if !binding.is_known() {
+        return false;
+    }
+    let Some(execution) = binding.execution.as_mut() else {
+        return false;
+    };
+    if execution.exported_default_store.is_some() {
+        return false;
+    }
+    if execution.agent != observed.agent || execution.filesystem != observed.filesystem {
+        return false;
+    }
+    let same_store = match single_store(&execution.stores) {
+        Some(target) => same_canonical_store(target, observed_store),
+        None => false,
+    };
+    if !same_store {
+        return false;
+    }
+    execution.exported_default_store = Some(observed_marker);
+    true
+}
+
+/// Whether a reserved (`Preallocated`) Claude id has its transcript in the
+/// binding's own store, which proves it names a resumable conversation.
+///
+/// The hook sidecar that otherwise confirms a reserved id survives neither a
+/// resume nor a `/tmp` wipe, so without this a session can stay `Preallocated`
+/// for good and be refused as a fork parent despite holding a complete
+/// transcript. Existence uses the same probe as the `--resume` arm.
+pub(super) fn transcript_confirms_reserved_claude_conversation(
+    binding: &ConversationBinding,
+) -> bool {
+    if binding.provenance != ConversationProvenance::Preallocated {
+        return false;
+    }
+    let Some(execution) = binding.execution.as_ref() else {
+        return false;
+    };
+    if execution.agent != "claude" || execution.filesystem != "host" {
+        return false;
+    }
+    let Some(store) = single_store(&execution.stores) else {
+        return false;
+    };
+    !crate::session::capture::claude_host_transcript_confirmed_absent(
+        &execution.cwd.to_string_lossy(),
+        &binding.session_id,
+        &[],
+        Some(store),
+    )
+}
+
+/// Confirms, from inside a live pane's sidecar poller, the reserved Claude id
+/// the row held when the poller started, for a pane whose sidecar never
+/// reports it.
+///
+/// The confirmation names the row's own id under its recorded execution, so it
+/// claims nothing new, and the sync path's ownership, exclusion and
+/// compare-and-set checks still decide it. The poller only re-sends an
+/// observation that changed, so a refused confirmation is not retried every
+/// tick.
+pub(super) struct ReservedClaudeConfirmation {
+    binding: ConversationBinding,
+    active: ActiveExecution,
+    superseded: std::cell::Cell<bool>,
+    confirmed: std::cell::OnceCell<crate::session::poller::SessionIdObservation>,
+}
+
+impl ReservedClaudeConfirmation {
+    pub(super) fn for_instance(instance: &Instance) -> Option<Self> {
+        if !matches!(instance.resume_intent, ResumeIntent::Default) {
+            return None;
+        }
+        let active = instance.active_execution.as_ref()?;
+        let binding = instance.agent_session_binding.as_ref().filter(|binding| {
+            instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
+                && binding.provenance == ConversationProvenance::Preallocated
+                && binding.execution.as_ref() == Some(&active.binding)
+        })?;
+        Some(Self {
+            binding: binding.clone(),
+            active: active.clone(),
+            superseded: std::cell::Cell::new(false),
+            confirmed: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// Passes the sidecar's fresh observation through, falling back to the
+    /// transcript only while the sidecar has named no other conversation, so a
+    /// `/clear` the sidecar reported is never reverted to the reserved id.
+    /// `published` reads the sidecar at any age: Claude only rewrites it on
+    /// session start and prompt submission, so a `/clear` followed by an idle
+    /// pane is older than the fresh read accepts.
+    pub(super) fn observe(
+        &self,
+        fresh: Option<crate::session::poller::SessionIdObservation>,
+        published: impl FnOnce() -> Option<crate::session::poller::SessionIdObservation>,
+    ) -> Option<crate::session::poller::SessionIdObservation> {
+        if let Some(observation) = fresh {
+            if observation.sid != self.binding.session_id {
+                self.superseded.set(true);
+            }
+            return Some(observation);
+        }
+        if !self.superseded.get()
+            && published().is_some_and(|observation| observation.sid != self.binding.session_id)
+        {
+            self.superseded.set(true);
+        }
+        if self.superseded.get() {
+            return None;
+        }
+        if let Some(confirmed) = self.confirmed.get() {
+            return Some(confirmed.clone());
+        }
+        if !transcript_confirms_reserved_claude_conversation(&self.binding) {
+            return None;
+        }
+        let execution = self.binding.execution.clone()?;
+        let mut observation = crate::session::poller::SessionIdObservation::instance_sidecar(
+            self.binding.session_id.clone(),
+            None,
+        );
+        observation.execution = Some(self.active.clone());
+        observation.scope_to(execution);
+        Some(self.confirmed.get_or_init(|| observation).clone())
+    }
+}
+
+fn single_store(stores: &[PathBuf]) -> Option<&std::path::Path> {
+    match stores {
+        [store] => Some(store.as_path()),
+        _ => None,
+    }
+}
+
+fn same_canonical_store(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (
+        crate::session::capture::canonicalize_allowing_missing_leaf(left),
+        crate::session::capture::canonicalize_allowing_missing_leaf(right),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -175,17 +341,21 @@ pub(crate) enum CaptureContext {
     },
     Pi {
         source: super::SessionSidecarSource,
+        /// Canonical, as the launch builds it: readers compare the published transcript path
+        /// against it, and a differently spelled root silently drops every observation.
         root: PathBuf,
     },
     Omp(super::OmpCaptureMetadata),
     Prime {
         plan: super::PrimeAgentCapturePlan,
-        sidecar: Option<super::SessionSidecarSource>,
+        runtime: Option<crate::process::prime::PrimeRuntime>,
     },
+    PrimeStatus(crate::process::prime::PrimeRuntime),
 }
 
 use super::{Instance, ResumeIntent};
 use crate::agents::{AgentDef, AGENTS};
+use crate::session::fork::ForkParentRef;
 use anyhow::{bail, Context, Result};
 
 #[cfg(test)]
@@ -218,10 +388,239 @@ pub(super) struct NativeExecution {
     pub(super) resolved_target_session_id: Option<String>,
     pub(super) pi_pinnable: bool,
     pub(super) opencode_preassign: bool,
+    pub(super) opencode_schema: Option<OpenCodeSessionSchema>,
+    /// A recorded store outranks the store a new session would use here, as
+    /// `(launch, new_session, source)`. The launch reports it once.
+    pub(super) store_override: Option<(PathBuf, PathBuf, &'static str)>,
 }
+
+impl NativeExecution {
+    pub(super) fn host_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .current_dir(&self.inputs.cwd)
+            .env_clear()
+            .envs(
+                self.inputs
+                    .raw_environment
+                    .iter()
+                    .map(|(key, value)| (key, value)),
+            )
+            .envs(&self.inputs.environment);
+        for (key, value) in &self.routing {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        command
+    }
+
+    pub(super) fn validate_opencode_session_target(&self, sid: &str) -> Result<()> {
+        let schema = self
+            .opencode_schema
+            .context("OpenCode active schema was not prepared")?;
+        let database = self
+            .binding
+            .stores
+            .first()
+            .context("OpenCode store is missing")?;
+        anyhow::ensure!(
+            self.binding.filesystem == "host",
+            "OpenCode routing requires a local database projection"
+        );
+        let connection = rusqlite::Connection::open_with_flags(
+            database.canonicalize()?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(100))?;
+        let (workspace, directory) = opencode_session_row(&connection, sid, schema)?
+            .with_context(|| format!("OpenCode target {sid} is absent from this build's active session table in OPENCODE_DB"))?;
+        anyhow::ensure!(
+            !workspace,
+            "OpenCode target may forward to another workspace; managed resume and fork are refused"
+        );
+        anyhow::ensure!(
+            std::path::Path::new(&directory).is_absolute()
+                && self
+                    .inputs
+                    .canonical_path(std::path::Path::new(&directory))?
+                    == self.inputs.cwd,
+            "OpenCode target routes to a different working directory"
+        );
+        Ok(())
+    }
+
+    fn opencode_session_schema(&self) -> Result<OpenCodeSessionSchema> {
+        let probe = || -> Result<OpenCodeSessionSchema> {
+            let env_file;
+            let mut command = if let Some(container) = &self.inputs.container {
+                let environment = self
+                    .inputs
+                    .docker_env
+                    .as_ref()
+                    .context("OpenCode container environment is unavailable")?;
+                env_file = crate::session::environment::container_env_file(
+                    environment
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .chain(self.routing.iter().filter_map(|(key, value)| {
+                            value.as_deref().map(|value| (key.as_str(), value))
+                        })),
+                )?;
+                let mut script = String::new();
+                for (key, value) in &self.routing {
+                    if value.is_none() {
+                        script.push_str(&format!(
+                            "unset {}; ",
+                            crate::session::environment::shell_escape_script_word(key)
+                        ));
+                    }
+                }
+                script.push_str(&format!(
+                    "exec {} --version",
+                    crate::session::environment::shell_escape_script_word(
+                        self.program
+                            .to_str()
+                            .context("OpenCode program is not UTF-8")?
+                    )
+                ));
+                container.runtime.exec_with_env_file(
+                    &container.id,
+                    self.inputs
+                        .cwd
+                        .to_str()
+                        .context("OpenCode cwd is not UTF-8")?,
+                    &["/bin/sh".into(), "-c".into(), script],
+                    env_file.path(),
+                )
+            } else {
+                let mut command = self.host_command();
+                command.arg("--version");
+                command
+            };
+            command.stdin(std::process::Stdio::null());
+            let output = crate::session::capture::run_with_timeout_limit(
+                command,
+                std::time::Duration::from_secs(5),
+                "OpenCode version probe",
+                4096,
+            )?;
+            let output = std::str::from_utf8(&output).context("OpenCode version is not UTF-8")?;
+            OpenCodeSessionSchema::from_version_output(output).with_context(|| {
+                format!(
+                    "OpenCode version/build is not source-attested: {:?}",
+                    output.trim()
+                )
+            })
+        };
+        probe().map_err(|error| error.context(UnattestedOpenCodeSchema))
+    }
+}
+pub(super) struct AgentLaunchContext<'a> {
+    generation: std::cell::OnceCell<crate::agents::AgentGeneration>,
+    agent: Option<&'a crate::agents::AgentDef>,
+    pub(super) host_command: Option<&'a std::process::Command>,
+}
+
+impl<'a> AgentLaunchContext<'a> {
+    pub(super) fn host(
+        agent: Option<&'a crate::agents::AgentDef>,
+        host_command: Option<&'a std::process::Command>,
+    ) -> Self {
+        Self {
+            generation: std::cell::OnceCell::new(),
+            agent,
+            host_command,
+        }
+    }
+
+    pub(super) fn resolved(generation: crate::agents::AgentGeneration) -> Self {
+        Self {
+            generation: std::cell::OnceCell::from(generation),
+            agent: None,
+            host_command: None,
+        }
+    }
+
+    pub(super) fn generation(&self) -> crate::agents::AgentGeneration {
+        *self.generation.get_or_init(|| {
+            self.agent
+                .map_or(crate::agents::AgentGeneration::Current, |agent| {
+                    if !agent.spans_agent_generations {
+                        crate::agents::AgentGeneration::Current
+                    } else {
+                        self.host_command
+                            .map_or(crate::agents::AgentGeneration::Unknown, |command| {
+                                crate::agents::agent_generation_for(agent, command)
+                            })
+                    }
+                })
+        })
+    }
+}
+
+const OPENCODE_NATIVE_ENV_KEYS: &[&str] = &[
+    "OPENCODE_DB",
+    "OPENCODE_DISABLE_CHANNEL_DB",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_WORKSPACE_ID",
+];
+
+fn host_launch_environment_from(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    entries: &[String],
+    opencode_inheritance: Option<bool>,
+) -> (
+    std::collections::HashMap<String, String>,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
+    use std::ffi::{OsStr, OsString};
+    let mut environment = std::collections::HashMap::new();
+    let mut raw_environment = Vec::new();
+    for (key, value) in vars {
+        if let Some(passthrough) = opencode_inheritance {
+            let live = crate::process::LIVE_PANE_ENV_KEYS
+                .iter()
+                .any(|live| key == OsStr::new(live));
+            let required = crate::session::environment::HOST_BASE_ENV_KEYS
+                .iter()
+                .chain(OPENCODE_NATIVE_ENV_KEYS)
+                .any(|required| key == OsStr::new(required));
+            if live
+                || !(required
+                    || crate::session::environment::host_env_key_inherited(&key, passthrough))
+            {
+                continue;
+            }
+        }
+        match (key.into_string(), value.into_string()) {
+            (Ok(key), Ok(value)) => {
+                environment.insert(key, value);
+            }
+            (key, value) => raw_environment.push((
+                key.map(OsString::from).unwrap_or_else(|key| key),
+                value.map(OsString::from).unwrap_or_else(|value| value),
+            )),
+        }
+    }
+    for (key, value) in crate::session::environment::resolve_host_environment_pairs(entries) {
+        raw_environment.retain(|(raw_key, _)| raw_key != OsStr::new(&key));
+        environment.insert(key, value);
+    }
+    (environment, raw_environment)
+}
+
 pub(super) struct NativeLaunchInputs {
     pub(super) launch_id: String,
     pub(super) environment: std::collections::HashMap<String, String>,
+    pub(super) raw_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub(super) cwd: PathBuf,
     pub(super) profile: String,
     pub(super) container: Option<crate::containers::ContainerExecutionSnapshot>,
@@ -230,6 +629,15 @@ pub(super) struct NativeLaunchInputs {
     pub(super) identity_extension: Option<(String, String)>,
 }
 impl NativeLaunchInputs {
+    /// Whether the pane runs `program` as the binary AoE's own PATH resolves `binary` to, which
+    /// is what a host `--help` probe of `binary` describes.
+    pub(super) fn runs_host_path_binary(&self, binary: &str, program: &std::path::Path) -> bool {
+        self.container.is_none()
+            && !self.pane_env.iter().any(|entry| matches!(entry, crate::tmux::PaneEnvMutation::Set { key, .. } | crate::tmux::PaneEnvMutation::Unset { key } if key == "PATH"))
+            && self.environment.get("PATH") == std::env::var("PATH").ok().as_ref()
+            && which::which(binary).ok().as_deref() == Some(program)
+    }
+
     fn read_native_file(&self, path: &std::path::Path) -> Result<Option<Vec<u8>>> {
         let native = self.canonical_path(path)?;
         let location = self.physical_location(&native);
@@ -754,11 +1162,10 @@ impl NativeLaunchInputs {
             }
         }
         if let Some(bytes) = self.read_native_file(&root.join("config.yaml"))? {
-            let mut config: serde_yaml::Value =
-                serde_yaml::from_slice(&bytes).context("Hermes config.yaml cannot be resolved")?;
-            config
-                .apply_merge()
-                .context("Hermes YAML merges cannot be resolved")?;
+            let mut options = crate::yaml::options();
+            options.merge_keys = serde_saphyr::MergeKeyPolicy::Merge;
+            let config: serde_json::Value = serde_saphyr::from_slice_with_options(&bytes, options)
+                .context("Hermes config.yaml cannot be resolved")?;
             if let Some(terminal) = config.get("terminal") {
                 if let Some(backend) = terminal.get("backend") {
                     anyhow::ensure!(
@@ -773,14 +1180,11 @@ impl NativeLaunchInputs {
                     )?;
                 }
             }
-            if let Some(secrets) = config
-                .get("secrets")
-                .and_then(serde_yaml::Value::as_mapping)
-            {
+            if let Some(secrets) = config.get("secrets").and_then(serde_json::Value::as_object) {
                 anyhow::ensure!(
                     !secrets.values().any(|value| value
                         .get("enabled")
-                        .and_then(serde_yaml::Value::as_bool)
+                        .and_then(serde_json::Value::as_bool)
                         == Some(true)),
                     "Hermes external secret sources can redirect the declared namespace"
                 );
@@ -945,7 +1349,7 @@ pub(super) fn hook_session_observation(
     }
     let mut observation = crate::session::poller::SessionIdObservation::instance_sidecar(sid, None);
     observation.execution = Some(active.clone());
-    observation.source = Some(active.binding.clone());
+    observation.scope_to(active.binding.clone());
     Some(observation)
 }
 
@@ -1010,17 +1414,6 @@ impl Instance {
                     .context("invalid identity publisher environment")?;
                 environment.env.push((key.to_owned(), value.to_owned()));
             }
-            let root_only = matches!(
-                agent
-                    .and_then(|agent| agent.session_support.as_ref())
-                    .and_then(|support| support.capture.as_ref())
-                    .and_then(|capture| capture.backend.identity_publisher()),
-                Some(crate::agents::SessionIdentityPublisher::Extension { root_only: true })
-            );
-            environment.env.push((
-                "AOE_SESSION_ROOT_ONLY".into(),
-                if root_only { "1" } else { "0" }.into(),
-            ));
         }
         environment.docker_args = format!(
             "--env-file {}",
@@ -1064,6 +1457,7 @@ impl Instance {
             Ok(NativeLaunchInputs {
                 launch_id,
                 environment,
+                raw_environment: Vec::new(),
                 cwd,
                 container: Some(container),
                 docker_env: Some(docker_env),
@@ -1073,7 +1467,11 @@ impl Instance {
             })
         } else {
             let entries = self.resolved_host_environment_from(config.environment.clone());
-            let mut environment = crate::session::capture::host_launcher_environment(&entries);
+            let (mut environment, raw_environment) = host_launch_environment_from(
+                std::env::vars_os(),
+                &entries,
+                (agent.name == "opencode").then_some(config.session.inherit_host_environment),
+            );
             environment.insert(crate::hooks::SESSION_SOURCE_ENV.into(), launch_id.clone());
             if let Some((_, values)) = &identity_extension {
                 for entry in shell_words::split(values)? {
@@ -1090,6 +1488,7 @@ impl Instance {
             Ok(NativeLaunchInputs {
                 launch_id,
                 environment,
+                raw_environment,
                 cwd: crate::session::capture::canonicalize_or_raw(&self.project_path),
                 container: None,
                 docker_env: None,
@@ -1101,17 +1500,172 @@ impl Instance {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenCodeSessionSchema {
+    Session,
+    SessionV2,
+}
+
+impl OpenCodeSessionSchema {
+    // Only source-verified releases/builds qualify; CLI generation is not a schema discriminator.
+    fn from_version_output(output: &str) -> Option<Self> {
+        let version = output.trim();
+        let version = version.strip_prefix("opencode v").unwrap_or(version);
+        if version == "2.0.24+31bdd8e" {
+            return Some(Self::SessionV2);
+        }
+        let mut parts = version.split('.');
+        let mut number = || {
+            let part = parts.next()?;
+            if part.is_empty()
+                || (part.len() > 1 && part.starts_with('0'))
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            part.parse::<u16>().ok()
+        };
+        let version = (number()?, number()?, number()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        match version {
+            (1, 16, 0 | 2) | (1, 17, 0..=20) | (1, 18, 0..=35) => Some(Self::Session),
+            (2, 0, 0..=26) => Some(Self::SessionV2),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("OpenCode native session schema cannot be attested; explicit managed resume and fork are refused")]
+pub(super) struct UnattestedOpenCodeSchema;
+
+fn opencode_session_row(
+    connection: &rusqlite::Connection,
+    sid: &str,
+    schema: OpenCodeSessionSchema,
+) -> Result<Option<(bool, String)>> {
+    use rusqlite::OptionalExtension as _;
+    let sql = match schema {
+        OpenCodeSessionSchema::Session => "SELECT workspace_id IS NOT NULL, directory FROM session WHERE id = ?1 AND length(CAST(directory AS BLOB)) <= 65536",
+        OpenCodeSessionSchema::SessionV2 => "SELECT workspace_id IS NOT NULL, directory FROM session_v2 WHERE id = ?1 AND length(CAST(directory AS BLOB)) <= 65536",
+    };
+    connection
+        .query_row(sql, [sid], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .context("OpenCode store rejected its active session schema or routing row")
+}
+
 impl Instance {
-    pub(crate) fn fork_parent_binding(&self) -> Option<&ConversationBinding> {
+    /// Snapshot the actual host executable and its effective environment.
+    pub(super) fn host_agent_command(
+        &self,
+        agent: &crate::agents::AgentDef,
+        execution: Option<&NativeExecution>,
+    ) -> Option<std::process::Command> {
+        if self.is_sandboxed() {
+            return None;
+        }
+        match execution {
+            Some(execution) => Some(execution.host_command()),
+            None => {
+                if !self.launch_invokes_resolved_agent_directly(agent)
+                    && !self
+                        .execution_agent()
+                        .is_ok_and(|actual| actual.name == agent.name)
+                {
+                    return None;
+                }
+                let command = self.get_tool_command();
+                let extra = if self.command.is_empty() {
+                    crate::session::config::quote_model_value_in_args(&self.extra_args)
+                } else {
+                    self.extra_args.clone()
+                };
+                if Self::contains_active_shell_syntax(command)
+                    || Self::contains_active_shell_syntax(&extra)
+                {
+                    return None;
+                }
+                let parsed = super::launch_command::parse_launch_command(command)?;
+                let program = parsed.words.first()?;
+                let config = crate::session::config::profile_config::resolve_config_or_warn(
+                    &self.effective_profile(),
+                );
+                let entries = self.resolved_host_environment_from(config.environment);
+                let (environment, raw_environment) = host_launch_environment_from(
+                    std::env::vars_os(),
+                    &entries,
+                    (agent.name == "opencode").then_some(config.session.inherit_host_environment),
+                );
+                let path = environment
+                    .get("PATH")
+                    .map(std::ffi::OsStr::new)
+                    .or_else(|| {
+                        raw_environment.iter().find_map(|(key, value)| {
+                            (key == std::ffi::OsStr::new("PATH")).then_some(value.as_os_str())
+                        })
+                    });
+                match which::which_in(program, path, &self.project_path) {
+                    Ok(program) => {
+                        let mut command = std::process::Command::new(program);
+                        command
+                            .current_dir(&self.project_path)
+                            .env_clear()
+                            .envs(raw_environment)
+                            .envs(environment);
+                        Some(command)
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "session.store",
+                            agent = %agent.name,
+                            error = %error,
+                            program,
+                            "host launch executable cannot be resolved");
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+impl Instance {
+    /// The conversation an explicit fork would carry, with the evidence for it:
+    /// `Bound` when a binding qualifies the recorded id, `Unattributed` when a
+    /// migration left the binding without an execution, `Recorded` when the id
+    /// stands alone, so an unqualified parent reaches `terminal_fork_seed` and
+    /// is refused as such rather than as a session with no conversation, and
+    /// `Unlaunched` for a fork whose launch has not happened. The row's own
+    /// native agent is resolved to decide a fork's capability, so a wrapper
+    /// whose identity cannot be resolved fails instead of forking.
+    pub(crate) fn fork_parent_ref(&self) -> Result<Option<ForkParentRef<'_>>> {
         let (sid, binding) = match &self.resume_intent {
-            ResumeIntent::Fork { .. } => return None,
+            ResumeIntent::Fork { .. } => return Ok(Some(ForkParentRef::Unlaunched)),
             ResumeIntent::Use(sid) => (Some(sid), self.resume_binding.as_ref()),
             _ => (
                 self.agent_session_id.as_ref(),
                 self.agent_session_binding.as_ref(),
             ),
         };
-        binding.filter(|binding| Some(&binding.session_id) == sid && binding.is_known())
+        let Some(sid) = sid else {
+            return Ok(None);
+        };
+        match binding {
+            Some(binding) if binding.session_id == *sid && binding.is_unattributed() => {
+                // The row's own agent decides the fork capability; the store comes
+                // from the context the child's launch resolves.
+                Ok(Some(ForkParentRef::Unattributed {
+                    binding,
+                    agent: self.execution_agent()?.name,
+                }))
+            }
+            Some(binding) if binding.session_id == *sid => Ok(Some(ForkParentRef::Bound(binding))),
+            // A binding naming a different conversation is an inconsistency,
+            // not a recorded id awaiting proof.
+            Some(_) => Ok(None),
+            None => Ok(Some(ForkParentRef::Recorded(sid))),
+        }
     }
 
     pub(super) fn execution_agent(&self) -> Result<&'static AgentDef> {
@@ -1212,6 +1766,7 @@ impl Instance {
             "native program must have an absolute UTF-8 path"
         );
         let mut prime = None;
+        let mut prime_runtime = None;
         let value = |key: &str| inputs.environment.get(key).cloned();
         let home = value("HOME")
             .filter(|home| !home.is_empty())
@@ -1224,11 +1779,17 @@ impl Instance {
                 inputs.cwd.join(path)
             })
         };
-        let declared = config
+        // A container routes to an isolated store, so the declaration does not
+        // select its root and is filtered out below. It still names a store
+        // otherwise, though, and the default-store route rule reads the
+        // declaration whether or not a container is in play.
+        let declared_store = config
             .session
             .agent_config_dir_for(&self.tool, &home)
-            .filter(|_| inputs.container.is_none())
             .map(absolute);
+        let declared = declared_store
+            .clone()
+            .filter(|_| inputs.container.is_none());
         let config_home = absolute(
             value("XDG_CONFIG_HOME")
                 .filter(|value| !value.is_empty())
@@ -1244,17 +1805,14 @@ impl Instance {
         let mut routing = Vec::new();
         let mut case_insensitive_routing: &'static [&'static str] = &[];
         let mut configuration = Vec::new();
+        let mut exported_default_store = None;
         let mut pi_root = None;
         let mut pi_transcript_path = None;
         let mut namespace_arguments = Vec::new();
-        let mut exported_default_store = false;
+        let mut store_override = None;
         let mut roots = match agent.name {
             "claude" => {
-                // The recorded binding names the store this conversation
-                // actually lives in, whether it was asserted with `--store`
-                // or captured by a validated launch; assertions must survive
-                // the qualified publication that relabels them Observed.
-                let recorded = (inputs.container.is_none())
+                let recorded_execution = (inputs.container.is_none())
                     .then(|| {
                         target
                             .and_then(|(_, binding, _)| binding)
@@ -1263,33 +1821,64 @@ impl Instance {
                             .filter(|execution| !execution.stores.is_empty())
                     })
                     .flatten();
-                let exported = value("CLAUDE_CONFIG_DIR")
-                    .filter(|value| !value.is_empty())
-                    .map(|value| absolute(PathBuf::from(value)));
-                // `~/.claude` spelled out selects nothing beyond Claude's own default.
-                let selected = declared
+                let recorded = recorded_execution.and_then(|execution| execution.stores.first().cloned());
+                // The same root is exported here and recorded on the binding
+                // below, and the binding canonicalizes it either way: resolve
+                // it now so the routed value and the stored one name one path,
+                // as the sibling namespaces already do. A new session takes
+                // that chain without the recorded store, and the difference
+                // between the two is a diagnostic, never what decides.
+                let ambient_raw = value("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty());
+                let declared_spelling = absolute(declared
                     .clone()
-                    .filter(|declared| *declared != crate::git::template::lexical_normalize(&home.join(".claude")));
-                // Only an implicit default store leaves `CLAUDE_CONFIG_DIR` unset (#4119). A
-                // recorded store stays explicit when its launch exported it or a selector names it.
-                let explicit = match recorded {
-                    Some(execution) => {
-                        execution.exported_default_store
-                            || [&exported, &selected].into_iter().flatten().any(|dir| {
-                                inputs.canonical_path(dir).ok().as_ref() == Some(&execution.stores[0])
-                            })
-                    }
-                    None => selected.is_some() || exported.is_some(),
-                };
-                let root = absolute(recorded
-                    .map(|execution| execution.stores[0].clone())
-                    .or_else(|| declared.clone())
-                    .or(exported)
+                    .or_else(|| ambient_raw.clone().map(PathBuf::from))
                     .unwrap_or_else(|| home.join(".claude")));
-                let pinned = root.to_str().context("native store is not UTF-8")?.to_owned();
+                let resolved = inputs.canonical_path(&declared_spelling);
+                let root = match recorded.as_ref() {
+                    Some(recorded) => {
+                        let root = inputs.canonical_path(&absolute(recorded.clone()))?;
+                        // A selector that cannot be resolved still differs
+                        // from where this launch runs, and that is the one
+                        // case a user can act on, so report the spelling they
+                        // wrote rather than dropping the line.
+                        let new_session = resolved
+                            .as_ref()
+                            .ok()
+                            .cloned()
+                            .unwrap_or_else(|| declared_spelling.clone());
+                        let source = if declared.is_some() {
+                            "agent_config_dir"
+                        } else if ambient_raw.is_some() {
+                            "environment"
+                        } else {
+                            "default"
+                        };
+                        store_override =
+                            (root != new_session).then_some((root.clone(), new_session, source));
+                        root
+                    }
+                    None => resolved
+                        .context("the configured Claude store cannot be resolved")?,
+                };
                 let default = crate::session::capture::is_default_claude_store(&root, &home);
+                let explicit = recorded_execution
+                    .and_then(|execution| execution.exported_default_store)
+                    .unwrap_or_else(|| {
+                        let ambient = value("CLAUDE_CONFIG_DIR")
+                            .filter(|value| !value.is_empty())
+                            .and_then(|value| {
+                                inputs.canonical_path(&absolute(PathBuf::from(value))).ok()
+                            });
+                        crate::session::capture::is_explicit_claude_store_route(
+                            &root,
+                            &home,
+                            declared_store.as_deref(),
+                            ambient.as_deref(),
+                        )
+                    });
                 let export = inputs.container.is_some() || explicit || !default;
-                exported_default_store = export && default && inputs.container.is_none();
+                exported_default_store = Some(export && default);
+                let pinned = root.to_str().context("native store is not UTF-8")?.to_owned();
                 routing.push(("CLAUDE_CONFIG_DIR".into(), export.then_some(pinned)));
                 vec![root]
             }
@@ -1336,11 +1925,13 @@ impl Instance {
                     configuration.push(file);
                 }
                 let auth_file = root.join("auth.json");
-                let bytes = inputs.read_native_file(&auth_file)?.context("Codex login may select cloud-managed requirements; a local API-key authentication contract is required")?;
+                let Some(bytes) = inputs.read_native_file(&auth_file)? else {
+                    bail!("Codex has no auth.json in its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex); sign in with an OpenAI API key and re-run");
+                };
                 let auth: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
                 anyhow::ensure!(["tokens", "agent_identity", "personal_access_token"].iter().all(|key| auth.get(*key).is_none_or(serde_json::Value::is_null))
                     && auth.get("auth_mode").is_none_or(|mode| mode.is_null() || mode.as_str() == Some("apikey"))
-                    && auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str).is_some_and(|key| !key.trim().is_empty()), "Codex authentication may select cloud-managed requirements; its namespace is unproven");
+                    && auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str).is_some_and(|key| !key.trim().is_empty()), "Codex is not authenticated with a local OpenAI API key; set OPENAI_API_KEY in the auth.json of its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex) and re-run");
                 configuration.push(auth_file);
                 let sqlite = inputs.canonical_path(&sqlite)?;
                 routing.push(("CODEX_HOME".into(), Some(root.to_str().context("Codex home is not UTF-8")?.into())));
@@ -1361,30 +1952,11 @@ impl Instance {
                     if path.is_absolute() { path } else { data.join(path) }
                 } else {
                     anyhow::ensure!(matches!(value("OPENCODE_DISABLE_CHANNEL_DB").as_deref(), Some("1" | "true")),
-                        "OpenCode build channel does not prove its database filename; configure OPENCODE_DB with the path reported by opencode db path");
+                        "OpenCode build channel does not prove its database filename; configure OPENCODE_DB with the path reported by opencode debug paths");
                     data.join("opencode.db")
                 };
                 let database = inputs.canonical_path(&database)?;
                 anyhow::ensure!(value("OPENCODE_WORKSPACE_ID").is_none_or(|value| value.is_empty()), "managed OpenCode does not support workspace routing");
-                if let Some((sid, _, _)) = target {
-                    let location = inputs.physical_location(&database);
-                    anyhow::ensure!(location.filesystem == "host", "OpenCode routing requires a local database projection");
-                    let connection = rusqlite::Connection::open_with_flags(location.path.canonicalize()?,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-                    connection.busy_timeout(std::time::Duration::from_millis(100))?;
-                    let (workspace, directory): (bool, String) = connection.query_row(
-                        "SELECT workspace_id IS NOT NULL, directory FROM session WHERE id = ?1 AND length(CAST(directory AS BLOB)) <= 65536", [sid], |row| Ok((row.get(0)?, row.get(1)?)))
-                        .context("OpenCode target or its native routing schema is unavailable")?;
-                    anyhow::ensure!(!workspace, "OpenCode target may forward to another workspace; managed resume and fork are refused");
-                    for (offset, byte) in directory.bytes().enumerate() {
-                        if byte == b'%' {
-                            anyhow::ensure!(directory.as_bytes().get(offset + 1..offset + 3).is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit)), "OpenCode working directory has invalid URI encoding");
-                        }
-                    }
-                    let directory = percent_encoding::percent_decode_str(&directory).decode_utf8().context("OpenCode working directory is not UTF-8")?;
-                    anyhow::ensure!(std::path::Path::new(directory.as_ref()).is_absolute()
-                        && inputs.canonical_path(std::path::Path::new(directory.as_ref()))? == inputs.cwd, "OpenCode target routes to a different working directory");
-                }
                 routing.push(("OPENCODE_DB".into(), Some(database.to_str().context("OpenCode database path is not UTF-8")?.into())));
                 if let Some(path) = value("OPENCODE_CONFIG").filter(|value| !value.is_empty()).map(PathBuf::from).map(absolute) {
                     routing.push(("OPENCODE_CONFIG".into(), Some(path.to_str().context("OpenCode config path is not UTF-8")?.into())));
@@ -1461,12 +2033,23 @@ impl Instance {
                 let root = inputs.canonical_path(&root)?;
                 routing.push(("PRIME_AGENT_CODING_AGENT_DIR".into(), Some(root.to_str().context("Prime store is not UTF-8")?.into())));
                 let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home)?;
-                configuration.push(root);
+                configuration.push(root.clone());
                 namespace_arguments.extend([
                     "--cwd".into(), plan.container_cwd.clone(),
                     "--session-dir".into(), plan.container_session_dir.to_str().context("Prime session directory is not UTF-8")?.into(),
                 ]);
                 let stores = vec![plan.container_session_dir.clone()];
+
+                if direct_capture {
+                    let container = inputs.container.as_ref().map(|snapshot| crate::process::prime::PrimeContainer {
+                        transport: snapshot.runtime.clone(),
+                        id: snapshot.id.clone(),
+                        cwd: PathBuf::from(&plan.container_cwd),
+                    });
+                    let runtime = crate::process::prime::PrimeRuntime::new(program.clone(), root.clone(), container)?;
+                    namespace_arguments.extend(["--daemon-socket".into(), runtime.socket().to_string_lossy().into_owned()]);
+                    prime_runtime = Some(runtime);
+                }
                 prime = Some(plan);
                 stores
             }
@@ -1693,28 +2276,27 @@ impl Instance {
             inputs.cwd.clone()
         };
         let cwd = inputs.physical_location(&cwd);
-        let capture = if matches!(
-            agent
-                .session_support
-                .as_ref()
-                .and_then(|support| support.capture.as_ref())
-                .map(|capture| capture.backend),
-            Some(
-                crate::agents::SessionCaptureBackend::Claude
-                    | crate::agents::SessionCaptureBackend::HookSidecar
-            )
-        ) {
+        let capture = if agent
+            .session_support
+            .as_ref()
+            .and_then(|support| support.capture.as_ref())
+            .is_some_and(|capture| {
+                capture.reads_hook_sidecar(if inputs.container.is_some() {
+                    capture.sandbox
+                } else {
+                    capture.host
+                })
+            }) {
             inputs.hook_capture_context(&self.id)?
-        } else if let Some(plan) = prime
-            .take()
-            .filter(|_| direct_capture && inputs.container.is_some())
-        {
-            let sidecar = inputs.identity_extension.as_ref().map(|_| {
-                super::SessionSidecarSource::SandboxDir(
-                    plan.store.join("aoe-session").join(&self.id),
-                )
-            });
-            Some(CaptureContext::Prime { plan, sidecar })
+        } else if let Some(plan) = prime.take().filter(|_| direct_capture) {
+            if inputs.container.is_some() {
+                Some(CaptureContext::Prime {
+                    plan,
+                    runtime: prime_runtime,
+                })
+            } else {
+                prime_runtime.map(CaptureContext::PrimeStatus)
+            }
         } else if let Some(root) = pi_root {
             if let Some(path) = inputs
                 .environment
@@ -1763,16 +2345,14 @@ impl Instance {
         } else {
             None
         };
-        let pi_pinnable = agent.name == "pi" && inputs.container.is_none()
-            && !inputs.pane_env.iter().any(|entry| matches!(entry, crate::tmux::PaneEnvMutation::Set { key, .. } | crate::tmux::PaneEnvMutation::Unset { key } if key == "PATH"))
-            && inputs.environment.get("PATH") == std::env::var("PATH").ok().as_ref()
-            && which::which("pi").ok().as_deref() == Some(program.as_path())
+        let pi_pinnable = agent.name == "pi"
+            && inputs.runs_host_path_binary("pi", &program)
             && crate::agents::pi_supports_session_id_flag();
         let opencode_preassign = agent.name == "opencode"
             && inputs.container.is_none()
             && config.session.opencode_preassign_session_id
             && direct_capture;
-        Ok(NativeExecution {
+        let mut execution = NativeExecution {
             agent,
             binding: ExecutionBinding {
                 agent: agent.name.into(),
@@ -1795,7 +2375,16 @@ impl Instance {
             resolved_target_session_id,
             pi_pinnable,
             opencode_preassign,
-        })
+            opencode_schema: None,
+            store_override,
+        };
+        if agent.name == "opencode" {
+            if let Some((sid, _, _)) = target {
+                execution.opencode_schema = Some(execution.opencode_session_schema()?);
+                execution.validate_opencode_session_target(sid)?;
+            }
+        }
+        Ok(execution)
     }
 
     pub(crate) fn conversation_target(&self) -> Option<(&str, Option<&ConversationBinding>, bool)> {
@@ -1869,10 +2458,9 @@ impl Instance {
         );
         let binding = binding.filter(|binding| binding.session_id == sid)
             .context("conversation provenance is unknown; use aoe session set-session-id with an explicitly configured execution identity and store before resuming or forking")?;
-        anyhow::ensure!(binding.is_known() || (!explicit && binding.provenance == ConversationProvenance::Preallocated),
+        anyhow::ensure!(binding.is_known() || binding.is_unattributed() || (!explicit && binding.provenance == ConversationProvenance::Preallocated),
             "conversation has not been observed or explicitly asserted; a preallocated ID is not a forkable conversation");
-        // Default may try a known ID after an external context move; only a qualified
-        // observation can rebind its historical execution identity. Explicit operations stay strict.
+        // Default may adopt a known ID after a context move when agent and filesystem agree.
         anyhow::ensure!(
             binding
                 .execution
@@ -1988,21 +2576,20 @@ pub(super) fn validate_managed_arguments(
                 &["--yolo", "--dangerously-skip-permissions", "--verbose"],
             ),
             "prime-agent" => (
+                super::prime_capture::PRIME_VALUE_OPTIONS,
                 &[
-                    "--model",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                    "--cwd",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
+                    "--offline",
                     "--verbose",
+                    "--print",
+                    "-p",
+                    "--autonomous",
+                    "--no-skills",
+                    "-ns",
+                    "--no-prompt-templates",
+                    "-np",
+                    "--no-themes",
+                    "--no-context-files",
+                    "-nc",
                 ],
             ),
             _ => (
@@ -2025,10 +2612,8 @@ pub(super) fn validate_managed_arguments(
         };
         if values.contains(&key) {
             anyhow::ensure!(
-                agent.name != "prime-agent"
-                    || !matches!(key, "--cwd" | "--session-dir")
-                    || inline.is_none(),
-                "Prime namespace options require a separate value"
+                agent.name != "prime-agent" || inline.is_none(),
+                "Prime options require a separate value"
             );
             let value = if let Some(value) = inline {
                 value
@@ -2038,6 +2623,24 @@ pub(super) fn validate_managed_arguments(
                     .get(index)
                     .context("managed command option is missing its value")?
             };
+            if agent.name == "prime-agent" {
+                let option_text = matches!(key, "--system-prompt" | "--append-system-prompt");
+                let dash_text = matches!(key, "--goal" | "--autonomous-gate");
+                anyhow::ensure!(
+                    value != "--"
+                        && (option_text
+                            || if dash_text {
+                                !value.starts_with("--")
+                            } else {
+                                !value.starts_with('-')
+                            }),
+                    "Prime option {key} is missing its value"
+                );
+                anyhow::ensure!(
+                    key != "--mode" || matches!(value, "text" | "json"),
+                    "Prime terminal mode is not supported for a managed conversation"
+                );
+            }
             if key == "--session-dir" {
                 anyhow::ensure!(
                     matches!(agent.name, "pi" | "omp" | "prime-agent"),
@@ -2128,6 +2731,7 @@ impl Instance {
         &self,
         command: String,
         execution: Option<&super::execution::NativeExecution>,
+        launch_context: &AgentLaunchContext<'_>,
     ) -> Result<String> {
         let Some(execution) = execution else {
             return Ok(command);
@@ -2138,6 +2742,16 @@ impl Instance {
             .to_str()
             .context("native executable path is not UTF-8")?
             .to_owned();
+        // A shared service may have opened a different database.
+        if execution.agent.name == "opencode" {
+            match launch_context.generation() {
+                crate::agents::AgentGeneration::Current => words.push("--standalone".into()),
+                crate::agents::AgentGeneration::Legacy => {},
+                crate::agents::AgentGeneration::Unknown => anyhow::bail!(
+                    "OpenCode --help did not establish a generation; the selected native database cannot be guaranteed, so the launch was refused"
+                ),
+            }
+        }
         Ok(shell_words::join(words))
     }
 }
@@ -2202,16 +2816,32 @@ impl Instance {
         })
     }
 
+    /// A sidecar observation that named no transcript may refresh the SID without
+    /// erasing the path already published for that same conversation.
+    pub(super) fn observed_pi_session_path(
+        &self,
+        observation: &crate::session::poller::SessionIdObservation,
+    ) -> Option<String> {
+        observation.pi_session_path.clone().or_else(|| {
+            let id_only_sidecar = observation.source().is_none()
+                && matches!(
+                    &observation.guard,
+                    crate::session::poller::SessionIdGuard::InstanceSidecar { transcript: None }
+                )
+                && self.agent_session_id.as_deref() == Some(observation.sid.as_str());
+            id_only_sidecar
+                .then(|| self.pi_session_path.clone())
+                .flatten()
+        })
+    }
+
     pub(crate) fn apply_conversation_observation(
         &mut self,
         observation: &crate::session::poller::SessionIdObservation,
     ) {
         let binding = self.observed_binding(observation);
-        self.set_agent_conversation(
-            Some(observation.sid.clone()),
-            binding,
-            observation.pi_session_path.clone(),
-        );
+        let pi_session_path = self.observed_pi_session_path(observation);
+        self.set_agent_conversation(Some(observation.sid.clone()), binding, pi_session_path);
     }
 
     pub(crate) fn asserted_resume_binding(
@@ -2234,6 +2864,7 @@ impl Instance {
         .unwrap_or_else(|| {
             self.resolve_native_execution(None)
                 .map(|execution| execution.binding)
+                .context("aoe session set-session-id cannot resolve the native execution identity for this context")
         })?;
         anyhow::ensure!(
             crate::agents::get_agent(&execution.agent)
@@ -2287,12 +2918,13 @@ impl Instance {
             *primary = crate::session::capture::canonicalize_or_raw(
                 store.to_str().context("store path must be UTF-8")?,
             );
-            // A store named other than `~/.claude` is exported even when it aliases the default.
-            let home = super::hooks::host_home(&self.resolved_host_environment())
+            let selected_home = super::hooks::host_home(&self.resolved_host_environment())
                 .context("native HOME is unavailable")?;
-            execution.exported_default_store = crate::git::template::lexical_normalize(store)
-                != crate::git::template::lexical_normalize(&home.join(".claude"))
-                && crate::session::capture::is_default_claude_store(primary, &home);
+            execution.exported_default_store = Some(
+                crate::git::template::lexical_normalize(store)
+                    != crate::git::template::lexical_normalize(&selected_home.join(".claude"))
+                    && crate::session::capture::is_default_claude_store(primary, &selected_home),
+            );
         }
         Ok(ConversationBinding {
             session_id: sid.into(),
@@ -2303,14 +2935,22 @@ impl Instance {
     }
 
     pub(crate) fn adopt_conversation_state(&mut self, state: ConversationState) {
-        if self.active_execution != state.active {
-            self.stop_poller();
-            self.session_id_poller = None;
-        }
+        self.settle_poller_for(state.active.as_ref());
         self.set_agent_conversation(state.session_id, state.binding, state.pi_session_path);
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
+    }
+
+    /// Take on the execution `src` launched, settling the session-id poller with it.
+    ///
+    /// A poller is only usable by a row holding the execution it was installed for: the drain
+    /// erases an observation that names another execution, and a launch-scoped one reads the
+    /// other launch's file. A poller for another execution is stopped here; the repair walk
+    /// installs one for this pane once the relaunch that stamped it says the pane is new.
+    pub(crate) fn adopt_active_execution(&mut self, src: &Self) {
+        self.settle_poller_for(src.active_execution.as_ref());
+        self.active_execution = src.active_execution.clone();
     }
 
     pub(super) fn capture_store_dir(&self) -> Option<PathBuf> {
@@ -2337,6 +2977,364 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn opencode_host_snapshot_enforces_selection_and_explicit_override_precedence() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt;
+        let vars = [
+            ("HOME", "/review/home"),
+            ("PATH", "/review/bin"),
+            ("XDG_DATA_HOME", "/review/data"),
+            ("DISPLAY", ":17"),
+            ("OPENCODE_DB", "/review/store.db"),
+            ("OPENCODE_CONFIG_CONTENT", "{}"),
+            ("OPENCODE_WORKSPACE_ID", "unsupported-workspace"),
+            ("REVIEW_UNLISTED", "ambient"),
+            ("REVIEW_OVERRIDE", "ambient"),
+            ("AOE_REVIEW_INTERNAL", "fixture"),
+            ("AGENT_OF_EMPIRES_REVIEW_INTERNAL", "fixture"),
+            ("TERM", "parent-term"),
+            ("TMUX", "parent-tmux"),
+            ("TMUX_PANE", "%parent"),
+        ];
+        let entries = vec![
+            "REVIEW_OVERRIDE=explicit".into(),
+            "REVIEW_DECLARED=explicit".into(),
+            "REVIEW_RAW_OVERRIDE=explicit".into(),
+        ];
+        for inherit in [false, true] {
+            let mut captured = vars
+                .iter()
+                .map(|(key, value)| (OsString::from(*key), OsString::from(*value)))
+                .collect::<Vec<_>>();
+            captured.extend([
+                (
+                    OsString::from("REVIEW_RAW_VALUE"),
+                    OsStr::from_bytes(b"\xff").to_owned(),
+                ),
+                (
+                    OsStr::from_bytes(b"REVIEW.RAW_\xff").to_owned(),
+                    OsString::from("fixture"),
+                ),
+                (
+                    OsStr::from_bytes(b"AOE_REVIEW_\xff").to_owned(),
+                    OsString::from("fixture"),
+                ),
+                (
+                    OsString::from("REVIEW_RAW_OVERRIDE"),
+                    OsStr::from_bytes(b"\xfe").to_owned(),
+                ),
+            ]);
+            let (environment, raw) =
+                host_launch_environment_from(captured, &entries, Some(inherit));
+            for (key, value) in &vars[..7] {
+                assert_eq!(
+                    environment.get(*key).map(String::as_str),
+                    Some(*value),
+                    "{inherit}:{key}"
+                );
+            }
+            assert_eq!(
+                environment.get("REVIEW_UNLISTED").map(String::as_str),
+                inherit.then_some("ambient")
+            );
+            assert_eq!(
+                environment.get("REVIEW_OVERRIDE").map(String::as_str),
+                Some("explicit")
+            );
+            assert_eq!(
+                environment.get("REVIEW_DECLARED").map(String::as_str),
+                Some("explicit")
+            );
+            assert_eq!(
+                environment.get("REVIEW_RAW_OVERRIDE").map(String::as_str),
+                Some("explicit")
+            );
+            for key in [
+                "AOE_REVIEW_INTERNAL",
+                "AGENT_OF_EMPIRES_REVIEW_INTERNAL",
+                "TERM",
+                "TMUX",
+                "TMUX_PANE",
+            ] {
+                assert!(!environment.contains_key(key), "{inherit}:{key}");
+            }
+            assert_eq!(
+                raw.iter()
+                    .find(|(key, _)| key == "REVIEW_RAW_VALUE")
+                    .map(|(_, value)| value.as_bytes()),
+                inherit.then_some(b"\xff".as_slice())
+            );
+            assert_eq!(
+                raw.iter()
+                    .any(|(key, _)| key == OsStr::from_bytes(b"REVIEW.RAW_\xff")),
+                inherit
+            );
+            assert!(!raw
+                .iter()
+                .any(|(key, _)| key.as_bytes().starts_with(b"AOE_")));
+            assert!(!raw.iter().any(|(key, _)| key == "REVIEW_RAW_OVERRIDE"));
+        }
+        let (other_agent, _) = host_launch_environment_from(
+            vars.map(|(key, value)| (key.into(), value.into())),
+            &[],
+            None,
+        );
+        assert_eq!(
+            other_agent.get("REVIEW_UNLISTED").map(String::as_str),
+            Some("ambient")
+        );
+        assert_eq!(
+            other_agent.get("AOE_REVIEW_INTERNAL").map(String::as_str),
+            Some("fixture")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_routing_consumes_the_physical_store_and_compares_native_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        // Native launch inputs require canonical paths.
+        let root = temp.path().canonicalize().unwrap();
+        let host = root.join("host");
+        let native = root.join("native");
+        for directory in [&host, &native] {
+            std::fs::create_dir_all(directory.join("checkout")).unwrap();
+        }
+        let transport = root.join("transport");
+        std::fs::write(&transport, "#!/bin/sh\n[ \"$1\" = exec ] && [ \"$2\" = -w ] && [ \"$3\" = / ] && [ \"$4\" = fixture-id ] || exit 2\nshift 4\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&transport, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database = host.join("opencode.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("CREATE TABLE session (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL)").unwrap();
+        for (sid, workspace, directory) in [
+            (
+                "native",
+                None,
+                native.join("checkout").display().to_string(),
+            ),
+            (
+                "physical",
+                None,
+                host.join("checkout").display().to_string(),
+            ),
+            ("relative", None, ".".into()),
+            (
+                "workspace",
+                Some("remote"),
+                native.join("checkout").display().to_string(),
+            ),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO session VALUES (?1, ?2, ?3)",
+                    rusqlite::params![sid, workspace, directory],
+                )
+                .unwrap();
+        }
+        let inputs = NativeLaunchInputs {
+            launch_id: "review".into(),
+            environment: std::collections::HashMap::new(),
+            raw_environment: Vec::new(),
+            cwd: native.join("checkout"),
+            profile: "default".into(),
+            container: Some(crate::containers::ContainerExecutionSnapshot {
+                runtime: crate::containers::RuntimeExecutionSnapshot {
+                    kind: crate::session::ContainerRuntimeName::Docker,
+                    program: transport,
+                    cwd: root,
+                    endpoint: String::new(),
+                    local_mounts: true,
+                    routing: Vec::new(),
+                    global_arguments: Vec::new(),
+                },
+                name: "fixture".into(),
+                id: "fixture-id".into(),
+                mounts: vec![crate::containers::VolumeMount {
+                    host_path: host.display().to_string(),
+                    container_path: native.display().to_string(),
+                    read_only: false,
+                }],
+                shadow_mounts: Vec::new(),
+            }),
+            docker_env: None,
+            pane_env: Vec::new(),
+            identity_extension: None,
+        };
+        let store = inputs.physical_location(&native.join("opencode.db"));
+        let cwd = inputs.physical_location(&inputs.cwd);
+        let mut execution = NativeExecution {
+            agent: crate::agents::get_agent("opencode").unwrap(),
+            binding: ExecutionBinding {
+                agent: "opencode".into(),
+                stores: vec![store.path],
+                filesystem: store.filesystem,
+                cwd: cwd.path,
+                cwd_filesystem: cwd.filesystem,
+                configuration: Vec::new(),
+                exported_default_store: None,
+            },
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs,
+            program: PathBuf::from("opencode"),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: Some(OpenCodeSessionSchema::Session),
+            store_override: None,
+        };
+        execution
+            .validate_opencode_session_target("native")
+            .unwrap();
+        for (sid, reason) in [
+            ("physical", "working directory"),
+            ("relative", "working directory"),
+            ("workspace", "workspace"),
+        ] {
+            let error = execution
+                .validate_opencode_session_target(sid)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{sid}: {error}");
+        }
+        execution
+            .inputs
+            .container
+            .as_mut()
+            .unwrap()
+            .runtime
+            .local_mounts = false;
+        let remote_store = execution
+            .inputs
+            .physical_location(&native.join("opencode.db"));
+        execution.binding.stores = vec![remote_store.path];
+        execution.binding.filesystem = remote_store.filesystem;
+        let error = execution
+            .validate_opencode_session_target("native")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("local database projection"), "{error}");
+    }
+
+    #[test]
+    fn opencode_build_identity_refuses_unattested_versions_and_aliases() {
+        use OpenCodeSessionSchema::{Session, SessionV2};
+        for (version, expected) in [
+            ("1.16.0\n", Some(Session)),
+            ("1.16.2", Some(Session)),
+            ("1.17.20", Some(Session)),
+            ("1.18.35", Some(Session)),
+            ("opencode v2.0.0\n", Some(SessionV2)),
+            ("opencode v2.0.26", Some(SessionV2)),
+            ("opencode v2.0.24+31bdd8e", Some(SessionV2)),
+            ("1.16.1", None),
+            ("1.17.21", None),
+            ("1.18.36", None),
+            ("2.0.27", None),
+            ("2.1.0", None),
+            ("2.0.24+unknown", None),
+            ("2.0.24-preview", None),
+            ("0.0.0-v2-20261008", None),
+            ("local", None),
+            ("02.0.24", None),
+            ("2.00.24", None),
+            ("2.0.024", None),
+            ("2.0.24 extra", None),
+            ("2.0.24\n2.0.24", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                OpenCodeSessionSchema::from_version_output(version),
+                expected,
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_routing_reads_only_the_attested_active_schema() {
+        use OpenCodeSessionSchema::{Session, SessionV2};
+        let store = rusqlite::Connection::open_in_memory().unwrap();
+        store.execute_batch("CREATE TABLE session (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL);
+            INSERT INTO session VALUES ('shared', NULL, '/legacy/100%');
+            INSERT INTO session_v2 VALUES ('shared', 'remote', '/current');
+            INSERT INTO session VALUES ('legacy-only', NULL, '/legacy');
+            INSERT INTO session_v2 VALUES ('current-only', NULL, '/current');").unwrap();
+        for (schema, sid, expected) in [
+            (Session, "shared", Some((false, "/legacy/100%".into()))),
+            (SessionV2, "shared", Some((true, "/current".into()))),
+            (Session, "current-only", None),
+            (SessionV2, "legacy-only", None),
+            (Session, "absent", None),
+            (SessionV2, "absent", None),
+        ] {
+            assert_eq!(
+                opencode_session_row(&store, sid, schema).unwrap(),
+                expected,
+                "{schema:?}:{sid}"
+            );
+        }
+        store.execute_batch("DROP TABLE session_v2").unwrap();
+        assert!(
+            opencode_session_row(&store, "legacy-only", SessionV2).is_err(),
+            "a missing active table must not select the surviving inactive one"
+        );
+    }
+
+    #[test]
+    fn prime_native_options_preserve_managed_namespace_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut instance = Instance::new("prime options", temp.path().to_str().unwrap());
+        instance.tool = "prime-agent".into();
+        let agent = crate::agents::get_agent("prime-agent").unwrap();
+        for args in [
+            "--thinking high",
+            "--provider openai",
+            "--autonomous",
+            "--no-context-files",
+            "--model example --api-key isolated --models example,other",
+            "--goal '-finish the task' --autonomous-gate '-check it'",
+            "--skill local --prompt-template local --theme local",
+            "--append-system-prompt '--resume' --system-prompt '--mode'",
+            "--mode json --no-skills --no-prompt-templates --no-themes",
+        ] {
+            instance.extra_args = format!("{args} --session-dir managed");
+            assert_eq!(
+                instance.managed_user_argv(agent).unwrap(),
+                Some("managed".into()),
+                "{args}"
+            );
+        }
+        for args in [
+            "--thinking",
+            "--thinking=high",
+            "--model --resume victim",
+            "--provider --session-dir elsewhere",
+            "--goal --session-dir",
+            "--resume victim",
+            "--continue",
+            "--fork victim",
+            "--daemon-socket /tmp/other",
+            "--no-session",
+            "--mode acp",
+            "--mode daemon",
+            "--yolo",
+            "-m example",
+        ] {
+            instance.extra_args = args.into();
+            assert!(instance.managed_user_argv(agent).is_err(), "{args}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn execution_identity_canonicalizes_symlinks_only_on_the_host_filesystem() {
         let temp = tempfile::tempdir().unwrap();
         let real = temp.path().join("real");
@@ -2356,17 +3354,19 @@ mod tests {
             cwd: root.join("cwd"),
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
-            exported_default_store: false,
+            exported_default_store: None,
         };
         let host = binding(&real);
         let host_alias = binding(&alias);
         assert!(Instance::execution_identity_matches(&host, &host_alias));
-        // Store routing does not change which conversation a binding names.
-        let exported = ExecutionBinding {
-            exported_default_store: true,
-            ..host_alias.clone()
-        };
-        assert!(Instance::execution_identity_matches(&host, &exported));
+        // Identity is the whole location, not its last component: two distinct
+        // directories that happen to share a leaf name are different contexts.
+        let twin = temp.path().join("twin");
+        std::fs::create_dir_all(twin.join("store")).unwrap();
+        assert!(
+            !Instance::execution_identity_matches(&host, &binding(&twin)),
+            "a same-named directory elsewhere is a different execution context"
+        );
 
         let mut runtime_cwd = host.clone();
         runtime_cwd.cwd_filesystem = "runtime:docker:test".into();
@@ -2396,6 +3396,296 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn legacy_binding_routing_marker_is_optional_and_not_identity() {
+        use std::hash::{Hash, Hasher};
+
+        let legacy: ExecutionBinding = serde_json::from_value(serde_json::json!({
+            "agent": "claude",
+            "stores": ["/tmp/claude"],
+            "cwd": "/tmp",
+            "cwd_filesystem": "host",
+            "filesystem": "host"
+        }))
+        .unwrap();
+        assert_eq!(legacy.exported_default_store, None);
+        let mut exported = legacy.clone();
+        exported.exported_default_store = Some(true);
+        assert_eq!(legacy, exported);
+        // The predicate handoff, validation and carry compare on is its own
+        // thing: it ignores the routing marker, so a legacy row and its
+        // attested counterpart stay the same execution.
+        assert!(Instance::execution_identity_matches(&legacy, &exported));
+
+        let digest = |binding: &ExecutionBinding| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            binding.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(digest(&legacy), digest(&exported));
+    }
+
+    /// #4127: a binding written before routing provenance existed adopts the
+    /// route a launch attested, and nothing else about it moves.
+    #[cfg(unix)]
+    #[test]
+    fn attest_observed_default_store_stamps_only_the_attested_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("claude");
+        std::fs::create_dir_all(&store).unwrap();
+        let observed = ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec![store.clone()],
+            configuration: Vec::new(),
+            cwd: temp.path().to_path_buf(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: Some(true),
+        };
+        let legacy = |agent: &str, filesystem: &str, store: PathBuf| ConversationBinding {
+            session_id: "sid-1".into(),
+            execution: Some(ExecutionBinding {
+                agent: agent.into(),
+                stores: vec![store],
+                configuration: Vec::new(),
+                cwd: temp.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: filesystem.into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(temp.path().join("transcript.jsonl")),
+        };
+        let marker = |binding: &ConversationBinding| {
+            binding
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.exported_default_store)
+        };
+        let without_marker = |binding: &ConversationBinding| {
+            let mut execution = binding.execution.clone().unwrap();
+            execution.exported_default_store = None;
+            (
+                binding.session_id.clone(),
+                binding.provenance.clone(),
+                binding.transcript_path.clone(),
+                execution,
+            )
+        };
+
+        // Two spellings of one store are one store, so the marker is written.
+        let mut binding = legacy("claude", "host", temp.path().join("claude/"));
+        let before = binding.clone();
+        assert!(attest_observed_default_store(&mut binding, Some(&observed)));
+        assert_eq!(marker(&binding), Some(true));
+        assert_eq!(without_marker(&binding), without_marker(&before));
+        assert_eq!(binding, before, "the marker is not part of the identity");
+
+        // Idempotent, and a marker already attested is never overwritten.
+        assert!(!attest_observed_default_store(
+            &mut binding,
+            Some(&observed)
+        ));
+        let mut attested = binding.clone();
+        attested.execution.as_mut().unwrap().exported_default_store = Some(false);
+        let downgrade = ExecutionBinding {
+            exported_default_store: Some(false),
+            ..observed.clone()
+        };
+        assert!(!attest_observed_default_store(
+            &mut attested,
+            Some(&downgrade)
+        ));
+        assert_eq!(marker(&attested), Some(false));
+
+        let other_store = temp.path().join("other");
+        let refusals = [
+            ("codex", "host", store.clone(), observed.clone()),
+            (
+                "claude",
+                "container:session",
+                store.clone(),
+                observed.clone(),
+            ),
+            ("claude", "host", other_store, observed.clone()),
+            (
+                "claude",
+                "host",
+                store.clone(),
+                ExecutionBinding {
+                    stores: vec![store.clone(), temp.path().join("second")],
+                    ..observed.clone()
+                },
+            ),
+            (
+                "claude",
+                "host",
+                store.clone(),
+                ExecutionBinding {
+                    exported_default_store: None,
+                    ..observed.clone()
+                },
+            ),
+        ];
+        for (agent, filesystem, store, observed) in refusals {
+            let mut binding = legacy(agent, filesystem, store);
+            assert!(
+                !attest_observed_default_store(&mut binding, Some(&observed)),
+                "agent={agent} filesystem={filesystem} stores={:?}",
+                observed.stores
+            );
+            assert_eq!(marker(&binding), None);
+        }
+
+        // A binding no observation qualified, and an observation nobody
+        // reported, attest nothing.
+        let mut unknown = legacy("claude", "host", store.clone());
+        unknown.provenance = ConversationProvenance::Unknown;
+        assert!(!attest_observed_default_store(
+            &mut unknown,
+            Some(&observed)
+        ));
+        let mut binding = legacy("claude", "host", store);
+        assert!(!attest_observed_default_store(&mut binding, None));
+        assert_eq!(marker(&binding), None);
+    }
+
+    /// Only a reserved host Claude id whose transcript is in its own store is
+    /// confirmed; an id nothing reserved still needs explicit qualification.
+    #[test]
+    fn preallocated_claude_binding_is_confirmed_by_its_transcript() {
+        let store = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path().to_string_lossy().to_string();
+        let present = "11111111-2222-3333-4444-555555555555";
+        let absent = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let project_dir = store.path().join("projects").join(
+            crate::session::capture::encode_claude_project_path(
+                &crate::session::capture::canonicalize_or_raw(&cwd).to_string_lossy(),
+            ),
+        );
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join(format!("{present}.jsonl")), "data\n").unwrap();
+
+        use ConversationProvenance::{Preallocated, Unknown};
+        let second = store.path().join("second");
+        // (sid, agent, filesystem, provenance, extra store, confirmed)
+        for (sid, agent, filesystem, provenance, extra, confirmed) in [
+            (present, "claude", "host", Preallocated, None, true),
+            (absent, "claude", "host", Preallocated, None, false),
+            // A container store is not on this filesystem.
+            (
+                present,
+                "claude",
+                "container:session",
+                Preallocated,
+                None,
+                false,
+            ),
+            (present, "codex", "host", Preallocated, None, false),
+            (present, "claude", "host", Unknown, None, false),
+            (
+                present,
+                "claude",
+                "host",
+                Preallocated,
+                Some(&second),
+                false,
+            ),
+        ] {
+            let binding = ConversationBinding {
+                session_id: sid.into(),
+                execution: Some(ExecutionBinding {
+                    agent: agent.into(),
+                    stores: std::iter::once(store.path().to_path_buf())
+                        .chain(extra.cloned())
+                        .collect(),
+                    configuration: Vec::new(),
+                    cwd: cwd.clone().into(),
+                    cwd_filesystem: "host".into(),
+                    filesystem: filesystem.into(),
+                    exported_default_store: None,
+                }),
+                provenance: provenance.clone(),
+                transcript_path: None,
+            };
+            assert_eq!(
+                transcript_confirms_reserved_claude_conversation(&binding),
+                confirmed,
+                "sid={sid} agent={agent} filesystem={filesystem} provenance={provenance:?} extra={extra:?}"
+            );
+        }
+    }
+
+    /// The transcript fallback confirms the reserved id only while the sidecar,
+    /// fresh or stale, names no other conversation, and once it does the
+    /// fallback stays off, so a `/clear` is never reverted.
+    #[test]
+    fn reserved_claude_confirmation_defers_to_any_other_published_id() {
+        let root = tempfile::tempdir().unwrap();
+        let reserved = "019342ab-1234-7def-8901-abcdef012345";
+        let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mut inst = super::super::test_helpers::reserved_claude_instance(root.path(), reserved);
+        // The recorded routing marker is not part of execution identity, so only
+        // scoping to the recorded copy keeps it.
+        inst.agent_session_binding
+            .as_mut()
+            .and_then(|binding| binding.execution.as_mut())
+            .unwrap()
+            .exported_default_store = Some(true);
+        let sidecar = |sid: &str| {
+            Some(crate::session::poller::SessionIdObservation::instance_sidecar(sid.into(), None))
+        };
+        let confirmation = ReservedClaudeConfirmation::for_instance(&inst).unwrap();
+        assert_eq!(
+            confirmation.observe(None, || None),
+            None,
+            "no transcript yet"
+        );
+        super::super::test_helpers::write_reserved_claude_transcript(&inst, reserved);
+
+        // (fresh sidecar, any-age sidecar, confirms the reserved id)
+        for (fresh, published, confirms) in [
+            (None, None, true),
+            (None, Some(reserved), true),
+            (None, Some(other), false),
+        ] {
+            let confirmation = ReservedClaudeConfirmation::for_instance(&inst).unwrap();
+            let observed =
+                confirmation.observe(fresh.and_then(sidecar), || published.and_then(sidecar));
+            assert_eq!(
+                observed
+                    .as_ref()
+                    .map(|observation| observation.sid.as_str()),
+                confirms.then_some(reserved),
+                "fresh={fresh:?} published={published:?}"
+            );
+            if confirms {
+                let binding = observed.unwrap().conversation_binding().unwrap();
+                assert!(binding.is_known());
+                assert_eq!(
+                    binding.execution,
+                    inst.active_execution.as_ref().map(|a| a.binding.clone())
+                );
+                assert_eq!(
+                    binding.execution.unwrap().exported_default_store,
+                    Some(true)
+                );
+            }
+        }
+
+        let confirmation = ReservedClaudeConfirmation::for_instance(&inst).unwrap();
+        assert_eq!(
+            confirmation.observe(sidecar(other), || None),
+            sidecar(other)
+        );
+        assert_eq!(
+            confirmation.observe(None, || None),
+            None,
+            "latched after a /clear"
+        );
+    }
+
     fn hermes_fixture() -> (tempfile::TempDir, NativeLaunchInputs, rusqlite::Connection) {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
@@ -2405,6 +3695,7 @@ mod tests {
                 "HOME".into(),
                 cwd.display().to_string(),
             )]),
+            raw_environment: Vec::new(),
             cwd,
             profile: "default".into(),
             container: None,
@@ -2542,6 +3833,7 @@ mod tests {
         let inputs = NativeLaunchInputs {
             launch_id: uuid::Uuid::new_v4().to_string(),
             environment: Default::default(),
+            raw_environment: Vec::new(),
             cwd: root.path().to_path_buf(),
             profile: "default".into(),
             container: None,
@@ -2572,5 +3864,127 @@ mod tests {
                 "{name} must refuse a valued verbosity override"
             );
         }
+    }
+
+    /// A recorded id must reach `terminal_fork_seed` whatever evidence stands
+    /// behind it: a binding a migration left unattributed forks on the row's
+    /// own agent, while a binding a degraded launch dropped is still refused as
+    /// unqualified, because nothing proves what it names.
+    #[test]
+    #[serial_test::serial]
+    fn fork_parent_ref_keeps_a_recorded_but_unqualified_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let mut instance = Instance::new("parent", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.agent_session_id = Some("legacy-uuid".into());
+
+        instance.agent_session_binding = Some(ConversationBinding::unknown("legacy-uuid"));
+        assert!(matches!(
+            crate::session::fork::terminal_fork_seed(
+                instance.fork_parent_ref().unwrap(),
+                "child-uuid".into()
+            ),
+            Ok(crate::session::ForkSeed::Terminal { .. })
+        ));
+
+        instance.agent_session_binding = None;
+        assert_eq!(
+            crate::session::fork::terminal_fork_seed(
+                instance.fork_parent_ref().unwrap(),
+                "child-uuid".into()
+            ),
+            Err(crate::session::ForkDenied::UnqualifiedParent {
+                preallocated: false,
+                recorded: "legacy-uuid".into(),
+            })
+        );
+    }
+
+    /// A row whose own fork intent has not launched holds the parent's
+    /// conversation, not one of its own, so it is refused as the fork it is.
+    #[test]
+    fn fork_parent_ref_reports_a_child_whose_fork_has_not_launched() {
+        let mut instance = Instance::new("child", "/tmp");
+        instance.agent_session_id = Some("parent-uuid".into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: "parent-uuid".into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/store".into()],
+                configuration: Vec::new(),
+                cwd: "/work".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        instance.resume_intent = ResumeIntent::Fork {
+            from: "parent-uuid".into(),
+        };
+
+        assert_eq!(
+            crate::session::fork::terminal_fork_seed(
+                instance.fork_parent_ref().unwrap(),
+                "child-uuid".into()
+            ),
+            Err(crate::session::ForkDenied::UnlaunchedFork)
+        );
+    }
+
+    /// The exported `CLAUDE_CONFIG_DIR` and the store recorded on the binding
+    /// must name one identity: a symlinked declaration would otherwise route
+    /// the agent through the alias while persisting the resolved path.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn claude_store_route_and_binding_share_one_canonical_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _config_dir = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let real = temp.path().join("real-store");
+        let alias = temp.path().join("alias-store");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let profile = "claude-store-route-identity";
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[session.agent_config_dir]\nclaude = {:?}\n",
+                alias.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(profile);
+        let mut inst = Instance::new("claude-route-identity", temp.path().to_str().unwrap());
+        inst.source_profile = profile.into();
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Structured;
+
+        let native = inst.resolve_native_execution(None).unwrap();
+
+        let resolved = real.canonicalize().unwrap();
+        assert_eq!(native.binding.stores, vec![resolved.clone()]);
+        let routed = native
+            .routing
+            .iter()
+            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+            .map(|(_, value)| value.as_deref());
+        assert_eq!(routed, Some(resolved.to_str()));
     }
 }

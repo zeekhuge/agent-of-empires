@@ -85,7 +85,7 @@ mod tests {
     /// The wire contract (#2805): a typo in `sessionId` or the `_meta` opt-in
     /// silently degrades a racing steer to `startedNewTurn`, with no error.
     #[test]
-    fn steer_request_carries_the_prompt_required_opt_in() {
+    fn steer_wire_forms() {
         let req = SteerRequest::new(
             SessionId::new("sess-1"),
             vec![ContentBlock::Text(TextContent::new("also check the tests"))],
@@ -94,39 +94,38 @@ mod tests {
         assert_eq!(wire["sessionId"], "sess-1");
         assert_eq!(wire["_meta"]["steering"]["idleBehavior"], "promptRequired");
         assert_eq!(wire["prompt"][0]["text"], "also check the tests");
-    }
 
-    /// An outcome this build has never seen must land on `Unknown`, which
-    /// reads as "consumed, do not resend", never on a success arm.
-    #[test]
-    fn steer_outcome_maps_every_wire_form() {
-        for (value, expected) in [
-            (
-                serde_json::json!({"outcome": "injected"}),
-                SteerOutcome::Injected,
-            ),
-            (
-                serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
-                SteerOutcome::PromptRequired,
-            ),
-            (
-                serde_json::json!({"outcome": "startedNewTurn"}),
-                SteerOutcome::StartedNewTurn,
-            ),
-            // Forward-compat and malformed shapes both fall to Unknown.
-            (
-                serde_json::json!({"outcome": "teleported"}),
-                SteerOutcome::Unknown,
-            ),
-            (serde_json::json!({"outcome": 7}), SteerOutcome::Unknown),
-            (serde_json::json!({}), SteerOutcome::Unknown),
-            (serde_json::json!(null), SteerOutcome::Unknown),
-        ] {
-            assert_eq!(SteerOutcome::from_response(&value), expected, "{value}");
+        // An outcome this build has never seen must land on `Unknown`, which
+        // reads as "consumed, do not resend", never on a success arm.
+        {
+            for (value, expected) in [
+                (
+                    serde_json::json!({"outcome": "injected"}),
+                    SteerOutcome::Injected,
+                ),
+                (
+                    serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
+                    SteerOutcome::PromptRequired,
+                ),
+                (
+                    serde_json::json!({"outcome": "startedNewTurn"}),
+                    SteerOutcome::StartedNewTurn,
+                ),
+                // Forward-compat and malformed shapes both fall to Unknown.
+                (
+                    serde_json::json!({"outcome": "teleported"}),
+                    SteerOutcome::Unknown,
+                ),
+                (serde_json::json!({"outcome": 7}), SteerOutcome::Unknown),
+                (serde_json::json!({}), SteerOutcome::Unknown),
+                (serde_json::json!(null), SteerOutcome::Unknown),
+            ] {
+                assert_eq!(SteerOutcome::from_response(&value), expected, "{value}");
+            }
         }
     }
 
-    /// Emits the `/compact` start marker then goes silent, as
+    /// Opens a typed `/compact` compaction then goes silent, as
     /// claude-agent-acp does while summarizing. It answers
     /// `_session/steering` with a normal success, so a daemon that DID steer
     /// would look like it worked; the test proves nothing was sent.
@@ -153,7 +152,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"injected"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Compacting..."}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"compaction_update","compactionId":"c-1","status":"in_progress"}}}\n'
       while [ -d "__DIR__" ] && [ ! -f "$CAPTURE.prompt-release" ]; do sleep 0.01; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;

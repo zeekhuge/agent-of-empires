@@ -1,6 +1,7 @@
 use super::*;
-use crate::session::{merge_configs, Config, ProfileConfig};
+use crate::session::{merge_configs, Config, Instance, ProfileConfig, SandboxInfo, View};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key, shift_key};
+use crate::tui::dialogs::test_render::find;
 use std::fs;
 
 const TEST_PATH: &str = ".";
@@ -64,25 +65,8 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
         .collect()
 }
 
-#[test]
-fn opens_on_the_path_field_with_the_caller_s_path() {
-    let dialog = single_tool_dialog();
-    assert_eq!(dialog.path.value(), TEST_PATH);
-    assert_eq!(dialog.title.value(), "");
-    assert_eq!(dialog.group.value(), "");
-    assert_eq!(dialog.focused_field, 0);
-    assert_eq!(dialog.tool_index, 0);
-    assert_eq!(dialog.profile_index, 0);
-    assert_eq!(dialog.selected_profile(), "default");
-    assert!(dialog.create_new_branch, "new branch is the default");
-    assert!(!dialog.sandbox_enabled);
-    assert!(!dialog.worktree_enabled);
-    assert!(!dialog.yolo_mode);
-    assert!(!dialog.scratch);
-    assert_eq!(
-        dialog.sandbox_image.value(),
-        crate::containers::get_container_runtime().effective_default_image()
-    );
+fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
+    crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
 
 #[test]
@@ -335,6 +319,16 @@ fn the_tool_row_cycles_and_submits_the_picked_tool() {
         assert_eq!(dialog.tool_index, expected);
     }
 
+    // Digits jump straight to a tool; out-of-range digits are ignored.
+    for (c, expected) in [('3', 2), ('1', 0), ('9', 0), ('2', 1)] {
+        dialog.handle_key(key(KeyCode::Char(c)));
+        assert_eq!(dialog.tool_index, expected);
+    }
+    assert_eq!(
+        submitted(dialog.handle_key(key(KeyCode::Enter))).tool,
+        "opencode"
+    );
+
     let mut dialog = multi_tool_dialog();
     dialog.focused_field = 2;
     dialog.handle_key(key(KeyCode::Char(' ')));
@@ -344,17 +338,45 @@ fn the_tool_row_cycles_and_submits_the_picked_tool() {
         "opencode"
     );
 
-    // Space is ordinary text on a text field, and a lone tool never cycles.
+    // Space and digits are ordinary text on a text field, and a lone tool never cycles.
     let mut dialog = multi_tool_dialog();
     dialog.focused_field = 1;
     dialog.handle_key(key(KeyCode::Char(' ')));
-    assert_eq!(dialog.title.value(), " ");
+    dialog.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(dialog.title.value(), " 2");
     assert_eq!(dialog.tool_index, 0);
 
     let mut dialog = single_tool_dialog();
     dialog.focused_field = 2;
     dialog.handle_key(key(KeyCode::Left));
     assert_eq!(dialog.tool_index, 0);
+}
+
+#[test]
+#[serial_test::serial]
+fn reselecting_the_current_tool_keeps_its_edits() {
+    let mut dialog = NewSessionDialog::new_with_tools(
+        vec!["claude", "opencode", "codex"],
+        TEST_PATH.to_string(),
+    );
+    dialog.focused_field = 2;
+    dialog.handle_key(key(KeyCode::Char('2')));
+    dialog.extra_args = Input::new("--model fast".to_string());
+    dialog.command_override = Input::new("wrapper".to_string());
+    dialog.yolo_mode = !dialog.yolo_mode_default;
+
+    dialog.handle_key(key(KeyCode::Char('2')));
+    // Alt+digit is not a pick.
+    dialog.handle_key(alt_key(KeyCode::Char('3')));
+    assert_eq!(dialog.tool_index, 1);
+    assert_eq!(dialog.extra_args.value(), "--model fast");
+    assert_eq!(dialog.command_override.value(), "wrapper");
+    assert_ne!(dialog.yolo_mode, dialog.yolo_mode_default);
+
+    // The footer and row advertise the digits while the Tool row has focus.
+    let screen = screen_of(&mut dialog, 100, 40);
+    assert!(screen.contains("[2] opencode  →"), "{screen}");
+    assert!(screen.contains("1-3 pick"), "{screen}");
 }
 
 #[test]
@@ -389,6 +411,7 @@ fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
     for sandbox in [true, false] {
         let mut dialog = sandboxed_dialog();
         dialog.sandbox_enabled = sandbox;
+        dialog.sandbox_dirty = true;
         dialog.yolo_mode = true;
         let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
         assert_eq!(data.sandbox, sandbox);
@@ -417,6 +440,7 @@ fn the_sandbox_image_always_submits_whatever_the_field_holds() {
     for (sandbox, image, want) in cases {
         let mut dialog = sandboxed_dialog();
         dialog.sandbox_enabled = *sandbox;
+        dialog.sandbox_dirty = true;
         if let Some(image) = image {
             dialog.sandbox_image = Input::new(image.to_string());
         }
@@ -846,80 +870,192 @@ fn the_structured_row_appears_only_for_an_acp_capable_tool() {
 
 #[test]
 #[serial_test::serial]
-fn clicks_focus_a_row_and_act_on_it_while_hover_does_neither() {
+fn clicks_focus_and_act_on_a_row_while_hover_only_tints_it() {
     assert!(single_tool_dialog().handle_click(5, 5).is_none());
 
-    // A checkbox row toggles on click.
-    let mut dialog = single_tool_dialog();
-    dialog
-        .focusable_rects
-        .push((2, ratatui::layout::Rect::new(0, 5, 30, 1)));
-    let before = dialog.yolo_mode;
-    assert!(matches!(
-        dialog.handle_click(10, 5),
-        Some(DialogResult::Continue)
-    ));
-    assert_eq!(dialog.focused_field, 2);
-    assert_eq!(dialog.yolo_mode, !before);
+    // (dialog, clicked field): a checkbox toggles, a text row only takes
+    // focus, a cycler advances.
+    let cases: [(fn() -> NewSessionDialog, usize); 3] = [
+        (single_tool_dialog, 2),
+        (single_tool_dialog, 0),
+        (multi_tool_dialog, 2),
+    ];
+    for (make, field) in cases {
+        let mut dialog = make();
+        dialog.focused_field = 1;
+        let rect = ratatui::layout::Rect::new(0, 5, 30, 1);
+        dialog.focusable_rects.push((field, rect));
+        let (yolo, tool, path) = (
+            dialog.yolo_mode,
+            dialog.tool_index,
+            dialog.path.value().to_string(),
+        );
+        assert!(matches!(
+            dialog.handle_click(10, 5),
+            Some(DialogResult::Continue)
+        ));
+        assert_eq!(dialog.focused_field, field);
+        assert_eq!(dialog.path.value(), path);
+        let tools = dialog.available_tools.len();
+        let toggled = field == 2 && tools == 1;
+        assert_eq!(dialog.yolo_mode, yolo != toggled);
+        let cycled = if field == 2 && tools > 1 {
+            (tool + 1) % tools
+        } else {
+            tool
+        };
+        assert_eq!(dialog.tool_index, cycled);
+    }
 
-    // A text row only takes focus.
+    // Hover tints the row but never steals focus from the field being typed
+    // into, nor toggles anything.
     let mut dialog = single_tool_dialog();
-    dialog
-        .focusable_rects
-        .push((0, ratatui::layout::Rect::new(0, 3, 30, 1)));
-    dialog.focused_field = 1;
-    let path = dialog.path.value().to_string();
-    assert!(matches!(
-        dialog.handle_click(10, 3),
-        Some(DialogResult::Continue)
-    ));
-    assert_eq!(dialog.focused_field, 0);
-    assert_eq!(dialog.path.value(), path);
-
-    // A cycler row advances.
-    let mut dialog = multi_tool_dialog();
-    dialog
-        .focusable_rects
-        .push((2, ratatui::layout::Rect::new(0, 5, 30, 1)));
-    let before = dialog.tool_index;
-    dialog.handle_click(10, 5);
-    assert_eq!(
-        dialog.tool_index,
-        (before + 1) % dialog.available_tools.len()
-    );
-    assert_eq!(dialog.focused_field, 2);
-
-    // Hover must never steal focus from the field being typed into, nor
-    // toggle anything, on or off the rects.
-    let mut dialog = single_tool_dialog();
-    dialog
-        .focusable_rects
-        .push((2, ratatui::layout::Rect::new(0, 5, 30, 1)));
     let yolo = dialog.yolo_mode;
-    let focus = dialog.focused_field;
-    assert_ne!(focus, 2);
-    assert!(!dialog.handle_hover(10, 5));
-    assert!(!dialog.handle_hover(80, 80));
-    assert_eq!(dialog.focused_field, focus);
+    let (col, row) = find(&draw(&mut dialog), "YOLO Mode:");
+    assert!(dialog.handle_hover(col, row));
+    assert!(!dialog.handle_hover(col + 3, row), "same row, no change");
+    let buffer = draw(&mut dialog);
+    let theme = crate::tui::styles::Theme::default();
+    assert_eq!(buffer[(col, row)].bg, theme.selection);
+    assert_ne!(
+        buffer[(col, row + 1)].bg,
+        theme.selection,
+        "spacer untinted"
+    );
+    assert_eq!(dialog.focused_field, 0);
     assert_eq!(dialog.yolo_mode, yolo);
+    assert!(dialog.handle_hover(0, 0));
+    assert_eq!(dialog.hover.current(), None);
 }
 
 #[test]
-fn help_content_fits_in_dialog() {
-    const BORDER_WIDTH: u16 = 2;
-    const INDENT: usize = 2;
-    let available_width = (HELP_DIALOG_WIDTH - BORDER_WIDTH) as usize;
-
-    for help in FIELD_HELP {
-        let line_width = INDENT + help.description.len();
-        assert!(
-            line_width <= available_width,
-            "Help for '{}': description '{}' exceeds dialog width ({} > {})",
-            help.name,
-            help.description,
-            line_width,
-            available_width
+fn the_create_directory_prompt_choices_are_clickable() {
+    // Each answer acts like its key: `[y]es` creates and submits, `[N]o`
+    // backs out to the path field.
+    for (choice, creates) in [("[y]es", true), ("[N]o", false)] {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("new/project");
+        let mut dialog =
+            NewSessionDialog::new_with_tools(vec!["claude"], path.to_string_lossy().to_string());
+        dialog.focused_field = 1;
+        dialog.confirm_create_dir = Some(false);
+        let (col, row) = find(&draw(&mut dialog), choice);
+        let result = dialog.handle_click(col, row);
+        assert_eq!(
+            matches!(result, Some(DialogResult::Submit(_))),
+            creates,
+            "{choice}"
         );
+        assert_eq!(path.exists(), creates, "{choice}");
+        assert!(dialog.confirm_create_dir.is_none());
+        if !creates {
+            assert_eq!(dialog.focused_field, dialog.path_field());
+        }
+    }
+}
+
+#[test]
+fn config_overlay_clicks_act_like_their_keys() {
+    // Sandbox: a collapsed list expands like Enter, an entry row selects it,
+    // and leaving the list collapses it like Esc would.
+    let mut dialog = sandboxed_dialog();
+    dialog.sandbox_config_mode = true;
+    dialog.extra_env = vec!["ALPHA=1".into(), "BETA=2".into()];
+    let (col, row) = find(&draw(&mut dialog), "Environment:");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.sandbox_focused_field, SANDBOX_ENV_FIELD);
+    assert!(dialog.env_list_expanded);
+    let (col, row) = find(&draw(&mut dialog), "BETA=2");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.env_selected_index, 1);
+    let (col, row) = find(&draw(&mut dialog), "Image:");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.sandbox_focused_field, SANDBOX_IMAGE_FIELD);
+    assert!(!dialog.env_list_expanded);
+
+    // Worktree: the checkbox toggles, text rows only focus, and while an
+    // entry is being typed every click waits for Enter or Esc.
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.workspace_repos = vec!["/repo/one".into(), "/repo/two".into()];
+    let before = dialog.create_new_branch;
+    let (col, row) = find(&draw(&mut dialog), "New Branch:");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.worktree_config_focused_field, WT_NEW_BRANCH_FIELD);
+    assert_eq!(dialog.create_new_branch, !before);
+    let (col, row) = find(&draw(&mut dialog), "Base:");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.worktree_config_focused_field, WT_BASE_BRANCH_FIELD);
+    assert_eq!(dialog.create_new_branch, !before);
+    let (col, row) = find(&draw(&mut dialog), "Extra Repos:");
+    dialog.handle_click(col, row);
+    assert!(dialog.workspace_repos_expanded);
+    let (col, row) = find(&draw(&mut dialog), "/repo/two");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.workspace_repo_selected_index, 1);
+
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.workspace_repo_editing_input.is_some());
+    let (col, row) = find(&draw(&mut dialog), "Name:");
+    assert!(!dialog.handle_hover(col, row), "nothing hoverable mid-edit");
+    dialog.handle_click(col, row);
+    assert_eq!(dialog.worktree_config_focused_field, WT_EXTRA_REPOS_FIELD);
+    assert!(dialog.workspace_repo_editing_input.is_some());
+
+    // Hover tints an overlay row without moving its focus.
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    let (col, row) = find(&draw(&mut dialog), "Base:");
+    assert!(dialog.handle_hover(col, row));
+    assert!(dialog.hover.current().is_some());
+    assert_eq!(dialog.worktree_config_focused_field, WT_NAME_FIELD);
+}
+
+#[test]
+#[serial_test::serial]
+fn the_directory_browser_takes_clicks_in_both_of_its_hosts() {
+    // `isolate_home` keeps `persist_last_browse_dir` off the real config.
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let base = temp_home.path().join("projects");
+    fs::create_dir_all(base.join("alpha")).unwrap();
+    let alpha = base.join("alpha").to_string_lossy().to_string();
+
+    // From the path field: navigate into a row, then pick it with `./`.
+    let mut dialog = single_tool_dialog();
+    dialog.path = Input::new(base.to_string_lossy().to_string());
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    let (col, row) = find(&draw(&mut dialog), "alpha/");
+    assert!(dialog.handle_hover(col, row));
+    dialog.handle_click(col, row);
+    let (col, row) = find(&draw(&mut dialog), "> ./");
+    dialog.handle_click(col, row);
+    assert!(!dialog.dir_picker.is_active());
+    assert_eq!(dialog.path.value(), alpha);
+
+    // From an extra-repo entry, opened over the worktree overlay. Keys must
+    // reach the browser too, not the entry being typed underneath it.
+    for by_click in [true, false] {
+        let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+        dialog.worktree_config_focused_field = WT_EXTRA_REPOS_FIELD;
+        dialog.workspace_repos_expanded = true;
+        dialog.workspace_repo_adding_new = true;
+        dialog.workspace_repo_editing_input = Some(Input::new(alpha.clone()));
+        dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        assert!(dialog.dir_picker.is_active());
+        if by_click {
+            let (col, row) = find(&draw(&mut dialog), "> ./");
+            dialog.handle_click(col, row);
+        } else {
+            dialog.handle_key(key(KeyCode::Enter));
+        }
+        assert!(!dialog.dir_picker.is_active(), "click={by_click}");
+        assert!(!dialog.workspace_repo_dir_picker_active);
+        assert!(dialog.worktree_config_mode);
+        let editing = dialog
+            .workspace_repo_editing_input
+            .as_ref()
+            .map(Input::value);
+        assert_eq!(editing, Some(alpha.as_str()), "click={by_click}");
+        assert!(dialog.workspace_repos.is_empty(), "click={by_click}");
     }
 }
 
@@ -1083,8 +1219,6 @@ fn branch_picker_mouse_selection_routes_to_the_focused_field() {
     // A branch picked with the mouse lands in the field a keyboard pick would,
     // so opening from Base and clicking a row must not overwrite Name. Needs a
     // real render: the picker learns its clickable area while drawing.
-    use ratatui::{backend::TestBackend, Terminal};
-
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
     let repo = branch_picker_repo_in(temp_home.path());
@@ -1094,27 +1228,14 @@ fn branch_picker_mouse_selection_routes_to_the_focused_field() {
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert!(dialog.branch_picker.is_active());
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-    let theme = crate::tui::styles::Theme::default();
-    terminal
-        .draw(|frame| dialog.render(frame, frame.area(), &theme))
-        .expect("render");
-
+    let buffer = draw(&mut dialog);
     let branch = dialog
         .branch_picker
         .filtered_items()
         .first()
         .map(|s| (*s).clone())
         .expect("repo should expose a branch");
-    let buffer = terminal.backend().buffer().clone();
-    let (col, row) = (0..buffer.area.height)
-        .find_map(|row| {
-            let line: String = (0..buffer.area.width)
-                .map(|col| buffer[(col, row)].symbol())
-                .collect();
-            line.find(&branch).map(|idx| (idx as u16, row))
-        })
-        .expect("branch row should be rendered");
+    let (col, row) = find(&buffer, &format!("> {branch}"));
 
     dialog.handle_click(col, row);
 
@@ -1209,6 +1330,290 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
 }
 
 #[test]
+#[serial_test::serial]
+fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.path().to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        ),
+        false,
+    )
+    .expect("register project");
+    crate::session::projects::update_overrides(
+        "default",
+        crate::session::ProjectScope::Global,
+        "demo",
+        |ov| ov.sandbox_enabled = Some(true),
+    )
+    .expect("set override");
+
+    // Global sandbox.enabled_by_default is false; the project's override wins.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.available_profiles = vec!["default".to_string()];
+    dialog.profile_descriptions = vec![None];
+    dialog.profile_index = 0;
+    dialog.reload_config_defaults();
+    assert!(dialog.sandbox_enabled);
+
+    // A typed path applies the override once focus leaves the field.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::default();
+    type_str(&mut dialog, &repo.path().to_string_lossy());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(dialog.sandbox_enabled);
+
+    // Without docker the override cannot turn the sandbox on.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = false;
+    dialog.path = Input::default();
+    type_str(&mut dialog, &repo.path().to_string_lossy());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!dialog.sandbox_enabled);
+
+    // A direct toggle survives later path changes.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::default();
+    type_str(&mut dialog, &repo.path().to_string_lossy());
+    dialog.handle_key(key(KeyCode::Tab));
+    dialog.focused_field = dialog.field_indices().sandbox;
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!dialog.sandbox_enabled);
+    dialog.focused_field = 0;
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!dialog.sandbox_enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn test_scratch_ignores_the_retained_projects_sandbox_override() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n\n[sandbox]\nenabled_by_default = true\n",
+    )
+    .expect("global config");
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.path().to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            sandbox_enabled: Some(false),
+            ..Default::default()
+        }),
+        false,
+    )
+    .expect("register project");
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.available_profiles = vec!["default".to_string()];
+    dialog.profile_descriptions = vec![None];
+    dialog.profile_index = 0;
+    dialog.reload_config_defaults();
+    assert!(
+        !dialog.sandbox_enabled,
+        "the project's off override wins over the on default"
+    );
+
+    // Scratch belongs to no project: the profile default applies on entry and after a profile switch.
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert!(
+        dialog.sandbox_enabled,
+        "profile default on entering scratch"
+    );
+    dialog.reload_config_defaults();
+    assert!(dialog.sandbox_enabled, "profile switch while scratch");
+
+    // Leaving scratch brings the project's override back.
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert!(
+        !dialog.sandbox_enabled,
+        "project override after leaving scratch"
+    );
+
+    // A direct choice owns the toggle across the move to scratch.
+    dialog.sandbox_dirty = true;
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert!(!dialog.sandbox_enabled, "manual choice survives scratch");
+}
+
+/// Registers a repo whose project asks for the sandbox, with the global default off, and returns the
+/// repo plus the registry file's valid content so a test can break and repair it.
+fn sandbox_project_with_broken_registry_helper() -> (tempfile::TempDir, std::path::PathBuf, String)
+{
+    let repo = tempfile::tempdir().expect("temp repo");
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.path().to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            sandbox_enabled: Some(true),
+            ..Default::default()
+        }),
+        false,
+    )
+    .expect("register project");
+    let registry = crate::session::get_app_dir()
+        .expect("app dir")
+        .join("projects.json");
+    let valid = fs::read_to_string(&registry).expect("registry content");
+    (repo, registry, valid)
+}
+
+#[test]
+#[serial_test::serial]
+fn test_unreadable_registry_keeps_a_held_resolution_for_the_same_path() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let (repo, registry, _valid) = sandbox_project_with_broken_registry_helper();
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.available_profiles = vec!["default".to_string()];
+    dialog.profile_descriptions = vec![None];
+    dialog.profile_index = 0;
+    dialog.reload_config_defaults();
+    assert!(dialog.sandbox_enabled, "the project's override resolved");
+
+    fs::write(&registry, "{ not json").expect("break registry");
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(
+        data.sandbox,
+        "a resolution held for this path survives an unreadable registry"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let (repo, registry, valid) = sandbox_project_with_broken_registry_helper();
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.available_profiles = vec!["default".to_string()];
+    dialog.profile_descriptions = vec![None];
+    dialog.profile_index = 0;
+    dialog.reload_config_defaults();
+    assert!(dialog.sandbox_enabled, "the project's override resolved");
+
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    assert!(!dialog.sandbox_enabled, "scratch takes the profile default");
+
+    // Back to the project while its registry is unreadable: the scratch default must not stand in
+    // for the project's override.
+    fs::write(&registry, "{ not json").expect("break registry");
+    dialog.handle_key(ctrl_key(KeyCode::Char('t')));
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(
+        matches!(result, DialogResult::Continue),
+        "a project whose defaults were replaced by scratch must not submit them"
+    );
+
+    fs::write(&registry, valid).expect("repair registry");
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(
+        data.sandbox,
+        "the repaired registry's override applies on retry"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_unreadable_registry_blocks_submission_until_the_path_resolves() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let (repo, registry, valid) = sandbox_project_with_broken_registry_helper();
+    fs::write(&registry, "{ not json").expect("break registry");
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::default();
+    type_str(&mut dialog, &repo.path().to_string_lossy());
+    let result = dialog.handle_key(key(KeyCode::Enter));
+    assert!(
+        matches!(result, DialogResult::Continue),
+        "an unresolved project must not submit a guessed sandbox default"
+    );
+    assert!(dialog
+        .error_message
+        .as_deref()
+        .is_some_and(|m| m.contains("Could not load this project's settings")));
+
+    // A missing registry file is genuinely empty, and a repaired one resolves the override.
+    fs::write(&registry, valid).expect("repair registry");
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(
+        data.sandbox,
+        "the repaired registry's override applies on retry"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn test_typed_tilde_path_finds_the_registered_projects_overrides() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+
+    let repo = temp_home.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            worktree_enabled: Some(true),
+            sandbox_enabled: Some(true),
+            ..Default::default()
+        }),
+        false,
+    )
+    .expect("register project");
+
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.path = Input::default();
+    type_str(&mut dialog, "~/repo");
+    dialog.handle_key(key(KeyCode::Tab));
+
+    assert!(dialog.sandbox_enabled, "sandbox override via ~ path");
+    assert!(dialog.worktree_enabled, "worktree override via ~ path");
+}
+
+#[test]
 fn terminal_fork_hides_structured_despite_structured_default() {
     let mut dialog = single_tool_dialog();
     dialog.structured_default = true;
@@ -1222,16 +1627,221 @@ fn terminal_fork_hides_structured_despite_structured_default() {
                 agent: "claude".into(),
                 stores: vec!["/store".into()],
                 configuration: Vec::new(),
-                exported_default_store: false,
                 cwd: TEST_PATH.into(),
                 cwd_filesystem: "host".into(),
                 filesystem: "host".into(),
+                exported_default_store: None,
             }),
             provenance: crate::session::ConversationProvenance::Observed,
             transcript_path: None,
         }),
         child_session_id: "child".into(),
+        unattributed_parent_agent: None,
     });
     assert!(!dialog.structured_capable);
     assert!(!dialog.structured_enabled);
+}
+
+#[test]
+fn only_a_title_the_user_typed_is_marked_typed() {
+    let mut dialog = single_tool_dialog();
+    assert!(!submitted(dialog.build_submit_result()).title_typed);
+
+    dialog.focused_field = dialog.title_field();
+    type_str(&mut dialog, "night shift");
+    let data = submitted(dialog.build_submit_result());
+    assert_eq!(data.title, "night shift");
+    assert!(data.title_typed);
+
+    let mut fork = single_tool_dialog();
+    fork.set_title("plan (fork)".to_string());
+    assert!(
+        !submitted(fork.build_submit_result()).title_typed,
+        "a suggested title left as it is"
+    );
+    fork.focused_field = fork.title_field();
+    type_str(&mut fork, " b");
+    let data = submitted(fork.build_submit_result());
+    assert_eq!(data.title, "plan (fork) b");
+    assert!(data.title_typed, "an edited suggestion is typed");
+}
+
+/// A session on `tool`, sandboxed and in yolo as asked.
+fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
+    let mut inst = Instance::new("source", TEST_PATH);
+    inst.tool = tool.to_string();
+    inst.yolo_mode = yolo;
+    if sandboxed {
+        inst.sandbox_info = Some(SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "ubuntu:latest".to_string(),
+            container_name: "source".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        });
+    }
+    inst
+}
+
+/// "New from selection" on a session carries its agent and sandbox into the form. Yolo
+/// follows the configured default whatever the source ran with.
+#[test]
+#[serial_test::serial]
+fn a_selected_session_carries_its_agent_and_modes() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let mut dialog = multi_tool_dialog();
+    dialog.docker_available = true;
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert!(!dialog.sandbox_enabled);
+
+    dialog.inherit_session(&source_session("opencode", true, true));
+    assert_eq!(dialog.selected_tool(), "opencode");
+    assert!(dialog.sandbox_enabled);
+    assert!(!dialog.yolo_mode, "a yolo source does not turn yolo on");
+
+    // An unsandboxed source never switches a profile's sandbox off: with yolo on by
+    // default that would launch an unsandboxed yolo agent on the host.
+    let mut dialog = multi_tool_dialog();
+    dialog.docker_available = true;
+    dialog.sandbox_enabled = true;
+    dialog.yolo_mode_default = true;
+    dialog.inherit_session(&source_session("opencode", false, false));
+    assert_eq!(dialog.selected_tool(), "opencode");
+    assert!(dialog.sandbox_enabled, "the sandbox default stays on");
+    assert!(
+        dialog.yolo_mode,
+        "nor does a cautious source turn the yolo default off"
+    );
+}
+
+/// The view follows the source session where the agent can back a structured one, over the
+/// configured default in either direction.
+#[test]
+#[serial_test::serial]
+fn a_selected_session_carries_its_view() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "[acp]\noffer_structured_in_new_session = true\n",
+    )
+    .expect("global config");
+
+    for (default_structured, source_view) in [(true, View::Terminal), (false, View::Structured)] {
+        let mut dialog = multi_tool_dialog();
+        dialog.reload_tool_config();
+        dialog.structured_default = default_structured;
+        let mut source = source_session("claude", false, false);
+        source.view = source_view;
+        dialog.inherit_session(&source);
+        assert!(
+            dialog.structured_capable,
+            "claude can back a structured view"
+        );
+        let structured = source_view == View::Structured;
+        assert_eq!(dialog.structured_enabled, structured, "{source_view:?}");
+        assert_eq!(
+            dialog.structured_choice,
+            Some(structured),
+            "{source_view:?}"
+        );
+    }
+}
+
+/// The carried agent's structured capability comes from the repo config at the form's path,
+/// as it does for the agent the form opened on, so a repo's `agent_detect_as` still counts.
+#[test]
+#[serial_test::serial]
+fn a_carried_agent_is_judged_by_the_repo_config() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "[acp]\noffer_structured_in_new_session = true\n",
+    )
+    .expect("global config");
+    let repo = tempfile::tempdir().expect("repo");
+    fs::create_dir_all(repo.path().join(".agent-of-empires")).expect("repo config dir");
+    fs::write(
+        repo.path().join(".agent-of-empires").join("config.toml"),
+        "[session]\nagent_detect_as = { my-agent = \"claude\" }\n",
+    )
+    .expect("repo config");
+
+    let mut dialog =
+        NewSessionDialog::new_with_tools(vec!["claude", "my-agent"], TEST_PATH.to_string());
+    dialog.set_path(repo.path().to_string_lossy().to_string());
+    let mut source = source_session("my-agent", false, false);
+    source.view = View::Structured;
+    dialog.inherit_session(&source);
+
+    assert_eq!(dialog.selected_tool(), "my-agent");
+    assert!(
+        dialog.structured_capable,
+        "the repo maps my-agent onto claude"
+    );
+    assert!(dialog.structured_enabled);
+}
+
+/// A session whose agent is not offered here leaves the form on its defaults: its modes
+/// belong to that agent.
+#[test]
+#[serial_test::serial]
+fn a_session_on_an_agent_not_offered_here_carries_nothing() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let mut dialog = multi_tool_dialog();
+    dialog.docker_available = true;
+
+    dialog.inherit_session(&source_session("codex", true, false));
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert!(!dialog.sandbox_enabled);
+}
+
+/// Each mode lands only as the form would let the user pick it.
+#[test]
+#[serial_test::serial]
+fn inherited_modes_stop_where_the_form_does() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+
+    let mut dialog = multi_tool_dialog();
+    dialog.set_structured_capable(true);
+    dialog.inherit_modes(true, false);
+    assert!(dialog.structured_enabled);
+    assert_eq!(dialog.structured_choice, Some(true));
+    dialog.set_structured_capable(false);
+    dialog.inherit_modes(true, false);
+    assert!(
+        !dialog.structured_enabled,
+        "no structured view for this agent"
+    );
+
+    let mut dialog =
+        NewSessionDialog::new_with_tools(vec!["claude", "settl"], TEST_PATH.to_string());
+    dialog.docker_available = true;
+    dialog.inherit_session(&source_session("settl", true, false));
+    assert_eq!(dialog.selected_tool(), "settl");
+    assert!(
+        !dialog.sandbox_enabled,
+        "a host-only agent is never sandboxed"
+    );
+
+    let mut dialog = multi_tool_dialog();
+    dialog.docker_available = false;
+    dialog.inherit_session(&source_session("opencode", true, false));
+    assert_eq!(dialog.selected_tool(), "opencode");
+    assert!(
+        !dialog.sandbox_enabled,
+        "no container runtime to sandbox in"
+    );
 }

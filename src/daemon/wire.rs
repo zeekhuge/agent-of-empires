@@ -52,9 +52,14 @@ pub struct QueuedPromptEntry {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachmentRef>,
+    /// Server-stamped; the resume admission orders queue rows against the
+    /// rate-limit park, so a client clock must not reach it (#4092).
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_device: Option<String>,
+    /// Plugin that queued this through `sessions.message.send`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_plugin: Option<String>,
 }
 
 /// Ephemeral worker lifecycle; never persisted to the event log.
@@ -210,6 +215,9 @@ pub struct SessionResponse {
     pub acp_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// LLM backend the session is pinned to; absent means the host decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_provider: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -276,7 +284,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_response_decodes_with_only_an_id() {
+    fn session_rows_and_envelope_decode_from_minimal_payloads() {
         let row: SessionResponse = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
         assert_eq!(row.id, "a");
         assert_eq!(row.status, "");
@@ -287,10 +295,7 @@ mod tests {
         assert_eq!(row.context_resume, None);
 
         assert!(serde_json::from_str::<SessionResponse>(r#"{"title":"no id"}"#).is_err());
-    }
 
-    #[test]
-    fn sessions_envelope_decodes_without_workspace_ordering() {
         let envelope: SessionsEnvelope =
             serde_json::from_str(r#"{"sessions":[{"id":"a"}]}"#).unwrap();
         assert_eq!(envelope.sessions.len(), 1);

@@ -33,6 +33,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.startup_failures).insert(session_id.to_string());
     }
 
+    /// Leave the session mid-teardown, where an unproven settlement parks it.
+    pub(crate) fn test_hold_stopping(&self, session_id: &str) {
+        lock_recover(&self.lifecycle).adopt_for_stop(session_id);
+    }
+
     /// Reports each session a `wait_for_worker` call starts parking on.
     pub(crate) fn watch_worker_waits(&self) -> broadcast::Receiver<String> {
         self.worker_waits.subscribe()
@@ -52,6 +57,28 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await
             .epoch()
+    }
+
+    /// Occupy a slot with a fake worker already carrying what a real drain
+    /// publishes before the assigned frame reaches the listener: the
+    /// agent-assigned id, and the store the launch observed (#4127).
+    pub(crate) async fn test_insert_worker_with_native_handoff(
+        &self,
+        session_id: &str,
+        acp_session_id: &str,
+        store: Option<crate::session::ExecutionBinding>,
+    ) -> u64 {
+        let (mut client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
+        client.native_store = store;
+        let lease = self
+            .test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+        let mut workers = self.workers.lock().await;
+        workers
+            .get_mut(session_id)
+            .expect("test worker")
+            .native_session_id = Some(acp_session_id.to_string());
+        lease.epoch()
     }
 
     /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.
@@ -223,6 +250,7 @@ pub(super) fn isolate_home() -> (crate::session::test_support::AppDirGuard, temp
 
 pub(super) fn spawn_request(session_id: &str) -> SpawnRequest {
     SpawnRequest {
+        provider: None,
         session_id: session_id.into(),
         agent: "claude-code".into(),
         tool: "claude-code".into(),
@@ -247,6 +275,7 @@ pub(super) fn spawn_request(session_id: &str) -> SpawnRequest {
 
 pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
     SpawnConfig {
+        provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
         tool: "claude".into(),
@@ -274,6 +303,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         mcp_servers: Vec::new(),
         generation: 0,
         claude_store_pin: None,
+        base_host_environment: vec![],
     }
 }
 
@@ -295,8 +325,9 @@ pub(super) fn worker_record(session_id: &str, pid: u32, socket: PathBuf) -> Work
 
 pub(super) fn save_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();
-    worker_registry::save(&worker_record(session_id, pid, socket).with_generation(generation))
-        .unwrap();
+    let mut record = worker_record(session_id, pid, socket).with_generation(generation);
+    record.runner_identity = None;
+    worker_registry::save(&record).unwrap();
 }
 
 /// Holds a gated launch until the test opens it.

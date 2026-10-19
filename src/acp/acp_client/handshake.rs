@@ -1,8 +1,9 @@
 //! The `initialize` request aoe sends and the wait for the agent's reply.
 
 use agent_client_protocol::schema::v1::{
-    ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
-    FileSystemCapabilities, Implementation, InitializeRequest,
+    ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ElicitationCapabilities,
+    ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
+    NoticeCapabilities,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use std::sync::Arc;
@@ -29,7 +30,17 @@ pub(super) fn build_initialize_request() -> InitializeRequest {
         // Form-mode elicitation re-enables claude-agent-acp's AskUserQuestion,
         // which it otherwise blacklists, and routes it to
         // `handle_elicitation_request`.
-        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+        // Without this the adapter must not send `notice` updates, and instead
+        // folds each advisory into a bold-label agent message that reads as the
+        // model's own prose. Compaction makes claude-agent-acp send typed
+        // `compaction_update`s carrying the retained summary instead of
+        // "Compacting..." text.
+        .session(
+            ClientSessionCapabilities::new()
+                .notices(NoticeCapabilities::new())
+                .compaction(CompactionCapabilities::new()),
+        );
     InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(capabilities)
         .client_info(
@@ -98,40 +109,46 @@ mod tests {
 
     /// #2767: a strict backend rejects an empty client_name/client_version.
     #[test]
-    fn initialize_request_carries_non_empty_client_info() {
+    fn handshake_wire_shapes() {
         let req = build_initialize_request();
         let info = req.client_info.expect("client_info must be set");
         assert_eq!(info.name, "agent-of-empires");
         assert!(!info.version.is_empty());
+
+        // Pins the fork wire keys against upstream serde drift. An upstream
+        // rename would make the capability read absent (a silent `session/new`
+        // downgrade) or fail the response parse, and the fake agent sends these
+        // exact keys, so it would otherwise mask the drift.
+        {
+            use agent_client_protocol::schema::v1::{ForkSessionResponse, SessionCapabilities};
+
+            let caps: SessionCapabilities =
+                serde_json::from_value(serde_json::json!({ "fork": {} })).expect("caps parse");
+            assert!(caps.fork.is_some());
+            // Absent fork must read as not-forkable, the resume-only shape.
+            let no_fork: SessionCapabilities =
+                serde_json::from_value(serde_json::json!({})).expect("empty caps parse");
+            assert!(no_fork.fork.is_none());
+
+            let resp: ForkSessionResponse =
+                serde_json::from_value(serde_json::json!({ "sessionId": "child-123" }))
+                    .expect("fork response parse");
+            assert_eq!(resp.session_id.0.as_ref(), "child-123");
+        }
     }
 
+    /// The adapter silently falls back to untyped text unless these exact keys
+    /// are advertised (#4242 for notices). Every other test builds its own
+    /// update, so a drift here would kill the feature with the suite green.
     #[test]
-    fn should_fork_requires_capability_and_parent() {
-        assert!(should_fork(Some("parent"), true));
-        assert!(!should_fork(Some("parent"), false)); // adapter can't fork (e.g. aoe-agent)
-        assert!(!should_fork(None, true));
-        assert!(!should_fork(Some(""), true));
-    }
-
-    /// Pins the fork wire keys against upstream serde drift. An upstream
-    /// rename would make the capability read absent (a silent `session/new`
-    /// downgrade) or fail the response parse, and the fake agent sends these
-    /// exact keys, so it would otherwise mask the drift.
-    #[test]
-    fn acp_fork_capability_and_response_wire_keys_are_stable() {
-        use agent_client_protocol::schema::v1::{ForkSessionResponse, SessionCapabilities};
-
-        let caps: SessionCapabilities =
-            serde_json::from_value(serde_json::json!({ "fork": {} })).expect("caps parse");
-        assert!(caps.fork.is_some());
-        // Absent fork must read as not-forkable, the resume-only shape.
-        let no_fork: SessionCapabilities =
-            serde_json::from_value(serde_json::json!({})).expect("empty caps parse");
-        assert!(no_fork.fork.is_none());
-
-        let resp: ForkSessionResponse =
-            serde_json::from_value(serde_json::json!({ "sessionId": "child-123" }))
-                .expect("fork response parse");
-        assert_eq!(resp.session_id.0.as_ref(), "child-123");
+    fn initialize_advertises_the_session_capabilities() {
+        let wire = serde_json::to_value(build_initialize_request()).expect("serialize");
+        for key in ["notices", "compaction"] {
+            assert_eq!(
+                wire.pointer(&format!("/clientCapabilities/session/{key}")),
+                Some(&serde_json::json!({})),
+                "session {key} capability missing from {wire}"
+            );
+        }
     }
 }

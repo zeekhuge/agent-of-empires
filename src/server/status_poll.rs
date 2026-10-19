@@ -1,6 +1,5 @@
 //! The status poll loop and the passive transitions it decides and writes.
 
-use crate::server::push::StatusChange;
 use crate::session::Instance;
 use crate::session::Status;
 use std::sync::Arc;
@@ -184,12 +183,13 @@ pub(super) async fn status_poll_loop(state: Arc<AppState>) {
         // true previous-tick live status) rather than letting `update_status_with_metadata`
         // fall back to comparing against its own possibly-stale disk-loaded `status`.
         let prev_for_poll = prev.clone();
-        // Invariant 8.
+        let snapshot_guard = state.session_service.disk_reload_guard().await;
         let read_epoch = state
             .mutation_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let updated = tokio::task::spawn_blocking(move || {
             let mut instances = load_all_instances(&file_watch_for_poll).unwrap_or_default();
+            drop(snapshot_guard);
             seed_tick_tracking(&mut instances, &prev_tracking);
             crate::tmux::refresh_session_cache();
             let pane_metadata = crate::tmux::batch_pane_metadata();
@@ -212,7 +212,6 @@ pub(super) async fn status_poll_loop(state: Arc<AppState>) {
 
         if let Ok((mut instances, live_worker_records)) = updated {
             // Diff BEFORE `reload_state_instances_from_disk`.
-            let now = chrono::Utc::now();
             let unread_enabled = crate::session::unread_enabled();
             // Passive status transitions observed this tick, batched per profile so one
             // `Storage::update` flock covers every transitioned session on that profile
@@ -225,13 +224,9 @@ pub(super) async fn status_poll_loop(state: Arc<AppState>) {
                 if old == Status::Running && inst.status == Status::Idle {
                     crate::session::smart_rename::maybe_spawn_terminal_smart_rename(inst);
                 }
-                let _ = state.status_tx.send(StatusChange {
-                    instance_id: inst.id.clone(),
-                    instance_title: inst.title.clone(),
-                    old,
-                    new: inst.status,
-                    at: now,
-                });
+                // The status move itself is published when the reload below applies it, from the
+                // live status at that moment, so a handler's move made during this tick is not
+                // repeated from this tick's stale snapshot.
                 let decision = decide_passive_transition(inst, old, unread_enabled);
                 if decision.patch.is_none() && !decision.mark_unread {
                     continue;
@@ -433,58 +428,8 @@ mod tests {
         );
     }
 
-    // The success path.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn flush_passive_transition_applies_unread_after_persist_ok() {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-
-        let profile = "flush-persist-success";
-        let mut inst = Instance::new("idle-session", "/tmp/idle");
-        inst.source_profile = profile.to_string();
-        let id = inst.id.clone();
-
-        // Seed the row on disk so the persist closure has a matching id to mark.
-        let seed = inst.clone();
-        crate::session::Storage::new_unwatched(profile)
-            .expect("storage")
-            .update(move |instances, _groups| {
-                *instances = vec![seed];
-                Ok(())
-            })
-            .expect("seed write");
-
-        let mut instances = vec![inst];
-        let mut bundles: std::collections::HashMap<String, PassiveTransitionWrites> =
-            std::collections::HashMap::new();
-        bundles
-            .entry(profile.to_string())
-            .or_default()
-            .unread_ids
-            .push(id.clone());
-
-        flush_passive_transition_writes(
-            crate::file_watch::FileWatchService::noop(),
-            &mut instances,
-            bundles,
-        )
-        .await;
-
-        assert!(
-            instances[0].unread,
-            "a durable persist must mirror the unread mark into the live vec"
-        );
-        let disk = crate::session::Storage::new_unwatched(profile)
-            .expect("storage")
-            .load()
-            .expect("load");
-        assert!(
-            disk.iter().find(|i| i.id == id).expect("seeded row").unread,
-            "the unread mark must be durable on disk"
-        );
-    }
-
-    /// Each profile receives only its own durable status and timestamp patch.
+    /// Each profile receives only its own durable status and timestamp patch, and
+    /// a durable unread mark is mirrored into the live vec.
     #[tokio::test]
     #[serial_test::serial]
     async fn flush_passive_transition_routes_patches_per_profile() {
@@ -538,6 +483,11 @@ mod tests {
                 },
             );
         bundles
+            .entry("flush-a".to_string())
+            .or_default()
+            .unread_ids
+            .push(a1_id.clone());
+        bundles
             .entry("flush-b".to_string())
             .or_default()
             .patches
@@ -577,6 +527,12 @@ mod tests {
             Some(new_ts),
             "profile A's patch must merge its last_accessed_at onto profile A's storage"
         );
+        assert!(row_a.unread, "the unread mark must be durable on disk");
+        assert!(
+            instances[0].unread,
+            "a durable persist must mirror the unread mark into the live vec"
+        );
+        assert!(!instances[1].unread);
 
         let disk_b = crate::session::Storage::new_unwatched("flush-b")
             .expect("storage")

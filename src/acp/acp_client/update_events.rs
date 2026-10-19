@@ -7,14 +7,19 @@ use crate::acp::state::{
     AvailableCommand, ConfigOptionDescriptor, Event, Plan, PlanStep, SessionMode, SessionUsage,
     ToolCall, UsageCost,
 };
-use agent_client_protocol::schema::v1::{ContentBlock, MessageId, SessionUpdate};
+use agent_client_protocol::schema::v1::{
+    CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, SessionId,
+    SessionUpdate, TextContent,
+};
+use agent_client_protocol::schema::MaybeUndefined;
 use tracing::debug;
 
 use super::config_options::map_acp_config_option;
 use super::lifecycle::{detect_off_protocol_work_completed, OffProtocolWorkKind};
 use super::plan::{extract_plan_from_switch_mode, map_plan_status, plan_status_to_str};
 use super::raw_input::{
-    background_agent_launched_from_value, monitor_event_from_raw, wakeup_event_from_raw,
+    background_agent_launched_from_value, background_command_launched_from_value,
+    monitor_event_from_raw, wakeup_event_from_raw,
 };
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
@@ -26,8 +31,9 @@ use super::tool_output::{
 pub(super) static SYNTHETIC_TOOL_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// `/compact` surfaces only as plain text chunks (#1050). Markers are
-/// matched as strings; a miss or false hit never loses transcript data.
+/// Agents without typed `compaction_update`s surface `/compact` only as plain
+/// text chunks (#1050). Markers are matched as strings; a miss or false hit
+/// never loses transcript data.
 pub(super) fn is_compact_completion(text: &str) -> bool {
     text.contains("Compacting completed.")
 }
@@ -39,6 +45,148 @@ pub(super) fn is_compact_start(text: &str) -> bool {
 /// The adapter interpolates a reason after this prefix.
 pub(super) fn is_compact_failure(text: &str) -> bool {
     text.contains("Compacting failed")
+}
+
+/// The model forgot its plan, so a finished compaction clears the plan strip.
+fn cleared_plan() -> Event {
+    Event::PlanUpdated {
+        plan: Plan {
+            plan_id: format!("plan-{}", chrono::Utc::now().timestamp_millis()),
+            version: 1,
+            steps: Vec::new(),
+        },
+    }
+}
+
+fn blocks_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A summary patch as an event: `None` when the update leaves the summary
+/// unchanged, empty text when it clears it.
+fn compaction_summary_event(
+    id: &CompactionId,
+    summary: &MaybeUndefined<Vec<ContentBlock>>,
+) -> Option<Event> {
+    let text = match summary {
+        MaybeUndefined::Undefined => return None,
+        MaybeUndefined::Null => String::new(),
+        MaybeUndefined::Value(blocks) => blocks_text(blocks),
+    };
+    Some(Event::ConversationCompactionSummary {
+        compaction_id: id.to_string(),
+        text: if text.trim().is_empty() {
+            String::new()
+        } else {
+            text
+        },
+    })
+}
+
+/// Keyed by compaction, so a later error for the same id replaces it.
+fn compaction_failed_notice(id: &CompactionId, error: Option<String>) -> Event {
+    Event::SessionNotice {
+        severity: "error".to_string(),
+        title: "Compaction failed".to_string(),
+        description: error,
+        key: Some(format!("compaction-{id}")),
+    }
+}
+
+/// Length-prefix the session so unrestricted ACP ids cannot share a transcript key.
+pub(super) fn qualify_compaction_id(session: &SessionId, update: &mut SessionUpdate) {
+    let id = match update {
+        SessionUpdate::CompactionUpdate(u) => &mut u.compaction_id,
+        SessionUpdate::CompactionSummaryChunk(c) => &mut c.compaction_id,
+        _ => return,
+    };
+    *id = CompactionId::new(format!("{}:{}{}", session.0.len(), session.0, id.0));
+}
+
+pub(super) enum CompactionFold {
+    Pass,
+    /// A chunk outside the open compaction, or claude-agent-acp's status-only
+    /// repeat of a terminal; neither may read as progress or a second divider.
+    Skip,
+    /// A later terminal for the same id: only its summary patch applies.
+    Patch(Box<Event>),
+}
+
+/// Folds a compaction's update stream before anything classifies it. A
+/// summary streamed only as `compaction_summary_chunk`s is moved onto the
+/// completion that lacks one.
+#[derive(Default)]
+pub(super) struct CompactionTracker {
+    active: Option<CompactionId>,
+    chunks: String,
+    /// Finished ids, so a late patch for an earlier compaction is still a patch.
+    terminal: std::collections::HashSet<CompactionId>,
+}
+
+impl CompactionTracker {
+    pub(super) fn observe(&mut self, update: &mut SessionUpdate) -> CompactionFold {
+        match update {
+            SessionUpdate::CompactionSummaryChunk(chunk) => {
+                if self.active.as_ref() != Some(&chunk.compaction_id) {
+                    return CompactionFold::Skip;
+                }
+                if let ContentBlock::Text(t) = &chunk.content {
+                    self.chunks.push_str(&t.text);
+                }
+                CompactionFold::Pass
+            }
+            SessionUpdate::CompactionUpdate(u) if u.status == CompactionStatus::InProgress => {
+                if self.active.as_ref() != Some(&u.compaction_id) {
+                    self.active = Some(u.compaction_id.clone());
+                    self.chunks.clear();
+                }
+                CompactionFold::Pass
+            }
+            // Custom and future statuses (`paused`) leave the compaction open.
+            SessionUpdate::CompactionUpdate(u)
+                if matches!(
+                    u.status,
+                    CompactionStatus::Completed
+                        | CompactionStatus::Failed
+                        | CompactionStatus::Cancelled
+                ) =>
+            {
+                if !self.terminal.insert(u.compaction_id.clone()) {
+                    let patch = if u.status == CompactionStatus::Failed && !u.error.is_undefined() {
+                        Some(compaction_failed_notice(
+                            &u.compaction_id,
+                            u.error.clone().take(),
+                        ))
+                    } else {
+                        compaction_summary_event(&u.compaction_id, &u.summary)
+                    };
+                    return patch
+                        .map_or(CompactionFold::Skip, |e| CompactionFold::Patch(Box::new(e)));
+                }
+                let streamed = if self.active.as_ref() == Some(&u.compaction_id) {
+                    self.active = None;
+                    std::mem::take(&mut self.chunks)
+                } else {
+                    String::new()
+                };
+                if u.status == CompactionStatus::Completed
+                    && u.summary.is_undefined()
+                    && !streamed.is_empty()
+                {
+                    u.summary =
+                        MaybeUndefined::Value(vec![ContentBlock::Text(TextContent::new(streamed))]);
+                }
+                CompactionFold::Pass
+            }
+            _ => CompactionFold::Pass,
+        }
+    }
 }
 
 /// Drops the adapter's leaked consolidated `agent_message_chunk`, which
@@ -108,6 +256,23 @@ pub(super) fn is_heartbeat_tool_call_id(id: &str) -> bool {
         .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
+pub(super) fn is_wake_tool_title(title: &str) -> bool {
+    matches!(title, "ScheduleWakeup" | "Monitor")
+}
+
+/// The wake event of an untitled `ToolCallUpdate` whose tool name was
+/// restored from its initial `ToolCall`.
+pub(super) fn restored_wake_tool_event(
+    profile: &'static agent_profiles::AgentProfile,
+    update: &SessionUpdate,
+    title: &str,
+) -> Option<Event> {
+    let SessionUpdate::ToolCallUpdate(u) = update else {
+        return None;
+    };
+    wake_tool_event(profile, Some(title), u.fields.raw_input.as_ref()?)
+}
+
 /// A wake or monitor tool's own event, `None` for any other tool or a profile
 /// that does not synthesize them. Args reach `ToolCall` on some adapters and
 /// only a later `ToolCallUpdate` on others (#1091), so both arms call this.
@@ -123,6 +288,20 @@ fn wake_tool_event(
         "ScheduleWakeup" => wakeup_event_from_raw(raw),
         "Monitor" => monitor_event_from_raw(raw),
         _ => None,
+    }
+}
+
+/// The wire string for a notice severity. An unknown level deserializes into
+/// `Other` and is carried through verbatim, so a future ACP level still reaches
+/// the surfaces intact; the wildcard only covers a variant upstream names
+/// later, which reads as advisory until it is mapped here.
+fn notice_severity_str(severity: &NoticeSeverity) -> &str {
+    match severity {
+        NoticeSeverity::Info => "info",
+        NoticeSeverity::Warning => "warning",
+        NoticeSeverity::Error => "error",
+        NoticeSeverity::Other(other) => other,
+        _ => "info",
     }
 }
 
@@ -143,14 +322,10 @@ pub(super) fn map_update_to_events(
                 }
                 if is_compact_completion(&text.text) {
                     events.push(Event::ConversationCompacted);
-                    // The model forgot its plan, so clear the plan strip.
-                    events.push(Event::PlanUpdated {
-                        plan: Plan {
-                            plan_id: format!("plan-{}", chrono::Utc::now().timestamp_millis()),
-                            version: 1,
-                            steps: Vec::new(),
-                        },
-                    });
+                    events.push(cleared_plan());
+                }
+                if is_compact_failure(&text.text) {
+                    events.push(Event::ConversationCompactionFailed);
                 }
                 events
             }
@@ -163,6 +338,7 @@ pub(super) fn map_update_to_events(
                 attachments: Vec::new(),
                 prompt_id: None,
                 synthesized: false,
+                origin_plugin: None,
             }],
             other => vec![raw_event(&other)],
         },
@@ -300,7 +476,12 @@ pub(super) fn map_update_to_events(
                 let payload = serde_json::to_value(&update).unwrap_or(serde_json::Value::Null);
                 match background_agent_launched_from_value(&payload) {
                     Some(event) => events.push(event),
-                    None => events.push(Event::RawAgentUpdate { payload }),
+                    None => {
+                        if profile.supports_wakeup_tools {
+                            events.extend(background_command_launched_from_value(&payload));
+                        }
+                        events.push(Event::RawAgentUpdate { payload });
+                    }
                 }
             }
             if let Some(raw) = update.fields.raw_input.as_ref() {
@@ -435,6 +616,41 @@ pub(super) fn map_update_to_events(
             );
             vec![Event::ConfigOptionsUpdated { options }]
         }
+        SessionUpdate::Notice(notice) => {
+            let severity = notice_severity_str(&notice.severity);
+            debug!(
+                target: "acp.protocol",
+                severity,
+                "received session Notice from agent"
+            );
+            vec![Event::SessionNotice {
+                severity: severity.to_string(),
+                title: notice.title,
+                description: notice.description,
+                key: None,
+            }]
+        }
+        SessionUpdate::CompactionUpdate(update) => match update.status {
+            CompactionStatus::InProgress => vec![Event::ConversationCompactionStarted],
+            CompactionStatus::Completed => {
+                // Always sent, so the summary row anchors beside the divider
+                // even when its text arrives later.
+                let summary = compaction_summary_event(&update.compaction_id, &update.summary)
+                    .unwrap_or_else(|| Event::ConversationCompactionSummary {
+                        compaction_id: update.compaction_id.to_string(),
+                        text: String::new(),
+                    });
+                vec![Event::ConversationCompacted, summary, cleared_plan()]
+            }
+            CompactionStatus::Failed => vec![
+                Event::ConversationCompactionFailed,
+                compaction_failed_notice(&update.compaction_id, update.error.take()),
+            ],
+            // A cancel is reported by the turn's own terminal.
+            _ => Vec::new(),
+        },
+        // Folded into the completion by `CompactionTracker`.
+        SessionUpdate::CompactionSummaryChunk(_) => Vec::new(),
         // AoE owns automatic renaming, so agent titles are ignored.
         SessionUpdate::SessionInfoUpdate(_) => Vec::new(),
         other => vec![raw_event(&other)],
@@ -444,7 +660,7 @@ pub(super) fn map_update_to_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::acp_client::test_helpers::text_chunk;
+    use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
     use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
     use crate::acp::state::ConfigOptionCategory;
     use agent_client_protocol::schema::v1::{
@@ -471,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_tool_call_ids() {
+    fn tool_call_mapping_is_profile_gated() {
         for (id, want) in [
             ("toolu_01ABC-heartbeat-0", true),
             ("toolu_01ABC-heartbeat-123", true),
@@ -494,28 +710,27 @@ mod tests {
             &agent_profiles::CODEX,
         );
         assert_eq!(kinds(&codex), ["tool_call_updated"]);
-    }
 
-    #[test]
-    fn tool_call_parent_linkage_is_profile_gated() {
-        let mut meta = serde_json::Map::new();
-        meta.insert(
-            "claudeCode".to_string(),
-            serde_json::json!({ "parentToolUseId": "tc-task-1" }),
-        );
-        for (with_meta, profile, want) in [
-            (true, &agent_profiles::CLAUDE, Some("tc-task-1")),
-            (false, &agent_profiles::CLAUDE, None),
-            (true, &agent_profiles::CODEX, None),
-        ] {
-            let mut tc = AcpToolCall::new("tc-child-1", "Read");
-            tc.raw_input = Some(serde_json::json!({"path": "x"}));
-            tc.meta = with_meta.then(|| meta.clone());
-            let events = map_update_to_events(SessionUpdate::ToolCall(tc), profile);
-            let Event::ToolCallStarted { tool_call } = &events[0] else {
-                panic!("expected ToolCallStarted, got {events:?}");
-            };
-            assert_eq!(tool_call.parent_tool_call_id.as_deref(), want);
+        {
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                "claudeCode".to_string(),
+                serde_json::json!({ "parentToolUseId": "tc-task-1" }),
+            );
+            for (with_meta, profile, want) in [
+                (true, &agent_profiles::CLAUDE, Some("tc-task-1")),
+                (false, &agent_profiles::CLAUDE, None),
+                (true, &agent_profiles::CODEX, None),
+            ] {
+                let mut tc = AcpToolCall::new("tc-child-1", "Read");
+                tc.raw_input = Some(serde_json::json!({"path": "x"}));
+                tc.meta = with_meta.then(|| meta.clone());
+                let events = map_update_to_events(SessionUpdate::ToolCall(tc), profile);
+                let Event::ToolCallStarted { tool_call } = &events[0] else {
+                    panic!("expected ToolCallStarted, got {events:?}");
+                };
+                assert_eq!(tool_call.parent_tool_call_id.as_deref(), want);
+            }
         }
     }
 
@@ -586,6 +801,306 @@ mod tests {
         assert!(!d.observe(&text_chunk("ab", Some("m5"))));
     }
 
+    /// Sequences as claude-agent-acp sends them once `session.compaction` is
+    /// advertised; the first is a live `/compact`, the last a load replay.
+    #[test]
+    fn typed_compaction_stream() {
+        let summary = |text: &str| serde_json::json!({"summary": [{"type": "text", "text": text}]});
+        let none = || serde_json::json!({});
+        let start = || compaction_update("a", "in_progress", none());
+        let done = |extra| compaction_update("a", "completed", extra);
+        let ok = [
+            "conversation_compacted",
+            "conversation_compaction_summary",
+            "plan_updated",
+        ];
+        let started =
+            |tail: &[&'static str]| [&["conversation_compaction_started"][..], tail].concat();
+        let cases: Vec<(Vec<SessionUpdate>, Vec<&str>, Vec<&str>)> = vec![
+            (
+                vec![start(), done(summary("kept")), done(none())],
+                started(&ok),
+                vec!["kept"],
+            ),
+            // Same-id terminals patch the summary without a second divider.
+            (
+                vec![start(), done(summary("old")), done(summary("new"))],
+                started(&[&ok[..], &["conversation_compaction_summary"]].concat()),
+                vec!["old", "new"],
+            ),
+            (
+                vec![
+                    start(),
+                    done(summary("old")),
+                    done(serde_json::json!({"summary": null})),
+                ],
+                started(&[&ok[..], &["conversation_compaction_summary"]].concat()),
+                vec!["old", ""],
+            ),
+            // A late patch for an earlier compaction is still only a patch.
+            (
+                vec![
+                    start(),
+                    done(summary("a1")),
+                    compaction_update("b", "in_progress", none()),
+                    compaction_update("b", "completed", none()),
+                    done(summary("a2")),
+                ],
+                started(
+                    &[
+                        &ok[..],
+                        &["conversation_compaction_started"],
+                        &ok[..],
+                        &["conversation_compaction_summary"],
+                    ]
+                    .concat(),
+                ),
+                vec!["a1", "", "a2"],
+            ),
+            (
+                vec![start(), done(none()), done(summary("late"))],
+                started(&[&ok[..], &["conversation_compaction_summary"]].concat()),
+                vec!["", "late"],
+            ),
+            (
+                vec![
+                    start(),
+                    compaction_chunk("a", "one"),
+                    compaction_chunk("a", " two"),
+                    done(none()),
+                ],
+                started(&ok),
+                vec!["one two"],
+            ),
+            (
+                vec![
+                    start(),
+                    compaction_chunk("a", "partial"),
+                    done(summary("full")),
+                ],
+                started(&ok),
+                vec!["full"],
+            ),
+            (vec![start(), done(none())], started(&ok), vec![""]),
+            (
+                vec![start(), compaction_update("a", "cancelled", none())],
+                started(&[]),
+                vec![],
+            ),
+            (
+                vec![
+                    start(),
+                    compaction_chunk("a", "one"),
+                    compaction_update("a", "paused", none()),
+                    compaction_chunk("a", " two"),
+                    done(none()),
+                ],
+                started(&ok),
+                vec!["one two"],
+            ),
+            (
+                vec![compaction_update("b", "completed", summary("kept"))],
+                ok.to_vec(),
+                vec!["kept"],
+            ),
+        ];
+        for (updates, want, want_summary) in cases {
+            let mut tracker = CompactionTracker::default();
+            let events: Vec<Event> = updates
+                .into_iter()
+                .flat_map(|mut u| match tracker.observe(&mut u) {
+                    CompactionFold::Pass => claude(u),
+                    CompactionFold::Skip => Vec::new(),
+                    CompactionFold::Patch(e) => vec![*e],
+                })
+                .collect();
+            let summaries: Vec<&str> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ConversationCompactionSummary { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                (kinds(&events), summaries),
+                (want.clone(), want_summary),
+                "{want:?}"
+            );
+        }
+
+        // A chunk after its terminal is dropped, so it cannot read as progress.
+        let mut tracker = CompactionTracker::default();
+        for mut u in [start(), done(none())] {
+            assert!(matches!(tracker.observe(&mut u), CompactionFold::Pass));
+        }
+        assert!(matches!(
+            tracker.observe(&mut compaction_chunk("a", "late")),
+            CompactionFold::Skip
+        ));
+        // Completed ids are never forgotten, however many follow.
+        for i in 0..32 {
+            tracker.observe(&mut compaction_update(
+                &format!("x{i}"),
+                "completed",
+                none(),
+            ));
+        }
+        assert!(matches!(
+            tracker.observe(&mut done(summary("late"))),
+            CompactionFold::Patch(_)
+        ));
+
+        // A later error for a failed compaction replaces its keyed notice.
+        let failed = |extra| compaction_update("a", "failed", extra);
+        let mut tracker = CompactionTracker::default();
+        let notices: Vec<(String, Option<String>, Option<String>)> = [
+            start(),
+            failed(serde_json::json!({"error": "aborted"})),
+            failed(none()),
+            failed(serde_json::json!({"error": "out of tokens"})),
+        ]
+        .into_iter()
+        .flat_map(|mut u| match tracker.observe(&mut u) {
+            CompactionFold::Pass => claude(u),
+            CompactionFold::Skip => Vec::new(),
+            CompactionFold::Patch(e) => vec![*e],
+        })
+        .filter_map(|e| match e {
+            Event::SessionNotice {
+                severity,
+                title,
+                description,
+                key,
+            } => Some((format!("{severity}: {title}"), description, key)),
+            _ => None,
+        })
+        .collect();
+        let key = Some("compaction-a".to_string());
+        assert_eq!(
+            notices,
+            [
+                (
+                    "error: Compaction failed".into(),
+                    Some("aborted".into()),
+                    key.clone()
+                ),
+                (
+                    "error: Compaction failed".into(),
+                    Some("out of tokens".into()),
+                    key
+                ),
+            ]
+        );
+        assert!(claude(failed(none()))
+            .iter()
+            .any(|e| matches!(e, Event::ConversationCompactionFailed)));
+    }
+
+    /// An agent switch opens a new native session that may reuse a compaction
+    /// id; its rows must not patch the earlier session's.
+    #[test]
+    fn compaction_ids_are_scoped_to_their_session() {
+        use crate::acp::transcript::TranscriptModel;
+        for (sessions, ids, keys) in [
+            (
+                ["s1", "s2"],
+                ["a", "b", "a", "b"],
+                ["2:s1a", "2:s1b", "2:s2a", "2:s2b"],
+            ),
+            (
+                ["s/a", "s"],
+                ["b", "c", "a/b", "a/c"],
+                ["3:s/ab", "3:s/ac", "1:sa/b", "1:sa/c"],
+            ),
+        ] {
+            let summary =
+                |text: &str| serde_json::json!({"summary": [{"type": "text", "text": text}]});
+            let error = |text: &str| serde_json::json!({"error": text});
+            let mut model = TranscriptModel::new();
+            let mut seq = 0;
+            let mut feed =
+                |tracker: &mut CompactionTracker, session: &str, mut u: SessionUpdate| {
+                    qualify_compaction_id(&SessionId::new(session), &mut u);
+                    let events = match tracker.observe(&mut u) {
+                        CompactionFold::Pass => claude(u),
+                        CompactionFold::Skip => Vec::new(),
+                        CompactionFold::Patch(e) => vec![*e],
+                    };
+                    for event in events {
+                        seq += 1;
+                        model.apply_event(seq, &event);
+                    }
+                };
+            let (mut one, mut two) = (CompactionTracker::default(), CompactionTracker::default());
+            feed(
+                &mut one,
+                sessions[0],
+                compaction_update(ids[0], "completed", summary("first")),
+            );
+            feed(
+                &mut one,
+                sessions[0],
+                compaction_update(ids[1], "failed", error("e1")),
+            );
+            feed(
+                &mut two,
+                sessions[1],
+                compaction_update(ids[2], "completed", summary("second")),
+            );
+            feed(
+                &mut two,
+                sessions[1],
+                compaction_update(ids[3], "failed", error("e2")),
+            );
+            feed(
+                &mut two,
+                sessions[1],
+                compaction_update(ids[2], "completed", summary("patched")),
+            );
+            feed(
+                &mut two,
+                sessions[1],
+                compaction_update(ids[3], "failed", error("e3")),
+            );
+            let rows: Vec<(String, &str)> = model
+                .rows()
+                .iter()
+                .map(|r| (r.id.clone(), r.text.as_str()))
+                .filter(|(id, _)| !id.starts_with("compacted-"))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (format!("compaction-summary-{}", keys[0]), "first"),
+                    (
+                        format!("notice-compaction-{}", keys[1]),
+                        "error: Compaction failed: e1"
+                    ),
+                    (format!("compaction-summary-{}", keys[2]), "patched"),
+                    (
+                        format!("notice-compaction-{}", keys[3]),
+                        "error: Compaction failed: e3"
+                    ),
+                ]
+            );
+            let kinds: Vec<_> = model.rows().iter().map(|r| r.kind).collect();
+            use crate::acp::transcript::TranscriptRowKind::{
+                Advisory, Compacted, CompactionSummary,
+            };
+            assert_eq!(
+                kinds,
+                [
+                    Compacted,
+                    CompactionSummary,
+                    Advisory,
+                    Compacted,
+                    CompactionSummary,
+                    Advisory
+                ]
+            );
+        }
+    }
+
     #[test]
     fn compaction_markers() {
         for (text, completion, start) in [
@@ -601,9 +1116,13 @@ mod tests {
             assert_eq!(is_compact_start(text), start, "{text:?}");
         }
         // #1050, #3219: typed lifecycle events follow the visible chunk.
-        let cases: [(&str, &[&str]); 4] = [
+        let cases: [(&str, &[&str]); 5] = [
             ("just some prose", &[]),
             ("Compacting...", &["conversation_compaction_started"]),
+            (
+                "\n\nCompacting failed: API Error: Request was aborted.",
+                &["conversation_compaction_failed"],
+            ),
             (
                 "\n\nCompacting completed.",
                 &["conversation_compacted", "plan_updated"],
@@ -624,13 +1143,18 @@ mod tests {
             serde_json::to_string(&Event::ConversationCompactionStarted).unwrap(),
             "\"ConversationCompactionStarted\""
         );
-    }
-
-    #[test]
-    fn transcript_events_suppressed_during_load_replay() {
+        // Load replay suppresses transcript events, compaction included.
         let cases = [
             (Event::ConversationCompactionStarted, true),
             (Event::ConversationCompacted, true),
+            (Event::ConversationCompactionFailed, true),
+            (
+                Event::ConversationCompactionSummary {
+                    compaction_id: "a".into(),
+                    text: "kept".into(),
+                },
+                true,
+            ),
             (
                 Event::AgentMessageChunk {
                     text: "Compacting...".into(),
@@ -652,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_update_completion() {
+    fn tool_call_update_mapping() {
         let events = claude(tool_update("tc-1", completed("abc1234 first commit")));
         let [Event::ToolCallCompleted {
             tool_call_id,
@@ -682,10 +1206,8 @@ mod tests {
                 ..
             }]
         ));
-    }
 
-    #[test]
-    fn tool_call_update_metadata_launch_becomes_background_agent() {
+        // Launch metadata on an update becomes only a background-agent event.
         let mut meta = serde_json::Map::new();
         meta.insert(
             "claudeCode".to_string(),
@@ -715,21 +1237,115 @@ mod tests {
         assert_eq!(agent_id, "a6654829ea0a19032");
         assert_eq!(description, "grep tmux mentions repo-wide");
         assert!(output_file.ends_with(".output"));
+
+        {
+            let bare = claude(tool_update(
+                "tc-3",
+                ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+            ));
+            assert!(matches!(
+                bare.as_slice(),
+                [Event::ToolCallUpdated {
+                    started_at: Some(_),
+                    title: None,
+                    args_preview: None,
+                    diffs: None,
+                    ..
+                }]
+            ));
+            let streaming = claude(tool_update(
+                "tc-2",
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::InProgress)
+                    .content(vec![ToolCallContent::Content(Content::new(
+                        "partial output",
+                    ))]),
+            ));
+            assert!(matches!(
+                streaming.as_slice(),
+                [
+                    Event::ToolCallUpdated { started_at: Some(_), .. },
+                    Event::ToolCallContent { tool_call_id, content },
+                ] if tool_call_id == "tc-2" && content == "partial output"
+            ));
+        }
+
+        {
+            use agent_client_protocol::schema::v1::{Diff, ToolKind};
+            let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
+            let codex = |update| map_update_to_events(update, &agent_profiles::CODEX);
+
+            let mut tc = AcpToolCall::new("tc-edit-1", "Edit src/foo.rs");
+            tc.kind = ToolKind::Edit;
+            tc.content = vec![diff()];
+            let events = codex(SessionUpdate::ToolCall(tc));
+            let Event::ToolCallStarted { tool_call } = &events[0] else {
+                panic!("expected ToolCallStarted, got {events:?}");
+            };
+            assert_eq!(tool_call.diffs[0].path, "src/foo.rs");
+            assert_eq!(tool_call.diffs[0].new_text.as_deref(), Some("new"));
+
+            let fields = ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec![diff()]);
+            let events = codex(tool_update("tc-edit-1", fields));
+            assert!(events.iter().any(|e| matches!(
+                e,
+                Event::ToolCallUpdated { diffs: Some(d), .. } if d.len() == 1 && d[0].path == "src/foo.rs"
+            )));
+
+            // Text-only frames must not wipe earlier diffs.
+            let events = codex(tool_update("tc-edit-1", completed("done")));
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::ToolCallUpdated { diffs: Some(_), .. })));
+        }
+    }
+
+    /// #4242: deserialized from the wire rather than built, so a serde rename
+    /// upstream fails here instead of silently routing notices to the
+    /// `RawAgentUpdate` fallback.
+    #[test]
+    fn session_notices_map_from_the_wire() {
+        for (severity, want_severity, description, want_description) in [
+            (
+                "info",
+                "info",
+                Some("Switched to Sonnet."),
+                Some("Switched to Sonnet."),
+            ),
+            ("warning", "warning", None, None),
+            ("error", "error", None, None),
+            // Reserved for future ACP levels; carried through, not flattened.
+            ("critical", "critical", None, None),
+        ] {
+            let mut wire = serde_json::json!({
+                "sessionUpdate": "notice",
+                "severity": severity,
+                "title": "Model fallback",
+            });
+            if let Some(description) = description {
+                wire["description"] = serde_json::json!(description);
+            }
+            let update: SessionUpdate = serde_json::from_value(wire).expect("notice parses");
+            let events = claude(update);
+            let [Event::SessionNotice {
+                severity,
+                title,
+                description,
+                ..
+            }] = events.as_slice()
+            else {
+                panic!("expected one SessionNotice, got {events:?}");
+            };
+            assert_eq!(severity, want_severity);
+            assert_eq!(title, "Model fallback");
+            assert_eq!(description.as_deref(), want_description);
+        }
     }
 
     #[test]
-    fn user_message_chunk_becomes_user_prompt_sent() {
-        let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("hello from the past")));
-        let events = claude(SessionUpdate::UserMessageChunk(chunk));
-        assert!(matches!(
-            events.as_slice(),
-            [Event::UserPromptSent { text, attachments, .. }]
-                if text == "hello from the past" && attachments.is_empty()
-        ));
-    }
-
-    #[test]
-    fn current_mode_update_classification() {
+    fn mode_and_config_option_updates() {
         use agent_client_protocol::schema::v1::CurrentModeUpdate;
         for (id, want) in [
             ("yolo", SessionMode::BypassPermissions),
@@ -754,71 +1370,82 @@ mod tests {
             assert_eq!(current_mode_id, id);
             assert_eq!(*mode, want, "{id}");
         }
-    }
 
-    #[test]
-    fn tool_call_update_in_progress_restamps_and_streams() {
-        let bare = claude(tool_update(
-            "tc-3",
-            ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
-        ));
-        assert!(matches!(
-            bare.as_slice(),
-            [Event::ToolCallUpdated {
-                started_at: Some(_),
-                title: None,
-                args_preview: None,
-                diffs: None,
-                ..
-            }]
-        ));
-        let streaming = claude(tool_update(
-            "tc-2",
-            ToolCallUpdateFields::new()
-                .status(ToolCallStatus::InProgress)
-                .content(vec![ToolCallContent::Content(Content::new(
-                    "partial output",
-                ))]),
-        ));
-        assert!(matches!(
-            streaming.as_slice(),
-            [
-                Event::ToolCallUpdated { started_at: Some(_), .. },
-                Event::ToolCallContent { tool_call_id, content },
-            ] if tool_call_id == "tc-2" && content == "partial output"
-        ));
-    }
-
-    #[test]
-    fn diffs_bridge_onto_tool_cards() {
-        use agent_client_protocol::schema::v1::{Diff, ToolKind};
-        let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
-        let codex = |update| map_update_to_events(update, &agent_profiles::CODEX);
-
-        let mut tc = AcpToolCall::new("tc-edit-1", "Edit src/foo.rs");
-        tc.kind = ToolKind::Edit;
-        tc.content = vec![diff()];
-        let events = codex(SessionUpdate::ToolCall(tc));
-        let Event::ToolCallStarted { tool_call } = &events[0] else {
-            panic!("expected ToolCallStarted, got {events:?}");
-        };
-        assert_eq!(tool_call.diffs[0].path, "src/foo.rs");
-        assert_eq!(tool_call.diffs[0].new_text.as_deref(), Some("new"));
-
-        let fields = ToolCallUpdateFields::new()
-            .status(ToolCallStatus::Completed)
-            .content(vec![diff()]);
-        let events = codex(tool_update("tc-edit-1", fields));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            Event::ToolCallUpdated { diffs: Some(d), .. } if d.len() == 1 && d[0].path == "src/foo.rs"
-        )));
-
-        // Text-only frames must not wipe earlier diffs.
-        let events = codex(tool_update("tc-edit-1", completed("done")));
-        assert!(!events
-            .iter()
-            .any(|e| matches!(e, Event::ToolCallUpdated { diffs: Some(_), .. })));
+        {
+            use agent_client_protocol::schema::v1::{
+                ConfigOptionUpdate, SessionConfigOption, SessionConfigOptionCategory,
+                SessionConfigSelectOption,
+            };
+            let option =
+                |id: &'static str, current: &'static str, values: &[&'static str], category| {
+                    SessionConfigOption::select(
+                        id,
+                        id,
+                        current,
+                        values
+                            .iter()
+                            .map(|v| SessionConfigSelectOption::new(*v, *v))
+                            .collect::<Vec<_>>(),
+                    )
+                    .category(category)
+                };
+            let update = ConfigOptionUpdate::new(vec![
+                option(
+                    "model",
+                    "claude-opus-4-7",
+                    &["claude-opus-4-7", "claude-sonnet-4-6"],
+                    SessionConfigOptionCategory::Model,
+                ),
+                option(
+                    "effort",
+                    "default",
+                    &["default", "high"],
+                    SessionConfigOptionCategory::ThoughtLevel,
+                ),
+                option(
+                    "mode",
+                    "default",
+                    &["default", "plan"],
+                    SessionConfigOptionCategory::Mode,
+                ),
+                // #1563: an unknown category name passes through, not dropped.
+                option(
+                    "future",
+                    "a",
+                    &["a"],
+                    SessionConfigOptionCategory::Other("future_category".into()),
+                ),
+            ]);
+            let events = claude(SessionUpdate::ConfigOptionUpdate(update));
+            let [Event::ConfigOptionsUpdated { options }] = events.as_slice() else {
+                panic!("expected ConfigOptionsUpdated, got {events:?}");
+            };
+            let got: Vec<_> = options
+                .iter()
+                .map(|o| {
+                    (
+                        o.id.as_str(),
+                        o.category.clone(),
+                        o.current_value.as_str(),
+                        o.options.len(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("model", ConfigOptionCategory::Model, "claude-opus-4-7", 2),
+                    ("effort", ConfigOptionCategory::ThoughtLevel, "default", 2),
+                    ("mode", ConfigOptionCategory::Mode, "default", 2),
+                    (
+                        "future",
+                        ConfigOptionCategory::Other("future_category".into()),
+                        "a",
+                        1
+                    ),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -871,129 +1498,50 @@ mod tests {
     }
 
     #[test]
-    fn session_info_updates_are_ignored() {
-        use agent_client_protocol::schema::v1::SessionInfoUpdate;
-        for info in [
-            SessionInfoUpdate::new().title("Fix the flaky test".to_string()),
-            SessionInfoUpdate::new().updated_at("2026-06-25T00:00:00Z".to_string()),
-        ] {
-            assert!(claude(SessionUpdate::SessionInfoUpdate(info)).is_empty());
-        }
-    }
-
-    #[test]
-    fn usage_update_emits_typed_usage_event() {
-        use agent_client_protocol::schema::v1::{Cost, UsageUpdate};
-        let u = UsageUpdate::new(12_345, 200_000).cost(Cost::new(0.42, "USD"));
-        let events = claude(SessionUpdate::UsageUpdate(u));
-        let [Event::UsageUpdated { usage }] = events.as_slice() else {
-            panic!("expected UsageUpdated, got {events:?}");
-        };
-        assert_eq!((usage.used, usage.size), (12_345, 200_000));
-        let cost = usage.cost.as_ref().unwrap();
-        assert!((cost.amount - 0.42).abs() < f64::EPSILON);
-        assert_eq!(cost.currency, "USD");
-    }
-
-    #[test]
-    fn available_commands_update_emits_typed_event() {
-        use agent_client_protocol::schema::v1::{
-            AvailableCommand as AcpAvailableCommand, AvailableCommandInput,
-            AvailableCommandsUpdate, UnstructuredCommandInput,
-        };
-        let cmds = vec![
-            AcpAvailableCommand::new("review", "Review changes").input(
-                AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("PR url")),
-            ),
-            AcpAvailableCommand::new("clear", "Reset context"),
-        ];
-        let events = claude(SessionUpdate::AvailableCommandsUpdate(
-            AvailableCommandsUpdate::new(cmds),
-        ));
-        let [Event::AvailableCommandsUpdated { commands }] = events.as_slice() else {
-            panic!("expected AvailableCommandsUpdated, got {events:?}");
-        };
-        let got: Vec<_> = commands
-            .iter()
-            .map(|c| (c.name.as_str(), c.accepts_input))
-            .collect();
-        assert_eq!(got, [("review", true), ("clear", false)]);
-    }
-
-    #[test]
-    fn config_option_update_maps_categories() {
-        use agent_client_protocol::schema::v1::{
-            ConfigOptionUpdate, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigSelectOption,
-        };
-        let option =
-            |id: &'static str, current: &'static str, values: &[&'static str], category| {
-                SessionConfigOption::select(
-                    id,
-                    id,
-                    current,
-                    values
-                        .iter()
-                        .map(|v| SessionConfigSelectOption::new(*v, *v))
-                        .collect::<Vec<_>>(),
-                )
-                .category(category)
-            };
-        let update = ConfigOptionUpdate::new(vec![
-            option(
-                "model",
-                "claude-opus-4-7",
-                &["claude-opus-4-7", "claude-sonnet-4-6"],
-                SessionConfigOptionCategory::Model,
-            ),
-            option(
-                "effort",
-                "default",
-                &["default", "high"],
-                SessionConfigOptionCategory::ThoughtLevel,
-            ),
-            option(
-                "mode",
-                "default",
-                &["default", "plan"],
-                SessionConfigOptionCategory::Mode,
-            ),
-            // #1563: an unknown category name passes through, not dropped.
-            option(
-                "future",
-                "a",
-                &["a"],
-                SessionConfigOptionCategory::Other("future_category".into()),
-            ),
-        ]);
-        let events = claude(SessionUpdate::ConfigOptionUpdate(update));
-        let [Event::ConfigOptionsUpdated { options }] = events.as_slice() else {
-            panic!("expected ConfigOptionsUpdated, got {events:?}");
-        };
-        let got: Vec<_> = options
-            .iter()
-            .map(|o| {
-                (
-                    o.id.as_str(),
-                    o.category.clone(),
-                    o.current_value.as_str(),
-                    o.options.len(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("model", ConfigOptionCategory::Model, "claude-opus-4-7", 2),
-                ("effort", ConfigOptionCategory::ThoughtLevel, "default", 2),
-                ("mode", ConfigOptionCategory::Mode, "default", 2),
-                (
-                    "future",
-                    ConfigOptionCategory::Other("future_category".into()),
-                    "a",
-                    1
-                ),
-            ]
+    fn restored_title_arms_monitor_without_retitling_the_update() {
+        let update = tool_update(
+            "tc-1",
+            ToolCallUpdateFields::new()
+                .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"})),
         );
+        assert!(matches!(
+            restored_wake_tool_event(&agent_profiles::CLAUDE, &update, "Monitor"),
+            Some(Event::MonitorArmed { description }) if description.as_deref() == Some("wait")
+        ));
+        assert!(restored_wake_tool_event(&agent_profiles::CODEX, &update, "Monitor").is_none());
+        assert!(claude(update)
+            .iter()
+            .all(|e| matches!(e, Event::ToolCallUpdated { title: None, .. })));
+    }
+
+    #[test]
+    fn background_bash_launch_arms_monitor_badge_for_wake_profiles_only() {
+        let launch = || {
+            let mut update = ToolCallUpdate::new("tc-1", ToolCallUpdateFields::new());
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                "claudeCode".to_string(),
+                serde_json::json!({
+                    "toolName": "Bash",
+                    "toolResponse": {"stdout": "", "backgroundTaskId": "byiee4aex"},
+                }),
+            );
+            update.meta = Some(meta);
+            SessionUpdate::ToolCallUpdate(update)
+        };
+        let armed = |events: &[Event]| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::MonitorArmed { description: None }))
+        };
+        let claude_events = claude(launch());
+        assert!(armed(&claude_events));
+        assert!(matches!(
+            claude_events.last(),
+            Some(Event::RawAgentUpdate { .. })
+        ));
+        let codex = map_update_to_events(launch(), &agent_profiles::CODEX);
+        assert!(!armed(&codex));
+        assert_eq!(kinds(&codex), ["raw_agent_update"]);
     }
 }

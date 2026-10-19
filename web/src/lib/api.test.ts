@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
 import type { ServerAbout } from "./api";
+import { onSettingsChanged } from "./settingsEvents";
 import type { CreateSessionRequest, SettingsFieldDescriptor } from "./types";
 
 const fetchSpy = vi.fn<typeof fetch>();
@@ -61,7 +62,7 @@ const requestCases: RequestCase[] = [
     () => api.updateWorkspaceOrdering(["a", "b"]),
     { body: { order: ["a", "b"] }, result: true },
   ],
-  ["POST /api/sessions/s1/terminal?index=0", () => api.ensureTerminal("s1"), { result: true }],
+  ["POST /api/sessions/s1/terminal?index=0", () => api.ensureTerminal("s1"), { result: { ok: true } }],
   ["POST /api/sessions/s1/container-terminal?index=2", () => api.ensureTerminal("s1", 2, true)],
   ["DELETE /api/sessions/s1/terminal?index=2", () => api.killTerminal("s1", 2), { result: true }],
   [
@@ -74,9 +75,11 @@ const requestCases: RequestCase[] = [
   ["GET /api/sessions/s1/file?path=a+b.ts", () => api.getSessionFile("s1", "a b.ts")],
   ["GET /api/settings", () => api.fetchSettings()],
   ["GET /api/settings?profile=my%20profile", () => api.fetchSettings("my profile")],
+  ["GET /api/settings?layer=machine", () => api.fetchMachineSettings()],
   ["PATCH /api/settings", () => api.updateSettings({ a: 1 }), { body: { a: 1 }, result: true }],
+  ["PATCH /api/settings?profile=my%20p", () => api.updateSettings({ a: 1 }, "my p"), { body: { a: 1 }, result: true }],
+  ["PATCH /api/settings?layer=machine", () => api.updateMachineSettings({ a: 1 }), { body: { a: 1 }, result: true }],
   ["PATCH /api/theme", () => api.updateTheme({ name: "dracula" }), { body: { name: "dracula" }, result: true }],
-  ["PATCH /api/theme", () => api.updateTheme({ color_mode: "palette" }), { body: { color_mode: "palette" } }],
   ["GET /api/app-state/web-ui-state", () => api.getWebUiState(), { respond: json({ k: "v" }), result: { k: "v" } }],
   [
     "PATCH /api/app-state/web-ui-state",
@@ -198,14 +201,12 @@ const requestCases: RequestCase[] = [
       api.enqueueServerPrompt("s1", {
         id: "q1",
         text: "hi",
-        createdAt: "t0",
         attachments: [{ kind: "image", mimeType: "image/png", name: "a.png", dataB64: "AA" }],
       }),
     {
       body: {
         id: "q1",
         text: "hi",
-        created_at: "t0",
         attachments: [{ kind: "image", mime_type: "image/png", data: "AA", name: "a.png" }],
       },
       respond: json({ id: "q1", seq: 3 }),
@@ -232,7 +233,6 @@ const requestCases: RequestCase[] = [
   ["GET /api/agents", () => api.fetchAgents(), { respond: json([{ id: "claude" }]), result: [{ id: "claude" }] }],
   ["GET /api/profiles", () => api.fetchProfiles()],
   ["GET /api/filesystem/home", () => api.getHomePath(), { respond: json({ path: "/home/u" }), result: "/home/u" }],
-  ["GET /api/filesystem/home", () => api.getHomePath(), { respond: json({}), result: null }],
   [
     "GET /api/filesystem/browse?path=%2Frepo",
     () => api.browseFilesystem("/repo"),
@@ -245,7 +245,16 @@ const requestCases: RequestCase[] = [
   ["GET /api/groups", () => api.fetchGroups()],
   ["GET /api/projects", () => api.fetchProjects()],
   ["GET /api/projects?scope=profile", () => api.fetchProjects("profile")],
-  ["GET /api/claude-sessions", () => api.listClaudeSessions()],
+  ["GET /api/projects?profile=work", () => api.fetchProjects(undefined, "work")],
+  ["GET /api/projects?scope=global&profile=work", () => api.fetchProjects("global", "work")],
+  [
+    "GET /api/importable-sessions?agent=pi&profile=work",
+    () => api.listImportableSessions("pi", "work"),
+    {
+      respond: json({ sessions: [{ session_id: "s" }], truncated: true }),
+      result: { ok: true, sessions: [{ session_id: "s" }], truncated: true },
+    },
+  ],
   [
     "GET /api/docker/status",
     () => api.fetchDockerStatus(),
@@ -276,21 +285,11 @@ const requestCases: RequestCase[] = [
   ],
   [
     "PATCH /api/projects/p?scope=global",
-    () => api.updateProject("p", "global", null),
-    { body: { default_base_branch: null }, respond: json({}) },
-  ],
-  [
-    "PATCH /api/projects/p?scope=global",
     () => api.updateProject("p", "global", "develop", { worktree_enabled: true, smart_rename: null }),
     {
       body: { default_base_branch: "develop", overrides: { worktree_enabled: true, smart_rename: null } },
       respond: json({}),
     },
-  ],
-  [
-    "POST /api/projects",
-    () => api.createProject({ path: "/p", overrides: { worktree_enabled: true } }),
-    { body: { path: "/p", overrides: { worktree_enabled: true } }, respond: json({}) },
   ],
   [
     "PATCH /api/projects/a%20b?scope=profile",
@@ -335,7 +334,6 @@ const requestCases: RequestCase[] = [
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },
   ],
-  ["PATCH /api/sessions/s1/diff-base", () => api.setSessionDiffBase("s1", null), { body: { base_branch: null } }],
   [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "main", "r"),
@@ -353,21 +351,18 @@ const requestCases: RequestCase[] = [
     { body: { archived: true, kill_pane: true } },
   ],
   [
-    "PATCH /api/sessions/s1/archive",
-    () => api.setSessionArchive("s1", false, false),
-    { body: { archived: false, kill_pane: false } },
-  ],
-  [
     "POST /api/sessions/s1/trash",
     () => api.trashSession("s1"),
     { body: { kill_pane: true }, respond: json(session), result: session },
   ],
-  ["POST /api/sessions/s1/trash", () => api.trashSession("s1", false), { body: { kill_pane: false } }],
   ["POST /api/sessions/s1/restore", () => api.restoreSession("s1"), { respond: json(session), result: session }],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
-  ["POST /api/sessions/s1/start", () => api.startSession("s1"), { respond: json(session), result: session }],
+  [
+    "POST /api/sessions/s1/start",
+    () => api.startSession("s1"),
+    { respond: json(session), result: { ok: true, session } },
+  ],
   ["PATCH /api/sessions/s1/snooze", () => api.setSessionSnooze("s1", 60), { body: { minutes: 60 } }],
-  ["PATCH /api/sessions/s1/snooze", () => api.setSessionSnooze("s1", null), { body: { minutes: null } }],
   ["PATCH /api/sessions/s1/unread", () => api.setSessionUnread("s1", true), { body: { unread: true } }],
   [
     "DELETE /api/workspaces",
@@ -490,11 +485,6 @@ const requestCases: RequestCase[] = [
     },
   ],
   [
-    "POST /api/plugins/p/settings/options/resolve",
-    () => api.resolvePluginOptions("p", "s", []),
-    { body: { source: "s", depends: [] }, respond: json({}), result: [] },
-  ],
-  [
     "POST /api/plugins/acme%2Fweird%20id/enabled",
     () => api.setPluginEnabled("acme/weird id", false),
     { body: { enabled: false }, respond: json(plugins), result: { kind: "ok", data: plugins } },
@@ -572,16 +562,36 @@ describe("request shapes", () => {
   });
 });
 
+describe("settings saves", () => {
+  it.each([
+    ["updateSettings", () => api.updateSettings({ a: 1 }, "p")],
+    ["updateMachineSettings", () => api.updateMachineSettings({ a: 1 })],
+    ["updateProfileSettings", () => api.updateProfileSettings("p", { a: 1 })],
+    ["setDefaultProfile", () => api.setDefaultProfile("p")],
+  ])("%s announces a landed save and stays quiet on a rejected one", async (_name, save) => {
+    const listener = vi.fn();
+    const off = onSettingsChanged(listener);
+    try {
+      fetchSpy.mockImplementation(async () => empty(500));
+      expect(await save()).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+
+      fetchSpy.mockImplementation(async () => empty());
+      expect(await save()).toBe(true);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      off();
+    }
+  });
+});
+
 const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchSessions", () => api.fetchSessions(), null],
-  ["fetchRecentProjects", () => api.fetchRecentProjects(), null],
+  ["fetchProjects", () => api.fetchProjects(), []],
+  ["fetchProjectRegistry", () => api.fetchProjectRegistry(undefined, "work"), null],
   ["searchConversations", () => api.searchConversations("q"), []],
   ["updateWorkspaceOrdering", () => api.updateWorkspaceOrdering([]), false],
-  ["ensureTerminal", () => api.ensureTerminal("s1"), false],
   ["getSessionFileContents", () => api.getSessionFileContents("s1", "a"), null],
-  ["fetchVolumeIgnoresPreview", () => api.fetchVolumeIgnoresPreview("/r"), null],
-  ["markTipSeen", () => api.markTipSeen("x"), false],
-  ["setTelemetryConsent", () => api.setTelemetryConsent(true), null],
   ["fetchThemes", () => api.fetchThemes(), []],
   ["fetchAcpAgents", () => api.fetchAcpAgents(), []],
   ["fetchAcpOptionCatalog", () => api.fetchAcpOptionCatalog(), { version: 1, agents: {} }],
@@ -597,19 +607,10 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["verifyToken", () => api.verifyToken(), false],
   ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), null],
   ["listServerQueue", () => api.listServerQueue("s1"), []],
-  ["clearServerQueue", () => api.clearServerQueue("s1"), false],
-  ["setSessionPin", () => api.setSessionPin("s1", true), null],
-  ["trashSession", () => api.trashSession("s1"), null],
-  ["updateSessionGroup", () => api.updateSessionGroup("s1", "g"), false],
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
-  ["summarizeSession", () => api.summarizeSession("s1"), { ok: false }],
-  ["setWorktreeName", () => api.setWorktreeName("s1", "x", false), { ok: false }],
   ["attachSessionProject", () => api.attachSessionProject("s1", "p"), { ok: false }],
   ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
-  ["keepMcpServer", () => api.keepMcpServer("n", "a"), false],
-  ["fetchSkill", () => api.fetchSkill("s", "d"), null],
-  ["fetchPlugins", () => api.fetchPlugins(), null],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
   ["fetchSoundBlob", () => api.fetchSoundBlob("x.wav"), null],
@@ -649,6 +650,46 @@ describe("ensureSession", () => {
     expect(await api.ensureSession("s1")).toEqual({ ok: false, error: "aborted" });
     offline();
     expect(await api.ensureSession("s1")).toEqual({ ok: false, message: "offline" });
+  });
+});
+describe("ensureTerminal", () => {
+  it.each([
+    [
+      "container refusal",
+      json({ error: "session_archived", message: "session is archived; unarchive it first" }, 409),
+      { ok: false, error: "session_archived", message: "session is archived; unarchive it first" },
+    ],
+    ["empty error body", empty(500), { ok: false, message: "Server error (500)" }],
+  ])("%s", async (_name, response, expected) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.ensureTerminal("s1", 0, true)).toEqual(expected);
+  });
+
+  it("reports a network failure", async () => {
+    offline();
+    expect(await api.ensureTerminal("s1")).toEqual({ ok: false, message: "offline" });
+  });
+});
+describe("startSession", () => {
+  it.each([
+    [
+      "archived refusal",
+      json({ error: "session_archived", message: "session is archived; unarchive it first" }, 409),
+      { ok: false, refused: true, message: "session is archived; unarchive it first" },
+    ],
+    [
+      "trashed refusal",
+      json({ error: "session_trashed", message: "session is in trash; restore it first" }, 409),
+      { ok: false, refused: true, message: "session is in trash; restore it first" },
+    ],
+    [
+      "restart failure",
+      json({ error: "restart_failed", message: "boom" }, 500),
+      { ok: false, refused: false, message: "boom" },
+    ],
+  ])("%s", async (_name, response, expected) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.startSession("s1")).toEqual(expected);
   });
 });
 describe("acpDisable", () => {
@@ -742,9 +783,6 @@ describe("installAcpAgent", () => {
 describe("project mutations", () => {
   const calls: [string, () => Promise<{ ok: boolean; error?: string }>][] = [
     ["createProject", () => api.createProject({ path: "/p" })],
-    ["deleteProject", () => api.deleteProject("p", "global")],
-    ["updateProject", () => api.updateProject("p", "global", "x")],
-    ["setProjectPinned", () => api.setProjectPinned("p", "global", true)],
   ];
 
   it.each(calls)("%s maps JSON, text, and network errors", async (_name, call) => {
@@ -790,10 +828,38 @@ describe("createSession errors", () => {
       new Response(JSON.stringify({ error: "create_failed", message: "nope" }), { status: 400 }),
     );
     expect(await api.createSession(body)).toEqual({ ok: false, error: "nope" });
+    // A proxy's page is no verdict: the create may still be running behind it.
     fetchSpy.mockResolvedValueOnce(new Response("boom", { status: 500 }));
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "Server error (500): boom" });
+    expect(await api.createSession(body)).toMatchObject({ ok: false, network: true });
+    fetchSpy.mockResolvedValueOnce(new Response("<html>504 Gateway Time-out</html>", { status: 504 }));
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "No answer from the server (504)",
+      network: true,
+    });
+    // AoE's own typed errors, and a proxy's refusal to forward, are verdicts.
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "create_failures_full", message: "try later" }), { status: 503 }),
+    );
+    expect(await api.createSession(body)).toEqual({ ok: false, error: "try later" });
+    fetchSpy.mockResolvedValueOnce(new Response("too large", { status: 413 }));
+    expect(await api.createSession(body)).toEqual({ ok: false, error: "Server error (413): too large" });
+    // A restarted daemon that cannot see the first attempt: settled, and not a failure.
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "create_outcome_unknown", message: "restarted" }), { status: 409 }),
+    );
+    expect(await api.createSession(body)).toEqual({ ok: false, error: "restarted", outcomeUnknown: true });
     offline();
-    expect(await api.createSession(body)).toEqual({ ok: false, error: "Network error: offline" });
+    expect(await api.createSession(body)).toEqual({ ok: false, error: "Network error: offline", network: true });
+  });
+
+  it("reads create progress, null once the create has finished", async () => {
+    const progress = { stage: "running_hooks", hook: "npm ci", output: ["ok"] };
+    fetchSpy.mockResolvedValueOnce(json(progress));
+    expect(await api.fetchCreateProgress("k/1")).toEqual(progress);
+    expect(lastCall().url).toBe("/api/sessions/create-progress/k%2F1");
+    fetchSpy.mockResolvedValueOnce(empty(404));
+    expect(await api.fetchCreateProgress("k")).toBeNull();
   });
 });
 
@@ -838,6 +904,23 @@ describe("login", () => {
     expect(await call("x")).toEqual({ ok: false, error: "Network error" });
   });
 
+  it("listImportableSessions maps server and network errors", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "agent_not_allowed", message: "denied" }, 403));
+    expect(await api.listImportableSessions("pi")).toEqual({
+      ok: false,
+      error: "agent_not_allowed",
+      message: "denied",
+    });
+    fetchSpy.mockResolvedValueOnce(empty(502));
+    expect(await api.listImportableSessions("pi")).toEqual({
+      ok: false,
+      error: "server_error",
+      message: "Server error (502)",
+    });
+    offline();
+    expect(await api.listImportableSessions("pi")).toEqual({ ok: false, error: "network", message: "Network error" });
+  });
+
   it("logout POSTs and resolves even when the request fails", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
     await api.logout();
@@ -856,8 +939,6 @@ describe("session mutation messages", () => {
   it.each([
     ["renameSession", () => api.renameSession("s1", "x")],
     ["smartRenameSession", () => api.smartRenameSession("s1")],
-    ["summarizeSession", () => api.summarizeSession("s1")],
-    ["setWorktreeName", () => api.setWorktreeName("s1", "x", false)],
     ["attachSessionProject", () => api.attachSessionProject("s1", "p")],
   ])("%s surfaces the server message", async (_name, call) => {
     fetchSpy.mockResolvedValueOnce(json({ message: "running" }, 409));

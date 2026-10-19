@@ -33,8 +33,8 @@ use layout::*;
 
 pub(crate) use container::{omp_poll_fn_sandboxed, try_capture_omp_session_id_in_container};
 pub(crate) use layout::{
-    host_launcher_environment, omp_host_routing_environment, read_container_environment,
-    resolve_omp_store_layout, resolve_omp_store_layout_in_container_with_environment,
+    omp_host_routing_environment, read_container_environment, resolve_omp_store_layout,
+    resolve_omp_store_layout_in_container_with_environment,
     resolve_omp_store_layout_with_environment,
 };
 pub(crate) use options::{reject_omp_secret_args, OmpCliCaptureOptions};
@@ -573,7 +573,7 @@ fn omp_source_observation(
         .to_path_buf()];
     source.filesystem = filesystem;
     observation.execution = Some(active.clone());
-    observation.source = Some(source);
+    observation.scope_to(source);
     observation.transcript_path = Some(path);
     Ok(observation)
 }
@@ -663,8 +663,7 @@ pub(crate) fn omp_poll_fn(
         if refreshed != identity {
             return None;
         }
-        let exclusion =
-            super::compose_exclusion(&instance_id, &extra_excludes, captured.source.as_ref());
+        let exclusion = super::compose_exclusion(&instance_id, &extra_excludes, captured.source());
         (!exclusion.contains(&captured.sid)).then_some(captured)
     }
 }

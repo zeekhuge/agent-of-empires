@@ -1,9 +1,12 @@
 //! Shared helpers for integration tests, declared from `main.rs`.
 
+#[cfg(debug_assertions)]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+#[cfg(debug_assertions)]
 use tokio::process::Command;
 
 /// Hermetic tmux socket shared by the lib and by raw `tmux` calls, and set on
@@ -67,12 +70,19 @@ pub fn shim_node() -> Result<&'static Path, String> {
     .map_err(Clone::clone)
 }
 
-/// True when the effective uid is 0. Root bypasses the Unix DAC permission
-/// bits, so a test that injects a write failure by making a dir read-only
-/// cannot make the write fail and must skip rather than assert `is_err()`.
-#[cfg(unix)]
-pub fn running_as_root() -> bool {
-    nix::unistd::geteuid().is_root()
+/// Keeps a spawned or in-process aoe off the developer's systemd user manager.
+pub const SYSTEMD_OFF: &str = "[systemd]\nenabled = false\n";
+
+/// Appends [`SYSTEMD_OFF`] to the `config.toml` in `app_dir`.
+pub fn disable_systemd_scopes(app_dir: &Path) {
+    use std::io::Write;
+    std::fs::create_dir_all(app_dir).expect("create app dir");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(app_dir.join("config.toml"))
+        .expect("open config.toml");
+    writeln!(file, "\n{SYSTEMD_OFF}").expect("write config.toml");
 }
 
 /// Point `HOME` (and `XDG_CONFIG_HOME`) at a fresh temp dir; drop the guard to
@@ -115,6 +125,7 @@ pub struct EnvGuard {
 }
 
 impl EnvGuard {
+    #[cfg(debug_assertions)]
     pub fn from_pairs(pairs: &[(&'static str, &'static str)]) -> Self {
         let mut guard = Self::new(&[]);
         for (key, value) in pairs {
@@ -172,6 +183,7 @@ impl TestHome {
 ///
 /// Returns the `--socket` path, from which `AcpClient::attach` derives the
 /// control sibling, and a guard holding the runner and its temp dir open.
+#[cfg(debug_assertions)]
 pub async fn spawn_runner_with_shim(
     session_id: &str,
     env: &[(&str, String)],
@@ -298,12 +310,14 @@ pub async fn spawn_runner_with_shim(
     )
 }
 
+#[cfg(debug_assertions)]
 /// Dropping this kills the runner, which takes the shim with it.
 pub struct RunnerGuard {
     _child: tokio::process::Child,
     _temp: tempfile::TempDir,
 }
 
+#[cfg(debug_assertions)]
 /// Bind ephemeral, drop, return the port. The TOCTOU window before the caller
 /// binds is acceptable under `#[serial]`.
 pub fn pick_free_port() -> u16 {
@@ -311,6 +325,7 @@ pub fn pick_free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+#[cfg(debug_assertions)]
 /// Poll-connect `127.0.0.1:port` until it succeeds or `deadline` elapses.
 pub fn wait_for_port(port: u16, deadline: Duration) -> bool {
     let start = Instant::now();

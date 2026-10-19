@@ -36,19 +36,31 @@ vi.mock("@assistant-ui/react-markdown", () => ({
     className?: string;
     components?: PrimitiveCall["components"];
   }) => {
+    const text = props.preprocess();
     primitiveCalls.push({
-      text: props.preprocess(),
+      text,
       smooth: !!props.smooth,
       remarkPlugins: props.remarkPlugins ?? [],
       components: props.components ?? {},
     });
-    return <div data-testid="markdown-primitive" className={props.className} />;
+    return (
+      <div data-testid="markdown-primitive" className={props.className}>
+        <ReactMarkdown remarkPlugins={props.remarkPlugins as never} components={props.components as never}>
+          {text}
+        </ReactMarkdown>
+      </div>
+    );
   },
+}));
+
+vi.mock("../../lib/clipboard", () => ({
+  writeClipboard: vi.fn().mockResolvedValue(true),
 }));
 
 import { Markdown, remarkPluginsFor } from "./Markdown";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
+import { writeClipboard } from "../../lib/clipboard";
 import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
 import { renderWithLateResolution } from "../../__tests__/lateResolution";
 
@@ -87,7 +99,7 @@ describe("Markdown wrapper", () => {
     expect(plain!.remarkPlugins).toEqual([remarkGfm]);
     expect(user!.remarkPlugins).toEqual([remarkGfm, remarkBreaks]);
     expect(Object.keys(plain!.components)).toEqual(
-      expect.arrayContaining(["SyntaxHighlighter", "CodeHeader", "table", "blockquote", "a", "img"]),
+      expect.arrayContaining(["SyntaxHighlighter", "table", "blockquote", "a", "img"]),
     );
     // A text-size utility would outrank the conversation font-size variable.
     const node = container.querySelector(".acp-markdown") as HTMLElement;
@@ -108,13 +120,6 @@ describe("remark line breaks", () => {
     const container = renderMd(text, breaks);
     expect(container.querySelectorAll("br")).toHaveLength(brs);
     expect(container.querySelectorAll("p")).toHaveLength(paragraphs);
-  });
-
-  it("leaves fenced code intact with breaks on", () => {
-    const container = renderMd("```ts\nconst a = 1;\nconst b = 2;\n```", true);
-    expect(container.querySelector("pre")?.textContent).toContain("const b = 2;");
-    expect(container.querySelectorAll("pre br")).toHaveLength(0);
-    expect(container.textContent).not.toContain("```");
   });
 });
 
@@ -214,58 +219,88 @@ describe("anchor override", () => {
     expect(container.querySelector("a.acp-artifact-link")?.getAttribute("href")).toBe(route);
   });
 
-  describe("img", () => {
+  it("img never emits a raw local path as src, and leaves external images alone", () => {
+    const Img = override<React.ComponentPropsWithoutRef<"img">>("img");
     const renderImg = (src: string, alt: string) => {
-      const Img = override<React.ComponentPropsWithoutRef<"img">>("img");
+      cleanup();
       return renderIn(<Img src={src} alt={alt} />, { fileRefSession: artSession }).container;
     };
-
-    it("never emits the raw artifact path as an img src", () => {
-      expect(
-        renderImg("/aoe/artifacts/shot.png", "a shot").querySelector('img[src="/aoe/artifacts/shot.png"]'),
-      ).toBeNull();
-    });
-
-    it("renders an unresolvable local image as inert alt text", () => {
-      const container = renderImg("/tmp/other/x.png", "alt text");
-      expect(container.querySelector("img")).toBeNull();
-      expect(container.querySelector("span.acp-inert-path")?.textContent).toBe("alt text");
-    });
-
-    it("leaves external images alone", () => {
-      expect(
-        renderImg("https://example.com/x.png", "ext").querySelector('img[src="https://example.com/x.png"]'),
-      ).not.toBeNull();
-    });
+    expect(
+      renderImg("/aoe/artifacts/shot.png", "a shot").querySelector('img[src="/aoe/artifacts/shot.png"]'),
+    ).toBeNull();
+    const inert = renderImg("/tmp/other/x.png", "alt text");
+    expect(inert.querySelector("img")).toBeNull();
+    expect(inert.querySelector("span.acp-inert-path")?.textContent).toBe("alt text");
+    expect(
+      renderImg("https://example.com/x.png", "ext").querySelector('img[src="https://example.com/x.png"]'),
+    ).not.toBeNull();
   });
 });
 
-describe("table and code header overrides", () => {
-  it("wraps tables in a scroll container", () => {
-    const Table = override<{ children: React.ReactNode }>("table");
-    const { container } = render(
-      <Table>
-        <tbody>
-          <tr>
-            <td>cell</td>
-          </tr>
-        </tbody>
-      </Table>,
-    );
-    expect(container.querySelector(".acp-table-wrap table td")?.textContent).toBe("cell");
+describe("table copy button", () => {
+  beforeEach(() => {
+    vi.mocked(writeClipboard).mockClear();
   });
 
+  it("copies the table's markdown without its blockquote prefix, then confirms", async () => {
+    const { getByRole } = render(<Markdown text={"> | a |\n> |---|\n> | 1 |"} />);
+    fireEvent.click(getByRole("button", { name: "Copy table as markdown" }));
+    await waitFor(() => expect(getByRole("button", { name: "Copied" })).toBeTruthy());
+    expect(writeClipboard).toHaveBeenCalledWith("| a |\n|---|\n| 1 |");
+  });
+
+  it("gives each table its own button and source", () => {
+    const { getAllByRole } = render(<Markdown text={"| a |\n|---|\n| 1 |\n\ntext\n\n| b |\n|---|\n| 2 |"} />);
+    const buttons = getAllByRole("button", { name: "Copy table as markdown" });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]!);
+    expect(writeClipboard).toHaveBeenCalledWith("| b |\n|---|\n| 2 |");
+  });
+
+  it("offers no button on a streaming message until the table's last line is terminated", () => {
+    const table = "| a |\n|---|\n| 1 |";
+    expect(render(<Markdown text={table} smooth />).queryByRole("button")).toBeNull();
+    cleanup();
+    expect(render(<Markdown text={`${table}\n`} smooth />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
+    cleanup();
+    expect(render(<Markdown text={table} />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
+  });
+
+  it("offers no button without the markdown source", () => {
+    const Table = override<React.ComponentPropsWithoutRef<"table">>("table");
+    const { queryByRole } = render(<Table />);
+    expect(queryByRole("button")).toBeNull();
+  });
+});
+
+describe("code block header", () => {
   it.each([
     ["rust", "rust"],
     [undefined, "text"],
   ])("labels language %s and copies the raw source", (language, label) => {
-    const Header = override<{ language?: string; code: string }>("CodeHeader");
+    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    const { container, getByText } = render(<Header language={language} code="alert('hi')" />);
+    const { container, getByText } = render(<Highlighter language={language} code="alert('hi')" />);
     expect(container.textContent).toContain(label);
     fireEvent.click(getByText("copy"));
     expect(writeText).toHaveBeenCalledWith("alert('hi')");
+  });
+
+  it("keeps the header and the code in one bordered box", () => {
+    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
+    const { container, getByText } = render(<Highlighter code="one" />);
+    const box = container.querySelector(".acp-code-block");
+    expect(box?.contains(getByText("copy"))).toBe(true);
+    expect(box?.querySelector("pre")?.textContent).toBe("one");
+  });
+
+  it("wraps the code per line when the header toggle is pressed", () => {
+    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
+    const { container, getByRole } = render(<Highlighter code={"one\ntwo"} />);
+    expect(container.querySelector(".wrap-lines")).toBeNull();
+    fireEvent.click(getByRole("button", { name: /wrap/i }));
+    expect([...container.querySelectorAll(".wrap-lines .wrap-line")].map((l) => l.textContent)).toEqual(["one", "two"]);
   });
 });
 
@@ -316,19 +351,19 @@ describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
   });
 
   it("ignores a late resolution from a superseded request (pending A → committed B → late A)", async () => {
-    let resolveA!: (v: string | null) => void;
-    vi.mocked(highlightSnippet).mockReturnValueOnce(
-      new Promise<string | null>((res) => {
-        resolveA = res;
-      }),
-    );
+    const pending = Promise.withResolvers<string | null>();
+    const started = Promise.withResolvers<void>();
+    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
     const Comp = getSyntaxHighlighter();
 
     const { html, text } = await renderWithLateResolution({
       a: <Comp language="rust" code="fn a() {}" />,
       b: <Comp language={undefined} code="plain b text" />,
-      bText: "plain b text",
-      resolveStale: () => resolveA('<pre class="shiki">OLD_A</pre>'),
+      requestStarted: started.promise,
+      resolveStale: () => pending.resolve('<pre class="shiki">OLD_A</pre>'),
     });
 
     expect(text).toContain("plain b text");

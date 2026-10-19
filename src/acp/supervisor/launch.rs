@@ -10,7 +10,7 @@ use super::agents::{
     apply_agent_command_override, log_wrapper_substitution, wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
-use super::teardown::tear_down_runner;
+use super::teardown::{release_scope, tear_down_runner};
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
@@ -25,9 +25,13 @@ use crate::session::SandboxInfo;
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn a structured view worker for the given session.
-    pub async fn spawn(&self, req: SpawnRequest) -> Result<(), SupervisorError> {
+    pub async fn spawn(
+        &self,
+        req: SpawnRequest,
+        authority: crate::process::worker_registry::ResumeAuthority,
+    ) -> Result<(), SupervisorError> {
         match self
-            .begin_resume(&req.session_id, ResumeKind::Spawn)
+            .begin_resume(&req.session_id, ResumeKind::Spawn, authority)
             .await?
         {
             ResumeReservationOutcome::Reserved(r) => self.spawn_inner(req, r).await,
@@ -43,10 +47,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
         kind: ResumeKind,
+        authority: crate::process::worker_registry::ResumeAuthority,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
-        // Held so a concurrent shutdown observes the lease or its absence, never a torn state.
+        let observed_stop = worker_registry::stop_intent(session_id)
+            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
+        // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
+        worker_registry::admit_resume(session_id, authority, &observed_stop)
+            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
         let mut table = lock_recover(&self.lifecycle);
+        if authority == crate::process::worker_registry::ResumeAuthority::Explicit {
+            table.forget_stale_cancel(session_id);
+        }
         let lease = match table.admit(session_id, kind) {
             Ok(lease) => lease,
             Err(AdmitError::AlreadyPresent) => return Ok(ResumeReservationOutcome::AlreadyPresent),
@@ -103,6 +115,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             stored_id = ?config.stored_acp_session_id,
             "spawning structured view worker"
         );
+        // The hooks above may re-enter aoe, so the lifecycle lock is taken only for each check.
+        admit_durable_launch(&req).await?;
         // Clear a partial replay from a failed import before session/load re-emits it.
         if config.seed_history_replay {
             self.sink.clear_session_events(session_id);
@@ -131,6 +145,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         };
 
+        // A peer that archived or trashed the row during the handshake wins: retire the runner.
+        if let Err(refused) = admit_durable_launch(&req).await {
+            drop(client);
+            self.reap_failed_launch(&lease).await;
+            return Err(refused);
+        }
+
         if warmup_guard.is_some() {
             lock_recover(&self.warmed_up_agents).insert(req.agent.clone());
         }
@@ -141,9 +162,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         let inbound = client
             .take_inbound()
             .expect("freshly spawned AcpClient always has inbound receiver");
-        let identity = client.runner_pid().map(|pid| RunnerIdentity {
-            pid,
-            generation: lease.epoch(),
+        let identity = client.runner_pid().map(|pid| {
+            worker_registry::load(session_id)
+                .ok()
+                .flatten()
+                .filter(|record| record.pid == pid && record.generation == lease.epoch())
+                .map(|record| RunnerIdentity::from_record(&record))
+                .unwrap_or(RunnerIdentity {
+                    pid,
+                    generation: lease.epoch(),
+                    birth_fingerprint: None,
+                })
         });
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
@@ -229,31 +258,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             req.effort.clone(),
         );
 
-        let mut host_environment = Vec::new();
-        if req.sandbox_info.is_none() {
-            // Trusted global/profile configuration; repo overrides cannot contribute it.
-            host_environment = crate::session::environment::resolve_host_environment_pairs(
-                &resolved_cfg.environment,
-            );
-            if !resolved_cfg.host_hooks.before_session.is_empty() {
-                let minted = before_session_env(
-                    &req.session_id,
-                    &req.tool,
-                    req.source_profile.clone().unwrap_or_default(),
-                    req.cwd.clone(),
-                )
-                .await
-                .map_err(|e| {
-                    SupervisorError::InvalidAgentCommand(format!(
-                        "before_session hook task failed: {e}"
-                    ))
-                })?
-                .map_err(|e| {
-                    SupervisorError::Acp(AcpError::Spawn(format!("before_session hook: {e}")))
-                })?;
-                overlay_env(&mut host_environment, minted);
-            }
-        }
+        let (base_host_environment, mut host_environment) = if req.sandbox_info.is_none() {
+            host_spawn_environment(
+                &resolved_cfg,
+                &req.session_id,
+                &req.tool,
+                req.source_profile.clone().unwrap_or_default(),
+                req.cwd.clone(),
+            )
+            .await?
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
@@ -346,6 +362,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 additional_dirs: req.additional_dirs.clone(),
                 provider_env,
                 host_environment,
+                base_host_environment,
                 default_effort: effort,
                 default_effort_explicit: req.effort_explicit,
                 default_mode: acp_defaults.and_then(|defaults| defaults.mode()),
@@ -361,6 +378,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
+                provider_routing: req
+                    .provider
+                    .as_deref()
+                    .and_then(crate::session::environment::provider_override_env)
+                    .unwrap_or_default(),
             },
             context_reset,
         ))
@@ -381,7 +403,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         let lease = reservation.lease().clone();
         let client = Arc::new(client);
         let mut workers = self.workers.lock().await;
-        let install = lock_recover(&self.lifecycle).install(&lease, identity);
+        if worker_registry::stop_requested(session_id) {
+            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+        }
+        let mut install = lock_recover(&self.lifecycle).install(&lease, identity);
+        if install.is_ok() && worker_registry::stop_requested(session_id) {
+            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+            install = Err(InstallError::Cancelled {
+                reason: "user_stopped".into(),
+            });
+        }
         if let Err(refusal) = install {
             drop(workers);
             let _ = client.shutdown().await;
@@ -445,24 +476,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(client)
     }
 
-    /// Retire a runner a failed spawn left behind under this lease's generation.
+    /// Retire a runner a failed spawn left behind under this lease's generation
+    /// and release the scope it created, while the lease still holds the
+    /// session. A first launch has no previous runner to keep. Under a pending
+    /// stop the scope is released even when no runner of this generation exists.
     async fn reap_failed_launch(&self, lease: &Lease) {
         let session_id = lease.session_id();
-        let Ok(Some(record)) = worker_registry::load(session_id) else {
-            return;
+        let identity = worker_registry::load(session_id)
+            .ok()
+            .flatten()
+            .filter(|record| record.generation == lease.epoch())
+            .map(|record| RunnerIdentity::from_record(&record));
+        // One lock: a stop landing after the conversion sees `AlreadyStopping`,
+        // so the pending-stop check must be read in the same critical section.
+        let (stop_pending, converted) = {
+            let mut table = lock_recover(&self.lifecycle);
+            let stop_pending = table.cancel_requested(lease).is_some();
+            let converted = identity.is_some() && table.convert_to_stopping(lease);
+            if converted {
+                table.owe_sweep(lease);
+            }
+            (stop_pending, converted)
         };
-        if record.generation != lease.epoch() {
-            return;
+        if converted {
+            let settlement = tear_down_runner(&*self.process_control, session_id, identity).await;
+            self.settle_sweeping_if_owed(lease, settlement).await;
+        } else if stop_pending {
+            release_scope(&self.process_control, session_id).await;
         }
-        let identity = RunnerIdentity {
-            pid: record.pid,
-            generation: record.generation,
-        };
-        if !lock_recover(&self.lifecycle).convert_to_stopping(lease) {
-            return;
-        }
-        let settlement = tear_down_runner(&*self.process_control, session_id, Some(identity)).await;
-        self.settle(lease, settlement);
     }
 
     /// Tear down a built worker whose install the lifecycle table refused.
@@ -482,7 +523,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                     %reason,
                     "resume cancelled by a concurrent shutdown; runner torn down"
                 );
-                self.settle(lease, settlement);
+                // The refused install left this lease stopping and owing the
+                // sweep, which holds off a replacement start until the settle.
+                self.settle_sweeping_if_owed(lease, settlement).await;
                 self.publish_next(session_id, &Event::Stopped { reason });
             }
             InstallError::Stale => {
@@ -506,7 +549,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         in_flight_turn: bool,
         sandbox: Option<SandboxInfo>,
     ) -> Result<(), SupervisorError> {
-        match self.begin_resume(&session_id, ResumeKind::Attach).await? {
+        match self
+            .begin_resume(
+                &session_id,
+                ResumeKind::Attach,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await?
+        {
             ResumeReservationOutcome::Reserved(r) => {
                 self.attach_inner(session_id, cwd, additional_dirs, in_flight_turn, sandbox, r)
                     .await
@@ -533,10 +583,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Some(r) if worker_registry::is_record_live(&r) => r,
             _ => return Err(SupervisorError::UnknownSession(session_id)),
         };
-        let identity = RunnerIdentity {
-            pid: record.pid,
-            generation: record.generation,
-        };
+        let identity = RunnerIdentity::from_record(&record);
         lock_recover(&self.lifecycle).note_generation(&session_id, record.generation);
 
         let agent_key = if record.agent_key.is_empty() {
@@ -559,14 +606,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                  permits; terminating it instead of reattaching"
             );
             let id = session_id.clone();
-            if let Err(e) =
-                tokio::task::spawn_blocking(move || worker_registry::terminate(&id)).await
-            {
+            if !matches!(
+                tokio::task::spawn_blocking(move || worker_registry::terminate(&id)).await,
+                Ok(Ok(()))
+            ) {
                 warn!(
                     target: "acp.supervisor",
                     session = %session_id,
-                    "terminate task for a disallowed worker failed: {e}; the next \
-                     reconciler tick retries"
+                    "disallowed worker termination remains unproven; the next reconciler tick retries"
                 );
             }
             return Err(SupervisorError::AgentNotAllowed(agent_key));
@@ -601,7 +648,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let context_reset = if sandbox.as_ref().is_some_and(|info| info.enabled) {
             let profile = record.source_profile.clone().unwrap_or_default();
             let id = session_id.clone();
-            let native_agent = crate::acp::agent_profiles::resolve(&agent_key).native_config_agent;
+            let native_agent = if record.prime_runtime.is_some() {
+                Some("prime-agent")
+            } else {
+                crate::acp::agent_profiles::resolve(&agent_key).native_config_agent
+            };
             let generation = reservation.lease().epoch();
             let context = tokio::task::spawn_blocking(move || {
                 crate::migrations::v033_isolate_sandbox_content::prepare_acp_context(
@@ -712,6 +763,63 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
     true
 }
 
+/// Recheck the stored row under its lifecycle lock: the caller's check ran before
+/// `spawn_config` awaited the `before_session` hook. Refuses an archived or trashed row, or one
+/// purged since. A request without a source profile has no stored row to check.
+async fn admit_durable_launch(req: &SpawnRequest) -> Result<(), SupervisorError> {
+    let Some(profile) = req.source_profile.clone() else {
+        return Ok(());
+    };
+    let session_id = req.session_id.clone();
+    let spawn_error = |e: anyhow::Error| {
+        SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {e:#}")))
+    };
+    tokio::task::spawn_blocking(move || {
+        let storage = crate::session::Storage::new_unwatched(&profile).map_err(spawn_error)?;
+        let _lock = storage
+            .acquire_instance_lifecycle_lock(&session_id)
+            .map_err(spawn_error)?;
+        let stored = storage
+            .load()
+            .map_err(spawn_error)?
+            .into_iter()
+            .find(|row| row.id == session_id);
+        match stored {
+            None => Err(SupervisorError::SessionGone(session_id)),
+            Some(row) => row.ensure_startable().map_err(SupervisorError::Blocked),
+        }
+    })
+    .await
+    .map_err(|e| SupervisorError::Acp(AcpError::Spawn(format!("launch admission task: {e}"))))?
+}
+
+/// Unsandboxed host environment as `(base, host)`: trusted global/profile `[environment]` pairs
+/// (repo overrides cannot contribute them), then `host` overlays the before_session hook output.
+pub(crate) async fn host_spawn_environment(
+    cfg: &crate::session::Config,
+    session_id: &str,
+    tool: &str,
+    profile: String,
+    cwd: PathBuf,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), SupervisorError> {
+    let base = crate::session::environment::resolve_host_environment_pairs(&cfg.environment);
+    let mut host = base.clone();
+    if !cfg.host_hooks.before_session.is_empty() {
+        let minted = before_session_env(session_id, tool, profile, cwd)
+            .await
+            .map_err(|e| {
+                SupervisorError::InvalidAgentCommand(format!(
+                    "before_session hook task failed: {e}"
+                ))
+            })?
+            .map_err(|e| {
+                SupervisorError::Acp(AcpError::Spawn(format!("before_session hook: {e}")))
+            })?;
+        overlay_env(&mut host, minted);
+    }
+    Ok((base, host))
+}
+
 /// Run the profile's `before_session` host hooks and return the env they mint.
 pub(super) async fn before_session_env(
     session_id: &str,
@@ -746,14 +854,11 @@ pub(super) fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, 
         env.push((key, value));
     }
 }
-/// Pins a structured Claude worker to its store and returns the directory its
-/// `.claude.json` is then read from.
 pub(super) fn apply_claude_store_pin(
     environment: &mut Vec<(String, String)>,
     pin: Option<&crate::session::capture::ClaudeStorePin>,
 ) -> Option<std::path::PathBuf> {
     let pin = pin?;
-    let store = pin.store.as_path();
     let value = |key: &str| {
         environment
             .iter()
@@ -763,21 +868,18 @@ pub(super) fn apply_claude_store_pin(
             .or_else(|| std::env::var(key).ok())
             .filter(|value| !value.is_empty())
     };
-    // Leave the default store unexported, as the terminal launch does (#4119).
-    if !pin.explicit && value("CLAUDE_CONFIG_DIR").is_none() {
-        if let Some(home) = value("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|home| crate::session::capture::is_default_claude_store(store, home))
-        {
-            return Some(home);
-        }
-    }
+    let home = value("HOME").map(std::path::PathBuf::from);
+    let export = crate::session::capture::exports_claude_store(pin, home.as_deref());
     environment.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
-    environment.push((
-        "CLAUDE_CONFIG_DIR".into(),
-        store.to_string_lossy().into_owned(),
-    ));
-    Some(store.to_path_buf())
+    if export {
+        environment.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            pin.store.to_string_lossy().into_owned(),
+        ));
+        Some(pin.store.clone())
+    } else {
+        home
+    }
 }
 
 pub(super) async fn resolve_mcp_servers(
@@ -892,6 +994,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_spawn_environment_forwards_configured_pairs() {
+        let cfg = crate::session::Config {
+            environment: vec![
+                "PI_CODING_AGENT_DIR=/stores/pi".into(),
+                "PI_ACP_PI_COMMAND=pi-wrapper".into(),
+            ],
+            ..Default::default()
+        };
+        let (base, host) =
+            host_spawn_environment(&cfg, "s", "pi", String::new(), PathBuf::from("/"))
+                .await
+                .unwrap();
+        let expected = vec![
+            ("PI_CODING_AGENT_DIR".to_string(), "/stores/pi".to_string()),
+            ("PI_ACP_PI_COMMAND".to_string(), "pi-wrapper".to_string()),
+        ];
+        assert_eq!(base, expected);
+        assert_eq!(host, expected);
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn selected_claude_store_controls_spawn_environment_and_native_mcp() {
         let (_home, temp) = isolate_home();
@@ -926,7 +1049,7 @@ mod tests {
         let mut request = spawn_request("selected-store");
         request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
             store: selected.clone(),
-            explicit: false,
+            exported_default_store: Some(false),
         });
         let (config, context_reset) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert!(context_reset.is_none());
@@ -945,68 +1068,92 @@ mod tests {
             .contains(&("HOOK_VALUE".into(), "kept".into())));
     }
 
-    /// A structured Claude worker in the default store must not get
-    /// `CLAUDE_CONFIG_DIR`, which moves its `.claude.json` (#4119).
     #[test]
     #[serial_test::serial]
-    fn claude_store_pin_skips_an_unexported_default_store() {
+    fn claude_route_distinguishes_implicit_explicit_and_custom_stores() {
         let (_home, temp) = isolate_home();
-        let default = temp.path().join(".claude");
-        let custom = temp.path().join("custom");
-        let pinned =
-            |store: &std::path::Path, explicit: bool, environment: &[(&str, &std::path::Path)]| {
-                let mut environment = environment
-                    .iter()
-                    .map(|(key, value)| (key.to_string(), value.display().to_string()))
-                    .collect();
-                let pin = crate::session::capture::ClaudeStorePin {
+        let home = temp.path().to_path_buf();
+        let default = home.join(".claude");
+        let custom = home.join("custom");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let route = |store: &std::path::Path, provenance: Option<bool>, hook: &str| {
+            let mut environment = vec![
+                ("HOME".into(), home.display().to_string()),
+                ("CLAUDE_CONFIG_DIR".into(), hook.into()),
+                ("AUTH_SENTINEL".into(), "kept".into()),
+            ];
+            let effective = apply_claude_store_pin(
+                &mut environment,
+                Some(&crate::session::capture::ClaudeStorePin {
                     store: store.to_path_buf(),
-                    explicit,
-                };
-                let config_dir = apply_claude_store_pin(&mut environment, Some(&pin));
-                let exported = environment
-                    .into_iter()
-                    .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-                    .map(|(_, value)| std::path::PathBuf::from(value));
-                // MCP discovery reads `.claude.json` where the worker will.
-                assert_eq!(
-                    config_dir.as_deref(),
-                    Some(exported.as_deref().unwrap_or(temp.path()))
-                );
-                exported
-            };
-        for (ambient, store, explicit, environment, expected) in [
-            (None, &default, false, vec![], None),
-            (None, &default, true, vec![], Some(&default)),
-            (None, &custom, false, vec![], Some(&custom)),
-            (Some(&default), &default, false, vec![], Some(&default)),
-            (
-                None,
-                &default,
-                false,
-                vec![("CLAUDE_CONFIG_DIR", custom.as_path())],
-                Some(&default),
-            ),
-            (
-                None,
-                &default,
-                false,
-                vec![("HOME", custom.as_path())],
-                Some(&default),
-            ),
-        ] {
-            let _env = match ambient {
-                Some(dir) => {
-                    crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir)])
-                }
-                None => crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]),
-            };
-            assert_eq!(
-                pinned(store, explicit, &environment).as_ref(),
-                expected,
-                "ambient={ambient:?} store={store:?} explicit={explicit} environment={environment:?}"
+                    exported_default_store: provenance,
+                }),
             );
-        }
+            let exported = environment
+                .iter()
+                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+                .map(|(_, value)| PathBuf::from(value));
+            assert!(environment.contains(&("AUTH_SENTINEL".into(), "kept".into())));
+            (effective, exported)
+        };
+
+        assert_eq!(
+            route(&default, Some(false), "/other"),
+            (Some(home.clone()), None)
+        );
+        assert_eq!(route(&default, None, "/other"), (Some(home.clone()), None));
+        assert_eq!(
+            route(&default, Some(true), "/other"),
+            (Some(default.clone()), Some(default.clone()))
+        );
+        assert_eq!(
+            route(&custom, Some(false), "/other"),
+            (Some(custom.clone()), Some(custom.clone()))
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn implicit_default_claude_store_aligns_native_mcp_with_home() {
+        let (_home, temp) = isolate_home();
+        let hook_store = temp.path().join("hook-store");
+        let home = temp.path().to_path_buf();
+        let default = home.join(".claude");
+        std::fs::create_dir_all(&hook_store).unwrap();
+        std::fs::write(
+            hook_store.join(".claude.json"),
+            r#"{ "mcpServers": { "stale": { "command": "stale" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{ "mcpServers": { "home": { "command": "home" } } }"#,
+        )
+        .unwrap();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            format!(
+                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\n'\n",
+                hook_store.display()
+            ),
+        )
+        .unwrap();
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("implicit-default");
+        request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            store: default,
+            exported_default_store: Some(false),
+        });
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(!config
+            .host_environment
+            .iter()
+            .any(|(key, _)| key == "CLAUDE_CONFIG_DIR"));
+        assert_eq!(mcp_names(&config.mcp_servers), ["home"]);
     }
 
     #[test]
@@ -1099,7 +1246,13 @@ mod tests {
 
         let spawner = {
             let sup = Arc::clone(&sup);
-            tokio::spawn(async move { sup.spawn(req).await })
+            tokio::spawn(async move {
+                sup.spawn(
+                    req,
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+            })
         };
         gate.entered.notified().await;
         gate.open.notify_one();
@@ -1121,6 +1274,73 @@ mod tests {
         );
     }
 
+    /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
+    /// input thread) commits without waiting; the post-handshake recheck retires the runner.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spawn_retires_a_runner_whose_row_was_archived_during_the_handshake() {
+        let _home = isolate_home();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(4545);
+        let gate = Gate::default();
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control.clone())
+                .with_launcher(gated_launcher(&gate, 4545)),
+        );
+        let mut inst = crate::session::Instance::new("s-archived", "/tmp");
+        inst.id = "s-archived".into();
+        let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![inst.clone()];
+                Ok(())
+            })
+            .unwrap();
+        let mut req = spawn_request("s-archived");
+        req.source_profile = Some(inst.source_profile.clone());
+        let spawner = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move {
+                sup.spawn(
+                    req,
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+            })
+        };
+        gate.entered.notified().await;
+
+        assert!(
+            !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
+            "the handshake must not hold the lifecycle lock"
+        );
+        {
+            let _lock = storage
+                .acquire_instance_lifecycle_lock("s-archived")
+                .unwrap();
+            storage
+                .update(|rows, _| {
+                    rows[0].archive();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        gate.open.notify_one();
+
+        assert!(matches!(
+            spawner.await.unwrap(),
+            Err(SupervisorError::Blocked(
+                crate::session::StartBlocked::Archived
+            ))
+        ));
+        assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
+        assert!(
+            control.signals().iter().any(|(pid, _)| *pid == 4545),
+            "the runner launched for the archived row must be torn down"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn spawn_rejects_unknown_agents_and_running_sessions() {
@@ -1129,13 +1349,21 @@ mod tests {
         let mut req = spawn_request("s-1");
         req.agent = "no-such-agent".into();
         assert!(matches!(
-            sup.spawn(req).await,
+            sup.spawn(
+                req,
+                crate::process::worker_registry::ResumeAuthority::Explicit
+            )
+            .await,
             Err(SupervisorError::UnknownAgent(_))
         ));
 
         sup.test_insert_worker("s-1").await;
         assert!(matches!(
-            sup.spawn(spawn_request("s-1")).await,
+            sup.spawn(
+                spawn_request("s-1"),
+                crate::process::worker_registry::ResumeAuthority::Explicit
+            )
+            .await,
             Err(SupervisorError::AlreadyRunning(_))
         ));
     }
@@ -1147,7 +1375,13 @@ mod tests {
 
         let sup = Supervisor::with_capacity(VecSink::new(), 1);
         sup.test_insert_worker("s-1").await;
-        match sup.spawn(spawn_request("s-2")).await {
+        match sup
+            .spawn(
+                spawn_request("s-2"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+        {
             Err(SupervisorError::CapacityFull { current, limit }) => {
                 assert_eq!((current, limit), (1, 1));
             }
@@ -1162,7 +1396,13 @@ mod tests {
         let record = worker_record("detached-1", std::process::id(), socket);
         worker_registry::save(&record).unwrap();
         assert!(worker_registry::is_record_live(&record));
-        match sup.spawn(spawn_request("fresh")).await {
+        match sup
+            .spawn(
+                spawn_request("fresh"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+        {
             Err(SupervisorError::CapacityFull { current, limit }) => {
                 assert_eq!(
                     (current, limit),
@@ -1175,10 +1415,38 @@ mod tests {
         worker_registry::delete("detached-1").unwrap();
 
         let sup = Supervisor::with_capacity(VecSink::new(), 2);
-        let _a = reserve(sup.begin_resume("s-a", ResumeKind::Spawn).await);
-        let _attach = reserve(sup.begin_resume("s-attach", ResumeKind::Attach).await);
-        let _b = reserve(sup.begin_resume("s-b", ResumeKind::Spawn).await);
-        match sup.begin_resume("s-c", ResumeKind::Spawn).await {
+        let _a = reserve(
+            sup.begin_resume(
+                "s-a",
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await,
+        );
+        let _attach = reserve(
+            sup.begin_resume(
+                "s-attach",
+                ResumeKind::Attach,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await,
+        );
+        let _b = reserve(
+            sup.begin_resume(
+                "s-b",
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await,
+        );
+        match sup
+            .begin_resume(
+                "s-c",
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await
+        {
             Err(SupervisorError::CapacityFull { current, limit }) => {
                 assert_eq!(
                     (current, limit),
@@ -1336,7 +1604,12 @@ mod tests {
             .with_process_control(control)
             .with_launcher(launcher);
         sup.hydrate_seqs(store.all_session_seqs());
-        sup.spawn(spawn_request("s-startup")).await.unwrap();
+        sup.spawn(
+            spawn_request("s-startup"),
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !store
                 .unresolved_approval_nonces("s-startup")
@@ -1419,7 +1692,12 @@ mod tests {
             .with_process_control(control)
             .with_launcher(launcher);
         sup.hydrate_seqs(store.all_session_seqs());
-        sup.spawn(spawn_request("s-startup")).await.unwrap();
+        sup.spawn(
+            spawn_request("s-startup"),
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !store
                 .unresolved_background_agent_ids("s-startup")
@@ -1729,7 +2007,9 @@ mod tests {
             None,
             vec![],
             vec![],
-            Some("acp-session".into()),
+            // No stored session: an allowed attach fails fast past the gate
+            // instead of dialing a control socket until the runner deadline.
+            None,
             None,
         );
         record.detached_at = Some(1);

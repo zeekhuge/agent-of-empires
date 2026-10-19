@@ -51,14 +51,16 @@ pub struct AddArgs {
     #[arg(long = "tool", conflicts_with = "command")]
     tool: Option<String>,
 
-    /// Parent session (creates sub-session, inherits group)
+    /// Parent session (creates sub-session, inherits group, not worktree or path).
+    /// Without `--worktree` or `--scratch`, opens at `<path>` (default: current
+    /// directory) on its checked-out branch. `--scratch` uses a fresh directory.
     #[arg(short = 'P', long)]
     parent: Option<String>,
 
     /// Fork an existing session: resume its conversation context in a new,
     /// independent session that then diverges. Give the source session's id or
     /// title. Terminal fork; available for agents that support forking
-    /// (claude, codex, opencode).
+    /// (claude, codex, opencode, pi).
     #[arg(long = "fork-from")]
     fork_from: Option<String>,
 
@@ -73,6 +75,18 @@ pub struct AddArgs {
     /// Create a new branch (use with --worktree)
     #[arg(short = 'b', long = "new-branch")]
     create_branch: bool,
+
+    /// Use a generated civilization name as the session title and as the
+    /// `{branch}` value of the worktree path template, instead of the branch
+    /// name (use with --worktree). The git branch stays as given. Attaching
+    /// to an existing worktree keeps its directory and only generates the
+    /// title. Cannot be combined with --title, --repo or --project.
+    #[arg(
+        long = "generated-name",
+        requires = "worktree_branch",
+        conflicts_with = "title"
+    )]
+    generated_name: bool,
 
     /// Branch to base the new worktree branch on (use with --new-branch).
     /// Defaults to the repository's default branch. Useful for stacking
@@ -210,6 +224,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         bail!("--repo-base requires --worktree to specify a branch\nTip: aoe add /path --project repoB -w branch-name --repo-base repoB=develop");
     }
 
+    if args.generated_name && explicit_worktree_branch(&args).is_none() {
+        bail!("--generated-name requires --worktree with a non-empty branch name");
+    }
+
+    if args.generated_name && (!args.extra_repos.is_empty() || !args.projects.is_empty()) {
+        bail!("--generated-name does not apply to multi-repo workspaces: their directory comes from workspace_path_template, not the title");
+    }
+
     let resolved_project_paths: Vec<PathBuf> = if args.projects.is_empty() {
         Vec::new()
     } else {
@@ -235,7 +257,9 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
     let storage = Storage::new_unwatched(profile)?;
     let (instances, _groups) = storage.load_with_groups()?;
-    let final_title = resolve_session_title(&args, &instances)?;
+    let worktree_session_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+    let final_title =
+        resolve_session_title(&args, &instances, &path, &config, &worktree_session_id)?;
 
     let mut resolved_tool = resolve_tool_for_add(&args, &config)?;
 
@@ -276,37 +300,21 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
 
     let fork_seed: Option<crate::session::ForkSeed> = if let Some(fork_ref) = &args.fork_from {
         let source = super::resolve_session(fork_ref, &instances)?;
-        if matches!(
-            source.resume_intent,
-            crate::session::ResumeIntent::Fork { .. }
-        ) {
-            bail!(
-                "Cannot fork from session '{}': its own fork has not launched yet. Start it once, then fork from the child conversation.",
-                source.title
-            );
-        }
         let user_chose_tool = args.tool.is_some() || args.command.is_some();
         if !user_chose_tool {
             resolved_tool = source.tool.clone();
         }
-        let parent_agent = source
-            .fork_parent_binding()
-            .and_then(|binding| binding.execution.as_ref())
-            .map(|execution| execution.agent.clone())
-            .unwrap_or_else(|| source.tool.clone());
+        // One rule on both surfaces: a row whose native identity cannot be
+        // resolved names no conversation a fork could carry, so it is not a
+        // candidate here either, exactly as the REST election drops it.
+        let parent_ref = source.fork_parent_ref().unwrap_or(None);
         let seed = crate::session::fork::terminal_fork_seed(
-            source.fork_parent_binding(),
+            parent_ref,
             crate::session::capture::generate_session_uuid(),
         )
-        .map_err(|denied| match denied {
-            crate::session::ForkDenied::AgentCannotFork => anyhow::anyhow!(
-                "Agent '{}' does not support forking. Forkable agents: claude, codex, opencode.",
-                parent_agent
-            ),
-            crate::session::ForkDenied::NoParentSession => anyhow::anyhow!(
-                "Nothing to fork: session '{}' has no captured agent session yet. Start a conversation in it first.",
-                source.title
-            ),
+        .map_err(|denied| {
+            let profile = source.effective_profile();
+            anyhow::Error::msg(denied.user_message(&source.title, &source.id, &profile))
         })?;
         Some(seed)
     } else {
@@ -392,17 +400,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             let git_wt =
                 GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
 
-            let attach_existing = !args.create_branch;
-            let existing_match = if attach_existing {
-                git_wt.list_worktrees().ok().and_then(|wts| {
-                    wts.into_iter()
-                        .find(|wt| wt.branch.as_deref() == Some(branch))
-                })
-            } else {
-                None
-            };
-
-            if let Some(existing) = existing_match {
+            if let Some(existing) = existing_worktree_for_branch(&git_wt, &args, branch) {
                 println!(
                     "Attaching to existing worktree: {}",
                     existing.path.display()
@@ -416,23 +414,17 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                     base_branch: None,
                 });
             } else {
-                let session_id = uuid::Uuid::new_v4().to_string();
-                let session_id_short = &session_id[..8];
-
-                let template = if GitWorktree::is_bare_repo(&main_repo_path) {
-                    &config.worktree.bare_repo_path_template
-                } else {
-                    &config.worktree.path_template
-                };
+                let template = worktree_path_template(&config, &main_repo_path);
                 let leaf_seed_owned;
-                let leaf_seed = if config.session.tie_workdir_to_name {
+                let leaf_seed = if config.session.tie_workdir_to_name || args.generated_name {
                     leaf_seed_owned =
                         crate::session::worktree_edit::worktree_leaf_from_title(&final_title);
                     leaf_seed_owned.as_str()
                 } else {
                     branch
                 };
-                let worktree_path = git_wt.compute_path(leaf_seed, template, session_id_short)?;
+                let worktree_path =
+                    git_wt.compute_path(leaf_seed, template, &worktree_session_id)?;
 
                 if worktree_path.exists() {
                     bail!(
@@ -555,24 +547,13 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         instance.workspace_info = Some(workspace_info);
     }
 
-    instance.yolo_mode = args.yolo || config.session.yolo_mode_default;
-
-    if let Some(ref extra) = args.extra_args {
-        instance.extra_args = extra.clone();
-    } else if let Some(extra) = config.session.agent_extra_args.get(&instance.tool) {
-        if !extra.is_empty() {
-            instance.extra_args = extra.clone();
-        }
-    }
-
-    if let Some(ref cmd) = args.cmd_override {
-        instance.command = cmd.clone();
-    } else {
-        let resolved = config.session.resolve_tool_command(&instance.tool);
-        if !resolved.is_empty() {
-            instance.command = resolved;
-        }
-    }
+    crate::session::builder::apply_agent_launch_config(
+        &mut instance,
+        &config.session,
+        args.extra_args.as_deref().unwrap_or_default(),
+        args.cmd_override.as_deref().unwrap_or_default(),
+        args.yolo.then_some(true),
+    );
 
     let user_picked_agent = args.agent.is_some();
     let user_wants_structured = args.structured_view || user_picked_agent;
@@ -705,7 +686,24 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             crate::session::ForkSeed::Terminal {
                 parent,
                 child_session_id,
+                unattributed_parent_agent,
             } => {
+                // Only an unattributed parent needs this: the launch
+                // identity-checks a qualified one itself, and this path builds
+                // the child itself, so nothing else would hold it.
+                if let Some(parent_agent) = unattributed_parent_agent.as_deref() {
+                    let launched = crate::session::Instance::execution_agent_for(
+                        &instance.tool,
+                        instance.get_tool_command(),
+                        &config.session,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    crate::session::fork::ensure_child_matches_parent_agent(
+                        Some(parent_agent),
+                        launched.name,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                }
                 instance.agent_session_id = Some(child_session_id);
                 instance.resume_intent = crate::session::ResumeIntent::Fork {
                     from: parent.session_id.clone(),
@@ -747,6 +745,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 extra_env: None,
                 custom_instruction: config.sandbox.custom_instruction.clone(),
                 before_start_env: Vec::new(),
+                provider: None,
                 container_workdir: None,
             });
         }
@@ -831,13 +830,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                         println!(
                             "Skipped (session created without trusting repo hooks or project MCP)"
                         );
-                        match &trust.hooks {
-                            TrustSurface::Trusted(h) => {
-                                repo_config::ResolvedHooks::with_repo(profile, repo_root, h.clone())
-                            }
-                            TrustSurface::NeedsTrust { .. } => None,
-                            TrustSurface::Absent => repo_config::ResolvedHooks::global(profile),
-                        }
+                        hooks_when_trust_declined(profile, repo_root, &trust.hooks)
                     }
                 }
                 Err(e) => {
@@ -933,7 +926,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         Ok(true)
     });
     match persist_result {
-        Ok(true) => {}
+        Ok(true) => crate::tips::record_session_creations(1),
         Ok(false) => {
             cleanup_partial_session(
                 &path,
@@ -1086,20 +1079,92 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_session_title(args: &AddArgs, instances: &[Instance]) -> Result<String> {
+fn resolve_session_title(
+    args: &AddArgs,
+    instances: &[Instance],
+    path: &std::path::Path,
+    config: &crate::session::Config,
+    worktree_session_id: &str,
+) -> Result<String> {
     if let Some(title) = &args.title {
         return Ok(title.trim().to_string());
     }
-    let default_title = if let Some(branch) = explicit_worktree_branch(args) {
+    let existing_titles: Vec<&str> = instances.iter().map(|i| i.title.as_str()).collect();
+    let default_title = if args.generated_name {
+        generated_worktree_title(args, path, config, &existing_titles, worktree_session_id)?
+    } else if let Some(branch) = explicit_worktree_branch(args) {
         branch.to_string()
     } else {
-        let existing_titles: Vec<&str> = instances.iter().map(|i| i.title.as_str()).collect();
         civilizations::generate_random_title(&existing_titles)
     };
     if args.interactive {
         prompt_session_title(&default_title)
     } else {
         Ok(default_title)
+    }
+}
+
+/// The worktree `--worktree` attaches to instead of creating one (`-b` always creates).
+fn existing_worktree_for_branch(
+    git_wt: &crate::git::GitWorktree,
+    args: &AddArgs,
+    branch: &str,
+) -> Option<crate::git::WorktreeEntry> {
+    if args.create_branch {
+        return None;
+    }
+    git_wt
+        .list_worktrees()
+        .ok()?
+        .into_iter()
+        .find(|wt| wt.branch.as_deref() == Some(branch))
+}
+
+/// A civilization title unused by any session. When a new worktree will be created, its
+/// directory (computed with the session id creation will use) must also be free; attaching,
+/// or a path that is not a git repo, skips that check (creation reports the latter).
+fn generated_worktree_title(
+    args: &AddArgs,
+    path: &std::path::Path,
+    config: &crate::session::Config,
+    existing_titles: &[&str],
+    worktree_session_id: &str,
+) -> Result<String> {
+    use crate::git::GitWorktree;
+
+    let git_wt = GitWorktree::find_main_repo(path)
+        .and_then(GitWorktree::new)
+        .ok();
+    let branch = explicit_worktree_branch(args).map(builder::git_sanitize_branch_name);
+    let attaching = match (&git_wt, &branch) {
+        (Some(git_wt), Some(branch)) => {
+            existing_worktree_for_branch(git_wt, args, branch).is_some()
+        }
+        _ => false,
+    };
+    let dir_taken = |candidate: &str| {
+        let Some(git_wt) = git_wt.as_ref().filter(|_| !attaching) else {
+            return false;
+        };
+        let template = worktree_path_template(config, &git_wt.repo_path);
+        let leaf = crate::session::worktree_edit::worktree_leaf_from_title(candidate);
+        git_wt
+            .compute_path(&leaf, template, worktree_session_id)
+            .is_ok_and(|p| p.exists())
+    };
+    civilizations::generate_random_title_filtered(existing_titles, dir_taken).context(
+        "Could not generate a unique worktree name; drop --generated-name and pass --title",
+    )
+}
+
+fn worktree_path_template<'a>(
+    config: &'a crate::session::Config,
+    main_repo_path: &std::path::Path,
+) -> &'a str {
+    if crate::git::GitWorktree::is_bare_repo(main_repo_path) {
+        &config.worktree.bare_repo_path_template
+    } else {
+        &config.worktree.path_template
     }
 }
 
@@ -1254,6 +1319,23 @@ fn detect_tool(cmd: &str) -> Result<String> {
         })
 }
 
+/// Declined trust keeps already-trusted repo hooks; unapproved ones fall back
+/// to the personal global and profile hooks.
+fn hooks_when_trust_declined(
+    profile: &str,
+    repo_root: &std::path::Path,
+    hooks: &repo_config::TrustSurface<crate::session::HooksConfig>,
+) -> Option<repo_config::ResolvedHooks> {
+    match hooks {
+        repo_config::TrustSurface::Trusted(h) => {
+            repo_config::ResolvedHooks::with_repo(profile, repo_root, h.clone())
+        }
+        repo_config::TrustSurface::NeedsTrust { .. } | repo_config::TrustSurface::Absent => {
+            repo_config::ResolvedHooks::global(profile)
+        }
+    }
+}
+
 fn override_launch_binary(
     tool: &str,
     session: &crate::session::config::SessionConfig,
@@ -1360,8 +1442,58 @@ fn resolve_sandbox_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{override_launch_binary, parse_repo_base, resolve_sandbox_image};
+    use super::{
+        hooks_when_trust_declined, override_launch_binary, parse_repo_base, resolve_sandbox_image,
+    };
+    use crate::session::config::repo_config::TrustSurface;
     use crate::session::config::SessionConfig;
+    use crate::session::HooksConfig;
+
+    #[test]
+    fn declined_trust_keeps_personal_on_create_hooks_only() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let write = |path: std::path::PathBuf, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[hooks]\non_create = [\"global-create\"]\n",
+        );
+        write(
+            crate::session::get_profile_dir_path("work")
+                .unwrap()
+                .join("config.toml"),
+            "[hooks]\non_create = [\"profile-create\"]\n",
+        );
+        let repo = HooksConfig {
+            on_create: vec!["repo-create".into()],
+            on_launch: vec!["repo-launch".into()],
+            ..Default::default()
+        };
+        let root = std::path::Path::new("/repo");
+
+        for (profile, expected) in [("default", "global-create"), ("work", "profile-create")] {
+            let unapproved = TrustSurface::NeedsTrust {
+                config: repo.clone(),
+                hash: "h".into(),
+            };
+            for surface in [unapproved, TrustSurface::Absent] {
+                let hooks = hooks_when_trust_declined(profile, root, &surface)
+                    .expect("personal on_create hooks must survive a declined prompt");
+                assert_eq!(
+                    hooks.hooks().on_create,
+                    vec![expected.to_string()],
+                    "{profile}"
+                );
+                assert!(hooks.hooks().on_launch.is_empty(), "{profile}");
+            }
+            let trusted =
+                hooks_when_trust_declined(profile, root, &TrustSurface::Trusted(repo.clone()))
+                    .unwrap();
+            assert_eq!(trusted.hooks().on_create, vec!["repo-create".to_string()]);
+        }
+    }
 
     #[test]
     fn parse_repo_base_splits_on_the_first_equals() {
@@ -1385,70 +1517,294 @@ mod tests {
     const HARDCODED: &str = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
 
     #[test]
-    fn override_launch_binary_uses_command_override() {
-        let mut session = SessionConfig::default();
-        session
-            .agent_command_override
-            .insert("opencode".to_string(), "opencode-plannotator".to_string());
-        assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("opencode-plannotator")
-        );
+    fn override_launch_binary_takes_the_override_program() {
+        for (override_cmd, expected) in [
+            (None, None),
+            (Some("opencode-plannotator"), Some("opencode-plannotator")),
+            (Some("ocp run sp"), Some("ocp")),
+            (
+                Some("\"/opt/My Wrapper/opencode\" --mode plan"),
+                Some("/opt/My Wrapper/opencode"),
+            ),
+        ] {
+            let mut session = SessionConfig::default();
+            if let Some(cmd) = override_cmd {
+                session
+                    .agent_command_override
+                    .insert("opencode".to_string(), cmd.to_string());
+            }
+            assert_eq!(
+                override_launch_binary("opencode", &session).as_deref(),
+                expected,
+                "{override_cmd:?}"
+            );
+        }
     }
 
     #[test]
-    fn override_launch_binary_takes_first_word_of_multiword_override() {
-        let mut session = SessionConfig::default();
-        session
-            .agent_command_override
-            .insert("opencode".to_string(), "ocp run sp".to_string());
-        assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("ocp")
-        );
+    fn resolve_sandbox_image_prefers_flag_then_merged_then_hardcoded() {
+        for (flag, merged, expected) in [
+            (Some(" custom:flag "), "repo:merged", "custom:flag"),
+            (
+                None,
+                "ghcr.io/example/custom:latest",
+                "ghcr.io/example/custom:latest",
+            ),
+            (None, "   ", HARDCODED),
+            (None, "", HARDCODED),
+        ] {
+            assert_eq!(resolve_sandbox_image(flag, merged, HARDCODED), expected);
+        }
     }
 
-    #[test]
-    fn override_launch_binary_honors_quoted_path() {
-        let mut session = SessionConfig::default();
-        session.agent_command_override.insert(
-            "opencode".to_string(),
-            "\"/opt/My Wrapper/opencode\" --mode plan".to_string(),
-        );
-        assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("/opt/My Wrapper/opencode")
-        );
-    }
+    mod generated_name {
+        use super::profile_guard::dispatch_argv;
+        use crate::git::test_support::{commit, run_git};
+        use crate::session::{civilizations, Storage};
+        use clap::Parser;
+        use serial_test::serial;
+        use std::path::{Path, PathBuf};
 
-    #[test]
-    fn override_launch_binary_none_without_override() {
-        let session = SessionConfig::default();
-        assert_eq!(override_launch_binary("opencode", &session), None);
-    }
+        fn init_repo_under(root: &Path) -> PathBuf {
+            let profiles = crate::session::get_app_dir().unwrap().join("profiles");
+            std::fs::create_dir_all(profiles.join("real")).unwrap();
+            let repo_path = root.join("repo");
+            std::fs::create_dir(&repo_path).unwrap();
+            let repo = git2::Repository::init(&repo_path).unwrap();
+            commit(&repo, Some("HEAD"), &[], &[], None);
+            repo_path
+        }
 
-    #[test]
-    fn flag_overrides_everything() {
-        let image = resolve_sandbox_image(Some(" custom:flag "), "repo:merged", HARDCODED);
-        assert_eq!(image, "custom:flag");
-    }
+        fn only_session() -> crate::session::Instance {
+            let (rows, _) = Storage::new_unwatched("real")
+                .unwrap()
+                .load_with_groups()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.into_iter().next().unwrap()
+        }
 
-    #[test]
-    fn merged_default_used_when_no_flag() {
-        let image = resolve_sandbox_image(None, "ghcr.io/example/custom:latest", HARDCODED);
-        assert_eq!(image, "ghcr.io/example/custom:latest");
-    }
+        #[test]
+        fn flag_needs_a_worktree_and_excludes_an_explicit_title() {
+            use crate::cli::Cli;
+            for argv in [
+                &["aoe", "add", ".", "--generated-name"][..],
+                &["aoe", "add", ".", "-w", "b", "--generated-name", "-t", "x"][..],
+            ] {
+                assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+            }
+        }
 
-    #[test]
-    fn whitespace_merged_falls_back_to_hardcoded() {
-        let image = resolve_sandbox_image(None, "   ", HARDCODED);
-        assert_eq!(image, HARDCODED);
-    }
+        #[tokio::test]
+        #[serial]
+        async fn new_worktree_gets_a_generated_dir_and_title_but_keeps_the_branch() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
 
-    #[test]
-    fn empty_merged_falls_back_to_hardcoded() {
-        let image = resolve_sandbox_image(None, "", HARDCODED);
-        assert_eq!(image, HARDCODED);
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                repo.to_str().unwrap(),
+                "-w",
+                "feat/my-feature",
+                "-b",
+                "--generated-name",
+                "-p",
+                "real",
+            ]);
+            super::super::run(&profile, args).await.unwrap();
+
+            let session = only_session();
+            assert!(civilizations::is_default_civ_name(&session.title));
+            let info = session.worktree_info.expect("worktree session");
+            assert_eq!(info.branch, "feat/my-feature");
+            let leaf = crate::session::worktree_edit::worktree_leaf_from_title(&session.title);
+            assert_eq!(
+                Path::new(&session.project_path).canonicalize().unwrap(),
+                root.path()
+                    .join("repo-worktrees")
+                    .join(leaf)
+                    .canonicalize()
+                    .unwrap()
+            );
+            assert_eq!(
+                run_git(
+                    Path::new(&session.project_path),
+                    &["branch", "--show-current"]
+                )
+                .trim(),
+                "feat/my-feature"
+            );
+        }
+
+        fn title_for(
+            repo: &Path,
+            flags: &[&str],
+            config: &crate::session::Config,
+        ) -> anyhow::Result<String> {
+            let mut argv = vec!["aoe", "add", repo.to_str().unwrap(), "--generated-name"];
+            argv.extend_from_slice(flags);
+            let (_, args) = dispatch_argv(&argv);
+            super::super::generated_worktree_title(&args, repo, config, &[], "abcd1234")
+        }
+
+        #[test]
+        #[serial]
+        fn title_skips_names_whose_worktree_dir_exists() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            let free = civilizations::CIVILIZATIONS[0];
+            let worktrees = root.path().join("repo-worktrees");
+            for civ in &civilizations::CIVILIZATIONS[1..] {
+                let leaf = crate::session::worktree_edit::worktree_leaf_from_title(civ);
+                std::fs::create_dir_all(worktrees.join(leaf)).unwrap();
+            }
+
+            let title = title_for(
+                &repo,
+                &["-w", "feat/x", "-b"],
+                &crate::session::Config::default(),
+            )
+            .unwrap();
+            assert_eq!(title, free);
+        }
+
+        #[test]
+        #[serial]
+        fn session_id_template_with_an_existing_parent_still_generates_a_title() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            std::fs::create_dir(root.path().join("wt")).unwrap();
+            let mut config = crate::session::Config::default();
+            config.worktree.path_template = "../wt/{session-id}".to_string();
+
+            title_for(&repo, &["-w", "feat/x", "-b"], &config)
+                .expect("the occupied parent must not block a title");
+        }
+
+        #[test]
+        #[serial]
+        fn attaching_skips_the_directory_check() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/x",
+                    root.path().join("hand-made").to_str().unwrap(),
+                ],
+            );
+            let worktrees = root.path().join("repo-worktrees");
+            for civ in civilizations::CIVILIZATIONS {
+                let leaf = crate::session::worktree_edit::worktree_leaf_from_title(civ);
+                std::fs::create_dir_all(worktrees.join(leaf)).unwrap();
+            }
+
+            let title = title_for(&repo, &["-w", "feat/x"], &crate::session::Config::default())
+                .expect("attaching creates no directory, so none can collide");
+            assert!(civilizations::is_default_civ_name(&title));
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn attaching_keeps_the_existing_dir_and_generates_only_the_title() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            let existing = root.path().join("hand-made");
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/x",
+                    existing.to_str().unwrap(),
+                ],
+            );
+
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                repo.to_str().unwrap(),
+                "-w",
+                "feat/x",
+                "--generated-name",
+                "-p",
+                "real",
+            ]);
+            super::super::run(&profile, args).await.unwrap();
+
+            let session = only_session();
+            assert!(civilizations::is_default_civ_name(&session.title));
+            assert_eq!(
+                Path::new(&session.project_path).canonicalize().unwrap(),
+                existing.canonicalize().unwrap()
+            );
+            assert!(!root.path().join("repo-worktrees").exists());
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn blank_branch_is_refused_instead_of_adding_an_in_place_session() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                repo.to_str().unwrap(),
+                "-w",
+                " ",
+                "--generated-name",
+                "-p",
+                "real",
+            ]);
+            let msg = super::super::run(&profile, args)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("non-empty branch"), "{msg}");
+            let (rows, _) = Storage::new_unwatched("real")
+                .unwrap()
+                .load_with_groups()
+                .unwrap();
+            assert!(rows.is_empty());
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn multi_repo_workspace_is_refused() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir().unwrap();
+            let repo = init_repo_under(root.path());
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                repo.to_str().unwrap(),
+                "-w",
+                "feat/x",
+                "-b",
+                "--repo",
+                root.path().join("other").to_str().unwrap(),
+                "--generated-name",
+                "-p",
+                "real",
+            ]);
+            let msg = super::super::run(&profile, args)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("--generated-name"), "{msg}");
+        }
     }
 
     mod profile_guard {
@@ -1456,13 +1812,121 @@ mod tests {
         use clap::Parser;
         use serial_test::serial;
 
-        fn dispatch_argv(argv: &[&str]) -> (String, super::super::AddArgs) {
+        pub(super) fn dispatch_argv(argv: &[&str]) -> (String, super::super::AddArgs) {
             let cli = Cli::try_parse_from(argv).expect("argv parses");
             let profile = cli.profile.unwrap_or_default();
             match cli.command {
                 Some(Commands::Add(args)) => (profile, *args),
                 _ => panic!("expected an add invocation"),
             }
+        }
+
+        /// `add` builds the fork child itself rather than through the session
+        /// builder, so it needs its own identity comparison: a child asked for
+        /// under another agent must not fork a conversation it cannot resume.
+        /// A wrapper with no execution contract resolves to no agent, so the
+        /// row names no conversation a fork could carry and is not a candidate.
+        /// The REST election drops it; the CLI has to refuse it the same way
+        /// rather than propagating the resolution error the other surface hides.
+        #[tokio::test]
+        #[serial]
+        async fn add_refuses_an_unresolvable_parent_the_way_rest_drops_it() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let parent_id = "unresolvable-parent-uuid";
+            crate::session::Storage::new_unwatched("real")
+                .unwrap()
+                .update(|rows, _| {
+                    let mut parent =
+                        crate::session::Instance::new("parent", project.path().to_str().unwrap());
+                    parent.id = parent_id.to_string();
+                    parent.tool = "claude".into();
+                    parent.command = "ssh -t host claude".into();
+                    parent.agent_session_id = Some("legacy-conversation-uuid".into());
+                    parent.agent_session_binding = Some(
+                        crate::session::ConversationBinding::unknown("legacy-conversation-uuid"),
+                    );
+                    *rows = vec![parent];
+                    Ok(())
+                })
+                .unwrap();
+
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                project.path().to_str().unwrap(),
+                "--fork-from",
+                parent_id,
+                "-p",
+                "real",
+            ]);
+            let msg = super::super::run(&profile, args)
+                .await
+                .expect_err("a parent whose agent cannot be resolved is not a candidate")
+                .to_string();
+            assert_eq!(
+                msg,
+                crate::session::ForkDenied::NoParentSession
+                    .user_message("parent", parent_id, "real"),
+                "the CLI and the REST election must refuse the row the same way"
+            );
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn add_refuses_a_fork_child_under_another_agent() {
+            let root = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(root.path());
+            // The CLI resolves the requested tool's binary before the fork parent
+            // check, so both agents need a command on the path.
+            let _claude = crate::session::test_support::install_login_shell_path_command(
+                root.path(),
+                "claude",
+                "#!/bin/sh\nexit 1\n",
+            );
+            let _codex = crate::session::test_support::install_login_shell_path_command(
+                root.path(),
+                "codex",
+                "#!/bin/sh\nexit 1\n",
+            );
+            let project = tempfile::tempdir().unwrap();
+            let parent_id = "parent-session-uuid";
+            crate::session::Storage::new_unwatched("real")
+                .unwrap()
+                .update(|rows, _| {
+                    let mut parent =
+                        crate::session::Instance::new("parent", project.path().to_str().unwrap());
+                    parent.id = parent_id.to_string();
+                    parent.tool = "claude".into();
+                    parent.command = "claude".into();
+                    parent.agent_session_id = Some("legacy-conversation-uuid".into());
+                    parent.agent_session_binding = Some(
+                        crate::session::ConversationBinding::unknown("legacy-conversation-uuid"),
+                    );
+                    *rows = vec![parent];
+                    Ok(())
+                })
+                .unwrap();
+
+            let (profile, args) = dispatch_argv(&[
+                "aoe",
+                "add",
+                project.path().to_str().unwrap(),
+                "--fork-from",
+                parent_id,
+                "--tool",
+                "codex",
+                "-p",
+                "real",
+            ]);
+            let msg = super::super::run(&profile, args)
+                .await
+                .expect_err("a fork under another agent must refuse")
+                .to_string();
+            assert!(
+                msg.contains("codex") && msg.contains("claude"),
+                "the refusal must name both agents, got: {msg}"
+            );
         }
 
         #[tokio::test]

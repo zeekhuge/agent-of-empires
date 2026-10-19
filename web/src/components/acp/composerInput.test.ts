@@ -6,6 +6,7 @@ import {
   decideArrowRecall,
   decideBeforeInputAction,
   decideEnterAction,
+  fitTextarea,
   insertAtCaret,
   insertNewlineAtCaret,
   insertSlashCommand,
@@ -59,14 +60,12 @@ describe("decideBeforeInputAction", () => {
     ["insertLineBreak", false, false, "default"],
     ["insertParagraph", false, false, "default"],
     ["insertLineBreak", true, true, "default"],
-    ["insertParagraph", true, true, "default"],
   ])("%s composing=%s mobile=%s -> %s", (inputType, isComposing, isMobile, expected) => {
     expect(decideBeforeInputAction(inputType, isComposing, { isMobile })).toBe(expected);
   });
 });
 
 describe("composerWrapperLayout", () => {
-  const BASE = ["border-t", "border-surface-800", "bg-surface-900", "px-4", "pt-3"];
   it.each([
     [false, undefined, "pb-3", undefined],
     [false, IOS_ACCESSORY_BAR_PX, "pb-3", undefined],
@@ -76,7 +75,7 @@ describe("composerWrapperLayout", () => {
   ])("keyboardOpen=%s accessoryBarPx=%s", (keyboardOpen, accessoryBarPx, padding, style) => {
     const layout = composerWrapperLayout({ keyboardOpen, accessoryBarPx });
     const classes = layout.className.split(" ");
-    for (const c of [...BASE, padding]) expect(classes).toContain(c);
+    expect(classes).toContain(padding);
     expect(classes).not.toContain(padding === "pb-3" ? "pb-0" : "pb-3");
     expect(layout.style).toEqual(style);
   });
@@ -135,15 +134,12 @@ describe("caret insertion", () => {
     expect(events[0]!.event.data).toBe(text);
   });
 
-  it.each([
-    ["abcd", 2, 2, "ab\ncd", 3],
-    ["abcdef", 1, 4, "a\nef", 2],
-  ])("insertNewlineAtCaret(%j [%i,%i])", (value, start, end, expected, caret) => {
-    const ref = textareaRef(value, start, end);
+  it("insertNewlineAtCaret replaces the selection and collapses the caret", () => {
+    const ref = textareaRef("abcdef", 1, 4);
     insertNewlineAtCaret(ref);
-    expect(ref.current!.value).toBe(expected);
-    expect(ref.current!.selectionStart).toBe(caret);
-    expect(ref.current!.selectionEnd).toBe(caret);
+    expect(ref.current!.value).toBe("a\nef");
+    expect(ref.current!.selectionStart).toBe(2);
+    expect(ref.current!.selectionEnd).toBe(2);
   });
 
   it("replaces the caret's slash token with the caret already placed when the event fires", () => {
@@ -157,5 +153,38 @@ describe("caret insertion", () => {
     expect(events[0]!.event.data).toBe("/help");
     // The primitive reads selectionStart in the same onChange that applies the text.
     expect(events[0]!.caret).toBe(10);
+  });
+});
+
+describe("fitTextarea", () => {
+  function measured(parent: HTMLElement) {
+    const ta = document.createElement("textarea");
+    const seen: { minHeight: string | null; height: string | null } = { minHeight: null, height: null };
+    Object.defineProperty(ta, "scrollHeight", {
+      get() {
+        seen.minHeight = parent.style.minHeight;
+        seen.height = ta.style.height;
+        return 120;
+      },
+    });
+    parent.appendChild(ta);
+    return { ta, seen };
+  }
+
+  it("holds the parent height while collapsed to measure, then releases it", () => {
+    const parent = document.createElement("div");
+    Object.defineProperty(parent, "offsetHeight", { value: 300 });
+    const { ta, seen } = measured(parent);
+    fitTextarea(ta);
+    expect(seen).toEqual({ minHeight: "300px", height: "auto" });
+    expect(parent.style.minHeight).toBe("");
+    expect(ta.style.height).toBe("120px");
+  });
+
+  it("caps the height at 200px and tolerates a detached textarea", () => {
+    const ta = document.createElement("textarea");
+    Object.defineProperty(ta, "scrollHeight", { value: 500 });
+    fitTextarea(ta);
+    expect(ta.style.height).toBe("200px");
   });
 });

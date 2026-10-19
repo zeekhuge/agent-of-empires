@@ -101,6 +101,7 @@ impl SessionSandbox {
 pub(super) struct SandboxArgv {
     pub(super) docker_binary: String,
     pub(super) docker_args: Vec<String>,
+    pub(super) exec_prefix_len: usize,
     pub(super) inherit_env: Vec<(String, String)>,
 }
 
@@ -155,18 +156,35 @@ pub(super) fn build_sandbox_docker_argv(
         .iter()
         .filter(|&(key, _)| request_env_denyreason(key).is_none())
         .cloned();
-    let adapter_allowlist = allowlisted_env_pairs(config)
-        .into_iter()
-        .filter(|(key, _)| !is_host_only_path_env(key));
+    let adapter_allowlist = allowlisted_env_pairs(config);
     for (key, value) in request_auth.chain(adapter_allowlist) {
-        if seen_keys.insert(key.clone()) {
-            docker_args.push("-e".into());
-            docker_args.push(key.clone());
-            inherit_env.push((key, value));
+        if forwards_into_container(&key) {
+            if seen_keys.insert(key.clone()) {
+                docker_args.push("-e".into());
+                docker_args.push(key.clone());
+                inherit_env.push((key, value));
+            }
+        } else if seen_keys.insert(key.clone()) {
+            // Only a key the sandbox env did not already claim is really
+            // dropped: one `docker_env_args` inlined keeps its value in argv,
+            // so logging here would cry over a variable that crossed.
+            tracing::warn!(
+                target: "acp",
+                key = %key,
+                reason = "names a host path and nothing inside the container",
+                "dropping host-only path variable from a sandboxed launch"
+            );
         }
     }
 
-    docker_args.push(sandbox.container_name.clone());
+    docker_args.push(
+        sandbox
+            .container_id
+            .as_ref()
+            .unwrap_or(&sandbox.container_name)
+            .clone(),
+    );
+    let exec_prefix_len = docker_args.len();
     docker_args.push(config.spec.command.clone());
     for a in &config.spec.args {
         docker_args.push(a.clone());
@@ -175,8 +193,16 @@ pub(super) fn build_sandbox_docker_argv(
     Ok(SandboxArgv {
         docker_binary,
         docker_args,
+        exec_prefix_len,
         inherit_env,
     })
+}
+
+/// A path-valued key names nothing inside the container, so a sandboxed launch
+/// drops it. `docs/structured-view.md` documents the drop; the caller names the
+/// key and the reason in the log, at the point the value is actually lost.
+fn forwards_into_container(key: &str) -> bool {
+    !is_host_only_path_env(key)
 }
 
 /// The `cwd` for `session/new` / `session/load` / `session/fork`. A sandboxed
@@ -197,6 +223,7 @@ mod tests {
 
     fn sandbox(container_name: &str, container_workdir: Option<&str>) -> SandboxInfo {
         SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "alpine:latest".into(),
@@ -218,7 +245,7 @@ mod tests {
     /// #2414: the create-time pin must beat a live recompute, which collapses
     /// to `/workspace/<basename>` once the worktree's git linkage breaks.
     #[test]
-    fn from_info_prefers_pinned_workdir_over_live_recompute() {
+    fn container_workdir_pin_and_agent_request_cwd() {
         let tmp = tempfile::tempdir().unwrap();
         // Orphaned worktree: a `.git` file whose gitdir points nowhere.
         let worktree = tmp.path().join("repo-worktrees").join("feature");
@@ -246,19 +273,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(computed, "/workspace/feature");
-    }
 
-    /// #2871: a sandboxed agent runs in-container, so session/new|load|fork
-    /// must carry the container workdir, not the host path.
-    #[test]
-    fn agent_request_cwd_prefers_container_workdir_when_sandboxed() {
-        let host = PathBuf::from("/scm/aoe/../aoe-worktrees/bohemians");
-        let container = PathBuf::from("/workspace/bohemians");
-        assert_eq!(
-            agent_request_cwd(Some(container.as_path()), &host),
-            container
-        );
-        assert_eq!(agent_request_cwd(None, &host), host);
+        // #2871: a sandboxed agent runs in-container, so session/new|load|fork
+        // must carry the container workdir, not the host path.
+        {
+            let host = PathBuf::from("/scm/aoe/../aoe-worktrees/bohemians");
+            let container = PathBuf::from("/workspace/bohemians");
+            assert_eq!(
+                agent_request_cwd(Some(container.as_path()), &host),
+                container
+            );
+            assert_eq!(agent_request_cwd(None, &host), host);
+        }
     }
 
     /// The agent command is wrapped as `docker exec -i -w <workdir> ... <container>
@@ -291,20 +317,6 @@ mod tests {
         );
         assert!(argv.docker_args.iter().any(|a| a == "MY_LITERAL=hello"));
         assert!(!argv.inherit_env.iter().any(|(k, _)| k == "MY_LITERAL"));
-    }
-
-    /// A credential must reach the container as `-e KEY` plus an `inherit_env`
-    /// pair, never as `-e KEY=VALUE`, which would leak the secret into argv.
-    #[test]
-    fn build_sandbox_docker_argv_inherit_env_shape() {
-        let tmp = tempfile::tempdir().unwrap();
-        let info = sandbox("aoe-sandbox-abc12345", None);
-        let mut config = sandbox_config(tmp.path(), &info);
-        config.provider_env = vec![("ANTHROPIC_API_KEY".into(), "sk-test-value".into())];
-
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
-
-        assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-test-value");
     }
 
     /// `-e KEY` names the credential, the value rides `inherit_env`, and the
@@ -420,6 +432,55 @@ mod tests {
             values,
             vec!["sk-session-request"],
             "the request credential must win and be forwarded exactly once"
+        );
+        // Never as `-e KEY=VALUE`, which would leak the secret into argv.
+        assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-session-request");
+    }
+    #[test]
+    fn build_sandbox_docker_argv_rejects_host_only_provider_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = sandbox("aoe-sandbox-provider-host-only", None);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.provider_env = vec![
+            ("CODEX_HOME".into(), "/host/codex".into()),
+            ("AWS_CONFIG_FILE".into(), "/host/aws".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-request".into()),
+        ];
+
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+
+        assert_absent(&argv, "CODEX_HOME");
+        assert_absent(&argv, "AWS_CONFIG_FILE");
+        assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-request");
+    }
+
+    /// A host-only key the sandbox env already inlined keeps its value in argv;
+    /// only the adapter allowlist declined to re-send it. Logging at the filter
+    /// cried over a variable that did cross, hiding the genuinely dropped ones.
+    #[test]
+    #[serial_test::serial]
+    fn host_only_key_inlined_by_sandbox_env_logs_nothing() {
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", "/host/claude")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut info = sandbox("aoe-sandbox-inlined-host-only", None);
+        info.extra_env = Some(vec!["CLAUDE_CONFIG_DIR=/host/claude".into()]);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.spec.env_allowlist = Some(vec!["CLAUDE_CONFIG_DIR".into()]);
+
+        let logs = crate::session::test_support::LogCapture::start();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+
+        assert!(
+            argv.docker_args
+                .iter()
+                .any(|a| a == "CLAUDE_CONFIG_DIR=/host/claude"),
+            "the inlined value must stay in argv, got {:?}",
+            argv.docker_args
+        );
+        assert!(
+            !logs.contents().contains("dropping host-only path variable"),
+            "a key that crossed must not be reported as dropped"
         );
     }
 }

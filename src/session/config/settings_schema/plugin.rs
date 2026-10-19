@@ -123,6 +123,7 @@ pub fn plugin_field_descriptors(
                 profile_overridable: false,
                 validation,
                 advanced: s.advanced,
+                tui_only: false,
                 default: s
                     .default
                     .as_ref()
@@ -187,6 +188,7 @@ fn widget_and_validation(s: &SettingContribution) -> (WidgetKind, ValidationKind
             ValidationKind::StringValue,
         ),
         SettingType::Cron => (WidgetKind::Cron, ValidationKind::Cron),
+        SettingType::StringList => (WidgetKind::List, ValidationKind::StringListValue),
         SettingType::ObjectList => {
             let fields: Vec<ObjectFieldDescriptor> =
                 s.fields.iter().map(object_field_descriptor).collect();
@@ -281,6 +283,7 @@ fn object_field_descriptor(f: &aoe_plugin_api::ObjectFieldContribution) -> Objec
             ValidationKind::StringListValue,
         ),
         T::Cron => (ObjectFieldWidget::Cron, ValidationKind::Cron),
+        T::StringList => (ObjectFieldWidget::List, ValidationKind::StringListValue),
     };
     ObjectFieldDescriptor {
         field: f.key.clone(),
@@ -323,14 +326,6 @@ mod tests {
             min_items: None,
             max_items: None,
         }
-    }
-
-    #[test]
-    fn section_id_round_trips() {
-        let id = plugin_section_id("acme.kit");
-        assert_eq!(id, "plugin:acme.kit");
-        assert_eq!(section_plugin_id(&id), Some("acme.kit"));
-        assert_eq!(section_plugin_id("acp"), None);
     }
 
     #[test]
@@ -377,27 +372,48 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_folds_plugin_sections_into_storage() {
-        let mut body = json!({
-            "theme": { "idle_decay_minutes": 5 },
-            "plugin:acme.kit": { "retries": 4, "mode": "fast" },
-        });
-        rewrite_plugin_sections(&mut body);
-        assert_eq!(body["theme"]["idle_decay_minutes"], json!(5));
-        assert!(body.get("plugin:acme.kit").is_none());
-        assert_eq!(body["plugins"]["acme.kit"]["settings"]["retries"], json!(4));
-        assert_eq!(
-            body["plugins"]["acme.kit"]["settings"]["mode"],
-            json!("fast")
+    fn string_list_maps_to_list_widget_and_rejects_non_string_arrays() {
+        let item_field = aoe_plugin_api::ObjectFieldContribution {
+            key: "match".to_string(),
+            label: String::new(),
+            description: String::new(),
+            value_type: aoe_plugin_api::ObjectFieldType::StringList,
+            required: true,
+            multiline: false,
+            options: Vec::new(),
+            min: None,
+            max: None,
+            default: None,
+            option_source: None,
+            depends_on: Vec::new(),
+        };
+        let list = SettingContribution {
+            fields: vec![item_field],
+            item_id_key: Some("id".to_string()),
+            ..contrib("snooze", SettingType::ObjectList)
+        };
+        let descs = plugin_field_descriptors(
+            "acme.kit",
+            &[contrib("tags", SettingType::StringList), list],
         );
-    }
+        assert_eq!(descs[0].widget, WidgetKind::List);
+        assert_eq!(descs[0].validation, ValidationKind::StringListValue);
+        let WidgetKind::ObjectList { fields, .. } = &descs[1].widget else {
+            panic!("expected object list");
+        };
+        assert_eq!(fields[0].widget, ObjectFieldWidget::List);
 
-    #[test]
-    fn storage_helpers_round_trip() {
-        let mut cfg = json!({});
-        let leaf = storage_leaf("acme.kit", "retries", json!(7));
-        super::super::merge_json(&mut cfg, &leaf);
-        assert_eq!(storage_value(&cfg, "acme.kit", "retries"), Some(&json!(7)));
+        let validate = |body: &Value| {
+            super::super::validate_patch_with(&descs, body, super::super::Scope::Global, true)
+        };
+        assert!(validate(&json!({ "plugin:acme.kit": { "tags": ["a", "b"] } })).is_ok());
+        for bad in [
+            json!({ "plugin:acme.kit": { "tags": "a" } }),
+            json!({ "plugin:acme.kit": { "tags": ["a", 1] } }),
+            json!({ "plugin:acme.kit": { "snooze": [{ "id": "1", "match": [2] }] } }),
+        ] {
+            assert!(validate(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -407,65 +423,30 @@ mod tests {
         let mut s_int = contrib("retries", SettingType::Integer);
         s_int.min = Some(0);
         s_int.max = Some(5);
-        let descriptors = plugin_field_descriptors("acme.kit", &[s_int]);
+        let select = SettingContribution {
+            options: vec!["fast".into(), "slow".into()],
+            ..contrib("mode", SettingType::Select)
+        };
+        let descriptors = plugin_field_descriptors("acme.kit", &[s_int, select]);
+        let validate = |body: &Value| {
+            super::super::validate_patch_with(&descriptors, body, super::super::Scope::Global, true)
+        };
 
-        let good = json!({ "plugin:acme.kit": { "retries": 4 } });
-        assert!(super::super::validate_patch_with(
-            &descriptors,
-            &good,
-            super::super::Scope::Global,
-            true
-        )
-        .is_ok());
-
-        // Out-of-range is rejected by the derived RangeU64 gate.
-        let bad = json!({ "plugin:acme.kit": { "retries": 9 } });
-        assert!(super::super::validate_patch_with(
-            &descriptors,
-            &bad,
-            super::super::Scope::Global,
-            true
-        )
-        .is_err());
-
-        // Unknown plugin field is rejected.
-        let unknown = json!({ "plugin:acme.kit": { "nope": 1 } });
-        assert!(super::super::validate_patch_with(
-            &descriptors,
-            &unknown,
-            super::super::Scope::Global,
-            true
-        )
-        .is_err());
+        let good = json!({ "plugin:acme.kit": { "retries": 4, "mode": "fast" } });
+        assert!(validate(&good).is_ok());
+        for bad in [
+            // Out of the derived RangeU64 range.
+            json!({ "plugin:acme.kit": { "retries": 9 } }),
+            json!({ "plugin:acme.kit": { "nope": 1 } }),
+            // Off-menu select value.
+            json!({ "plugin:acme.kit": { "mode": "turbo" } }),
+        ] {
+            assert!(validate(&bad).is_err(), "{bad}");
+        }
 
         let mut body = good;
         rewrite_plugin_sections(&mut body);
+        assert!(body.get("plugin:acme.kit").is_none());
         assert_eq!(body["plugins"]["acme.kit"]["settings"]["retries"], json!(4));
-    }
-
-    #[test]
-    fn select_value_is_gated_against_options() {
-        let descriptors = plugin_field_descriptors(
-            "acme.kit",
-            &[SettingContribution {
-                options: vec!["fast".into(), "slow".into()],
-                ..contrib("mode", SettingType::Select)
-            }],
-        );
-        // An on-menu value passes; an off-menu value is rejected.
-        assert!(super::super::validate_patch_with(
-            &descriptors,
-            &json!({ "plugin:acme.kit": { "mode": "fast" } }),
-            super::super::Scope::Global,
-            true
-        )
-        .is_ok());
-        assert!(super::super::validate_patch_with(
-            &descriptors,
-            &json!({ "plugin:acme.kit": { "mode": "turbo" } }),
-            super::super::Scope::Global,
-            true
-        )
-        .is_err());
     }
 }

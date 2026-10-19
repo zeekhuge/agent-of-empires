@@ -63,7 +63,7 @@ Creates a session. Pass `?wait=ready` to block until the new session's status le
 
 ## POST /api/sessions/{id}/send
 
-Types a message into the agent and presses Enter, like the TUI's send dialog and `aoe send`. Honors the per-agent paste-burst delay. `message` is sent literally; newlines become shift-Enter line breaks and a final Enter submits.
+Types a message into the agent and presses Enter, honoring the per-agent paste-burst delay. Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remaining ESC bytes, then removes only trailing CR/LF characters. Internal line breaks, spaces, and tabs are preserved by this normalization. The terminal transport adapts pasted LF to CR and adds a final Enter to submit. An empty or whitespace-only result is rejected before delivery.
 
 ```bash
 curl -sS -X POST -H "Authorization: Bearer $AOE_TOKEN" \
@@ -82,6 +82,7 @@ curl -sS -X POST -H "Authorization: Bearer $AOE_TOKEN" \
 | `409` | `{"error": "session_not_running"}` | The tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message", "resume_session_id"}` | Auto-revive tried a stored conversation and the pane exited before AoE could prove the id invalid; the id is preserved for retry |
 | `409` | `{"error": "session_transient", "status"}` | Mid-lifecycle, cannot accept input yet |
+| `409` | `{"error": "session_archived" \| "session_trashed", "message"}` | The session is archived or trashed, even with a live pane or `revive: false`; unarchive or restore it first. `/start`, `/ensure`, `/container-terminal`, and structured-view prompts refuse the same way |
 | `500` | `{"error": "tmux_error"}` / `{"error": "internal"}` | Logged server-side |
 
 Concurrent POSTs to the same id are serialized, so two orchestrators racing on one session cannot interleave keystrokes; different ids run in parallel.

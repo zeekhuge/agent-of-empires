@@ -1,4 +1,5 @@
 import type { AgentLifecycleInfo } from "./agentProfiles";
+import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import type {
   SessionResponse,
@@ -12,8 +13,9 @@ import type {
   ProjectInfo,
   ProjectOverrides,
   DockerStatusResponse,
+  CreateProgress,
   CreateSessionRequest,
-  ClaudeSessionSummary,
+  ImportableSession,
   SettingsFieldDescriptor,
 } from "./types";
 import type { ConfigOptionDescriptor } from "./acpTypes";
@@ -176,9 +178,19 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
   }
 }
 
-export function ensureTerminal(id: string, index = 0, container = false): Promise<boolean> {
+export async function ensureTerminal(id: string, index = 0, container = false): Promise<EnsureSessionResult> {
   const path = container ? "container-terminal" : "terminal";
-  return fetchOk(`/api/sessions/${id}/${path}?index=${index}`, { method: "POST" });
+  try {
+    const { ok, status, payload } = await send(`/api/sessions/${id}/${path}?index=${index}`, { method: "POST" });
+    if (ok) return { ok: true };
+    return {
+      ok: false,
+      error: stringField(payload, "error"),
+      message: stringField(payload, "message") ?? `Server error (${status})`,
+    };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+  }
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -228,6 +240,13 @@ export function getSessionFileContents(
   return fetchJson<RichFileContentsResponse>(`/api/sessions/${id}/diff/file?${params.toString()}`);
 }
 
+/** URL of a diffed file's current worktree bytes, for opening in a new tab. */
+export function sessionDiffRawFileUrl(id: string, filePath: string, repoName?: string): string {
+  const params = new URLSearchParams({ path: filePath });
+  if (repoName) params.set("repo", repoName);
+  return `/api/sessions/${id}/diff/file/raw?${params.toString()}`;
+}
+
 export interface SessionFileResponse {
   content: string;
   is_binary: boolean;
@@ -238,6 +257,12 @@ export interface SessionFileResponse {
 export function getSessionFile(id: string, filePath: string): Promise<SessionFileResponse | null> {
   const params = new URLSearchParams({ path: filePath });
   return fetchJson<SessionFileResponse>(`/api/sessions/${id}/file?${params.toString()}`);
+}
+
+/** URL of a session file's raw bytes, confined like {@link getSessionFile}, for opening in a new tab. */
+export function sessionRawFileUrl(id: string, filePath: string): string {
+  const params = new URLSearchParams({ path: filePath });
+  return `/api/sessions/${id}/file/raw?${params.toString()}`;
 }
 
 // --- Settings ---
@@ -278,9 +303,23 @@ export function fetchSystemHealth(): Promise<SystemHealth | null> {
   return fetchJson<SystemHealth>("/api/system/health");
 }
 
+/** Settings as they apply: the served profile's overrides over the
+ *  machine-wide values, or `profile`'s when named. */
 export function fetchSettings(profile?: string): Promise<SettingsResponse | null> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
   return fetchJson<SettingsResponse>(`/api/settings${params}`);
+}
+
+/** The machine-wide layer alone, for editors that show or set the value a
+ *  profile inherits. Anything honoring a setting reads `fetchSettings`. */
+export function fetchMachineSettings(): Promise<SettingsResponse | null> {
+  return fetchJson<SettingsResponse>("/api/settings?layer=machine");
+}
+
+async function announceSave(save: Promise<boolean>): Promise<boolean> {
+  const ok = await save;
+  if (ok) notifySettingsChanged();
+  return ok;
 }
 
 /** This install's CityHall config bundle as TOML; throws with the server's message. */
@@ -615,6 +654,7 @@ export type PluginUiTone = "neutral" | "info" | "success" | "warn" | "danger";
 
 export type PluginUiSlot =
   | "status-bar"
+  | "header-start"
   | "row-badge"
   | "row-column"
   | "sort-key"
@@ -624,6 +664,7 @@ export type PluginUiSlot =
   | "composer-action"
   | "detail-badge"
   | "home-pane"
+  | "page"
   | "notification";
 
 /** `payload` shape is determined by `slot`. */
@@ -647,15 +688,39 @@ export interface PluginUiNotification {
   href?: string;
 }
 
+/** A page an active plugin declares; `url` serves its HTML to a sandboxed frame. */
+export interface PluginPage {
+  plugin_id: string;
+  id: string;
+  title: string;
+  icon: string | null;
+  url: string;
+  /** The plugin's granted capabilities; the page bridge gates on them. */
+  capabilities: string[];
+}
+
 export interface PluginUiState {
   entries: PluginUiEntry[];
   notifications: PluginUiNotification[];
+  /** Absent on older daemons. */
+  pages?: PluginPage[];
   /** Mutation counter per plugin, then per scope (session id, or `""` for global). Absent on older daemons. */
   revisions?: Record<string, Record<string, number>>;
 }
 
+/** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
+export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Record<string, unknown>[] } | null> {
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`);
+}
+
 export function fetchPluginUiState(): Promise<PluginUiState | null> {
   return fetchJson<PluginUiState>("/api/plugins/ui-state");
+}
+
+/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<boolean> {
+  const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
+  return reply?.ok ?? false;
 }
 
 export function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
@@ -700,8 +765,18 @@ export function invokePluginCommand(fqid: string, sessionId: string): Promise<bo
   );
 }
 
-export function updateSettings(updates: Record<string, unknown>): Promise<boolean> {
-  return fetchOk("/api/settings", jsonInit("PATCH", updates));
+/** Save settings; the server puts each field in the layer `fetchSettings`
+ *  reads it from: `profile` (default: the served one) where it may override,
+ *  machine-wide otherwise. */
+export function updateSettings(updates: Record<string, unknown>, profile?: string): Promise<boolean> {
+  const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
+  return announceSave(fetchOk(`/api/settings${params}`, jsonInit("PATCH", updates)));
+}
+
+/** Set the machine-wide value of every field in `updates`, for editors that
+ *  set the value a profile inherits. */
+export function updateMachineSettings(updates: Record<string, unknown>): Promise<boolean> {
+  return announceSave(fetchOk("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
 // Theme, tour, tips and acknowledgement flags use dedicated endpoints so these
@@ -796,7 +871,8 @@ export function renameProfile(name: string, newName: string): Promise<boolean> {
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {
-  return fetchOk("/api/default-profile", jsonInit("PATCH", { name }));
+  // Without `--profile` the server serves the default, so its settings change too.
+  return announceSave(fetchOk("/api/default-profile", jsonInit("PATCH", { name })));
 }
 
 export function getProfileSettings(name: string): Promise<ProfileSettingsResponse | null> {
@@ -822,7 +898,7 @@ export async function updateProfileSettings(name: string, updates: Record<string
       return false;
     }
   }
-  return fetchOk(`/api/profiles/${encodeURIComponent(name)}/settings`, jsonInit("PATCH", updates));
+  return announceSave(fetchOk(`/api/profiles/${encodeURIComponent(name)}/settings`, jsonInit("PATCH", updates)));
 }
 
 // --- Themes & Sounds ---
@@ -868,10 +944,13 @@ export interface ServerAbout {
   cityhall_mode: boolean;
   profile: string;
   acp_show_tool_durations: boolean;
+  acp_wrap_tool_output: boolean;
   /** Per-session event log retention cap; 0 means unlimited. */
   acp_replay_events: number;
   acp_compaction_reminder: boolean;
   acp_compaction_reminder_percent: number;
+  acp_notice_display: "persistent" | "timeout" | "hidden";
+  acp_notice_timeout_secs: number;
   build_flavor: "debug" | "release";
   /** Entry bundle name, compared against this page's own to detect a stale client. */
   web_build_id?: string | null;
@@ -881,10 +960,17 @@ export interface ServerAbout {
     /** Optimistic: true means no failure has latched yet. */
     backend_available: boolean;
   };
+  /** This daemon run's id; a create's retries send it back as `retry_origin`. */
+  create_boot_id?: string;
 }
 
 export function fetchAbout(): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about");
+}
+
+/** The current daemon run's id, read fresh right before a create's first send. */
+export async function fetchCreateBootId(): Promise<string | null> {
+  return (await fetchAbout())?.create_boot_id ?? null;
 }
 
 export interface TelemetryStatus {
@@ -1024,6 +1110,39 @@ export function switchAcpAgent(
   );
 }
 
+export interface SwitchProviderResponse {
+  session_id: string;
+  provider: string;
+  /** Whether a model pick was replaced by the new provider's default. */
+  model_cleared: boolean;
+  status: string;
+}
+
+/** Re-route a Claude session to `provider`, keeping the transcript. Throws with
+ *  the server's reason rather than collapsing to null: the refusals worth
+ *  reading (an agent that does not route through a provider, a respawn that
+ *  failed after the worker stopped) exist only in the body, and the second kind
+ *  leaves the session changed, so the caller must not read a failure as a
+ *  no-op. */
+export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
+    jsonInit("POST", { provider }),
+  );
+  const body = await res.text();
+  if (!res.ok) {
+    // Structured refusals carry `message`; the respawn failures are plain text.
+    let message: string | undefined;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message");
+    } catch {
+      message = undefined;
+    }
+    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+  }
+  return JSON.parse(body) as SwitchProviderResponse;
+}
+
 export interface ViewSwitchResponse {
   session_id: string;
   view?: "structured" | "terminal";
@@ -1083,7 +1202,6 @@ export function enqueueServerPrompt(
   prompt: {
     id: string;
     text: string;
-    createdAt?: string;
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
@@ -1093,7 +1211,6 @@ export function enqueueServerPrompt(
     jsonInit("POST", {
       id: prompt.id,
       text: prompt.text,
-      created_at: prompt.createdAt,
       origin_device: prompt.originDevice,
       attachments: (prompt.attachments ?? []).map((a) => ({
         kind: a.kind,
@@ -1231,29 +1348,64 @@ export async function resolvePluginOptions(
   return body?.options ?? [];
 }
 
-export async function fetchProjects(scope?: "global" | "profile"): Promise<ProjectInfo[]> {
-  const url = scope ? `/api/projects?scope=${scope}` : "/api/projects";
-  return (await fetchJson<ProjectInfo[]>(url)) ?? [];
+/** `profile` resolves that profile's registry and per-project overrides; omitted means the served profile.
+ *  `null` means the request failed, which an empty registry is not. */
+export async function fetchProjectRegistry(
+  scope?: "global" | "profile",
+  profile?: string,
+): Promise<ProjectInfo[] | null> {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (profile) params.set("profile", profile);
+  const query = params.toString();
+  return fetchJson<ProjectInfo[]>(query ? `/api/projects?${query}` : "/api/projects");
 }
 
-/** Claude Code sessions on disk, newest first, for the import picker. */
-export async function listClaudeSessions(): Promise<ClaudeSessionSummary[]> {
-  return (await fetchJson<ClaudeSessionSummary[]>("/api/claude-sessions")) ?? [];
+export async function fetchProjects(scope?: "global" | "profile", profile?: string): Promise<ProjectInfo[]> {
+  return (await fetchProjectRegistry(scope, profile)) ?? [];
+}
+
+export type ImportableSessionsResult =
+  | { ok: true; sessions: ImportableSession[]; truncated: boolean }
+  | { ok: false; error: string; message: string };
+
+/** Native sessions `agent` can import under `profile`, newest first, for the import picker. */
+export async function listImportableSessions(agent: string, profile?: string): Promise<ImportableSessionsResult> {
+  const params = new URLSearchParams({ agent });
+  if (profile) params.set("profile", profile);
+  const reply = await send(`/api/importable-sessions?${params}`).catch(() => null);
+  if (!reply) return { ok: false, error: "network", message: "Network error" };
+  const payload = reply.payload ?? {};
+  if (!reply.ok) {
+    return {
+      ok: false,
+      error: typeof payload.error === "string" ? payload.error : "server_error",
+      message: typeof payload.message === "string" ? payload.message : `Server error (${reply.status})`,
+    };
+  }
+  return {
+    ok: true,
+    sessions: (payload.sessions as ImportableSession[] | undefined) ?? [],
+    truncated: payload.truncated === true,
+  };
+}
+
+/** Error bodies may be JSON `{message}` or plain text. */
+function parseApiErrorText(text: string, status: number): string {
+  try {
+    return JSON.parse(text).message || `Server error (${status})`;
+  } catch {
+    return text || `Server error (${status})`;
+  }
 }
 
 type ProjectResult = { ok: boolean; error?: string; project?: ProjectInfo };
 
-/** Error bodies may be JSON `{message}` or plain text. */
 async function projectRequest(url: string, init: RequestInit, returnsProject = true): Promise<ProjectResult> {
   try {
     const res = await fetch(url, init);
     if (!res.ok) {
-      const text = await res.text();
-      try {
-        return { ok: false, error: JSON.parse(text).message || `Server error (${res.status})` };
-      } catch {
-        return { ok: false, error: text || `Server error (${res.status})` };
-      }
+      return { ok: false, error: parseApiErrorText(await res.text(), res.status) };
     }
     return returnsProject ? { ok: true, project: (await res.json()) as ProjectInfo } : { ok: true };
   } catch (e) {
@@ -1321,30 +1473,53 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   error?: string;
   session?: SessionResponse;
   hooksNeedTrust?: HooksNeedTrust;
+  /** No definite answer (dropped request, or a proxy timeout page), so the create may still be running. */
+  network?: boolean;
+  /** A restarted daemon cannot tell whether the first attempt ran; retrying stops here. */
+  outcomeUnknown?: boolean;
 }> {
   try {
     const res = await fetch("/api/sessions", jsonInit("POST", body));
     if (res.ok) return { ok: true, session: await res.json() };
     const text = await res.text();
+    let data: { error?: unknown; message?: string; [k: string]: unknown } | null = null;
     try {
-      const data = JSON.parse(text);
-      if (data.error !== "hooks_need_trust")
-        return { ok: false, error: data.message || `Server error (${res.status})` };
-      return {
-        ok: false,
-        error: data.message || "Repository hooks require trust",
-        hooksNeedTrust: {
-          onCreate: stringList(data.on_create),
-          onLaunch: stringList(data.on_launch),
-          onDestroy: stringList(data.on_destroy),
-          needsMcpTrust: data.needs_mcp_trust === true,
-        },
-      };
+      data = JSON.parse(text);
     } catch {
-      return { ok: false, error: `Server error (${res.status}): ${text.slice(0, 200)}` };
+      // Not AoE's JSON; classified below.
     }
+    // Only AoE's typed error body is a verdict. A reverse proxy's timeout or bad-gateway
+    // page says only that the upstream reply went missing, and the create may still finish.
+    if (typeof data?.error !== "string" && (res.status === 408 || res.status >= 500)) {
+      return { ok: false, error: `No answer from the server (${res.status})`, network: true };
+    }
+    if (!data) return { ok: false, error: `Server error (${res.status}): ${text.slice(0, 200)}` };
+    if (data.error === "create_outcome_unknown") {
+      return { ok: false, error: data.message || "Whether the session was created is unknown.", outcomeUnknown: true };
+    }
+    if (data.error !== "hooks_need_trust") return { ok: false, error: data.message || `Server error (${res.status})` };
+    return {
+      ok: false,
+      error: data.message || "Repository hooks require trust",
+      hooksNeedTrust: {
+        onCreate: stringList(data.on_create),
+        onLaunch: stringList(data.on_launch),
+        onDestroy: stringList(data.on_destroy),
+        needsMcpTrust: data.needs_mcp_trust === true,
+      },
+    };
   } catch (e) {
-    return { ok: false, error: networkError(e) };
+    return { ok: false, error: networkError(e), network: true };
+  }
+}
+
+/** Progress of an in-flight create sent with `key`; null once it has finished. */
+export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+  try {
+    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
+    return res.ok ? ((await res.json()) as CreateProgress) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1591,8 +1766,22 @@ export function stopSession(id: string): Promise<SessionResponse | null> {
   return sessionUpdate(id, "stop", jsonInit("POST"));
 }
 
-export function startSession(id: string): Promise<SessionResponse | null> {
-  return sessionUpdate(id, "start", jsonInit("POST"));
+/** A 409 code for a start refused because the session is archived or trashed. */
+export const isStartRefusal = (code: string | undefined) => code === "session_archived" || code === "session_trashed";
+
+export type StartSessionResult =
+  | { ok: true; session: SessionResponse }
+  | { ok: false; refused: boolean; message?: string };
+
+/** `refused` marks a 409 for an archived or trashed session, which the server left untouched. */
+export async function startSession(id: string): Promise<StartSessionResult> {
+  const reply = await send(`/api/sessions/${id}/start`, jsonInit("POST")).catch(() => null);
+  if (reply?.ok && reply.payload) return { ok: true, session: reply.payload as unknown as SessionResponse };
+  return {
+    ok: false,
+    refused: isStartRefusal(stringField(reply?.payload, "error")),
+    message: stringField(reply?.payload, "message"),
+  };
 }
 
 /** `null` unsnoozes; otherwise 1..=43200 minutes, validated server-side. */

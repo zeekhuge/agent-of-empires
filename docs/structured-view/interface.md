@@ -12,7 +12,7 @@ Both surfaces consume the same `aoe serve` daemon over the same HTTP and WebSock
 - Terminal sessions work in both surfaces: the TUI attaches to the pane and the dashboard streams it (see [Terminal view](../guides/web/terminal.md)).
 - Switching views keeps the worktree, files, and commits. Claude can resume its native transcript in terminal view only when AoE can bind the ACP ID to a shared native store. An explicit [native-store assertion](../guides/session-resume.md#pinning-or-resetting-a-conversation) can name another store. An ACP ID alone is not store provenance: an unresolved or unshared store is refused before worker teardown. Switching back can reload the Claude transcript. Other agents start fresh under the new view.
 - A healthy structured session shows Idle or Active in the session list, observed through the ACP event stream rather than tmux pane probing.
-- The local TUI attaches to a same-host `--auth=passphrase` daemon without the passphrase exchange, since loopback callers are protected by the 0600 serve files. Adding `--behind-proxy` withdraws that carve-out and the TUI then cannot attach at all.
+- The local TUI attaches to a same-host `--auth=passphrase` daemon without the passphrase exchange, since loopback callers are protected by the 0600 serve files. Adding `--behind-proxy` withdraws that carve-out, since a request from the proxy's own loopback socket is otherwise indistinguishable from one it forwarded on behalf of a remote caller. In that case the TUI and every `aoe acp <verb>` CLI command fall back to the same `/api/login` handshake the web dashboard uses, reading the daemon's own `serve.passphrase` file to log in automatically and caching the resulting session (see [Cross-machine attach](../structured-view.md#cross-machine-attach) for the remote-endpoint equivalent, `AOE_DAEMON_PASSPHRASE`).
 
 ### TUI keybinds
 
@@ -79,7 +79,7 @@ Attachments persist with the transcript and queue alongside the prompt text, so 
 
 The composer keeps messages the session cannot accept yet:
 
-1. **Mid-turn follow-up.** With a steerable agent (Claude Code, from `claude-agent-acp` 0.64.0) your message goes into the running turn, the same as typing ahead in the CLI, so nothing is queued and `aoe acp prompt` works mid-turn too. Without steering, the text lands in the **Queued (N)** strip and drains when the agent reports `Stopped`, joined into one combined prompt (a clear command fires alone so it keeps its meaning).
+1. **Mid-turn follow-up.** With a steerable agent (Claude Code on a supported `claude-agent-acp`, see [Troubleshooting](troubleshooting.md)) your message goes into the running turn, the same as typing ahead in the CLI, so nothing is queued and `aoe acp prompt` works mid-turn too. Without steering, while the agent compacts, or for a `/clear` or `/compact` command, the text lands in the **Queued (N)** strip and drains when the agent reports `Stopped`, joined into one combined prompt (a clear or compact command fires alone so it keeps its meaning).
 2. **Inactive session.** While the WebSocket is reconnecting or the worker is stopped, submissions are still accepted and parked, and drain once both are back.
 3. **Idle-dormant session.** The POST itself is the wake path: the server respawns the worker, holds the request until it is ready, then delivers it.
 
@@ -95,9 +95,9 @@ Force stop restarts the worker and kills the whole command tree. The agent resum
 
 ## Timeline card grouping
 
-Two kinds of runs fold into single collapsible cards:
+Two kinds of runs fold into collapsible cards:
 
-- **Silent tool work**: three or more consecutive tool calls with no agent text between them collapse into one "actions" card.
+- **Silent tool work**: three or more consecutive tool calls with no agent text between them collapse into an "actions" card of at most ten; a longer run splits into several cards.
 - **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed.
 
 Folding only fires on an unbroken run of the same shape, and the threshold is three, so a status update between two real actions stays inline as its own card.

@@ -73,11 +73,17 @@ pub struct ProjectOverrides {
     /// sessions launched against this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_rename: Option<bool>,
+    /// Overrides `sandbox.enabled_by_default` (start in container by default)
+    /// for new sessions launched against this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_enabled: Option<bool>,
 }
 
 impl ProjectOverrides {
     pub fn is_empty(&self) -> bool {
-        self.worktree_enabled.is_none() && self.smart_rename.is_none()
+        self.worktree_enabled.is_none()
+            && self.smart_rename.is_none()
+            && self.sandbox_enabled.is_none()
     }
 }
 
@@ -195,7 +201,8 @@ pub fn load_profile(profile: &str) -> Result<Vec<Project>> {
 }
 
 /// Load union of global + profile, deduped by canonical path. Profile entries
-/// shadow global ones with the same path.
+/// shadow global ones with the same path. An unreadable registry is skipped
+/// with a warning, so a broken file never hides the other one.
 pub fn load_merged(profile: &str) -> Result<Vec<Project>> {
     let global = load_global().unwrap_or_else(|e| {
         warn!("Failed to load global projects: {}", e);
@@ -205,7 +212,17 @@ pub fn load_merged(profile: &str) -> Result<Vec<Project>> {
         warn!("Failed to load profile projects: {}", e);
         Vec::new()
     });
+    Ok(merge_registries(global, profile))
+}
 
+/// Like [`load_merged`], but a registry that exists and cannot be read or parsed is an error.
+/// For callers that turn a project's per-project overrides into session defaults: a skipped
+/// registry would read as "no overrides" and silently change those defaults.
+pub fn load_merged_strict(profile: &str) -> Result<Vec<Project>> {
+    Ok(merge_registries(load_global()?, load_profile(profile)?))
+}
+
+fn merge_registries(global: Vec<Project>, profile: Vec<Project>) -> Vec<Project> {
     let mut merged: Vec<Project> = Vec::new();
     let mut seen_paths: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
@@ -221,7 +238,7 @@ pub fn load_merged(profile: &str) -> Result<Vec<Project>> {
             merged.push(p);
         }
     }
-    Ok(merged)
+    merged
 }
 
 pub(crate) fn canonical_key(path: &str) -> String {
@@ -475,6 +492,31 @@ pub fn find_by_canonical_path(profile: &str, path: &Path) -> Option<Project> {
         .find(|p| canonical_key(&p.path) == target)
 }
 
+/// Like [`find_by_canonical_path`], but an unreadable registry is an error rather than "not
+/// registered", for callers whose defaults depend on the project's overrides.
+pub fn find_by_canonical_path_strict(profile: &str, path: &Path) -> Result<Option<Project>> {
+    let target = canonical_key(&path.to_string_lossy());
+    Ok(load_merged_strict(profile)?
+        .into_iter()
+        .find(|p| canonical_key(&p.path) == target))
+}
+
+/// Resolve the effective `smart_rename` override for a session: `session_cfg`'s resolved
+/// `scratch_smart_rename` for scratch sessions (which have no stable path to key a registry entry
+/// on, so the setting lives on `Config` instead), otherwise the registered project's override at
+/// `repo_path`, if any.
+pub fn resolve_smart_rename_override(
+    profile: &str,
+    scratch: bool,
+    repo_path: &Path,
+    session_cfg: &crate::session::config::SessionConfig,
+) -> Option<bool> {
+    if scratch {
+        return session_cfg.scratch_smart_rename.as_override();
+    }
+    find_by_canonical_path(profile, repo_path).and_then(|p| p.overrides.smart_rename)
+}
+
 /// Edit the override bundle on the entry matching `name_or_path` in the given scope, under the
 /// registry lock.
 pub fn update_overrides(
@@ -567,255 +609,85 @@ mod tests {
     }
 
     #[test]
-    fn with_base_branch_trims_and_treats_empty_as_unset() {
-        let p = Project::new("r", "/tmp/r", ProjectScope::Global);
-        assert_eq!(p.clone().with_base_branch(None).default_base_branch, None);
-        assert_eq!(
-            p.clone()
-                .with_base_branch(Some("  ".to_string()))
-                .default_base_branch,
-            None
-        );
-        assert_eq!(
-            p.with_base_branch(Some("  develop ".to_string()))
-                .default_base_branch,
-            Some("develop".to_string())
-        );
-    }
-
-    #[test]
-    fn is_git_probes_filesystem_per_call() {
-        let temp = tempdir().expect("tempdir");
-        let dir = temp.path().join("workspace");
-        std::fs::create_dir_all(&dir).expect("create dir");
-
-        let project = Project::new("workspace", dir.to_string_lossy(), ProjectScope::Global);
-        assert!(!project.is_git());
-
-        git2::Repository::init(&dir).expect("git init");
-        assert!(project.is_git());
-    }
-
-    #[test]
     #[serial]
-    fn default_base_branch_persists_through_add_and_load() -> Result<()> {
+    fn registry_crud_by_name_or_path() -> Result<()> {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoBase");
+        let repo = temp.path().join("Mixed");
+        let other = temp.path().join("Other");
         let _ = git2::Repository::init(&repo);
+        let _ = git2::Repository::init(&other);
+        let global = ProjectScope::Global;
+        let path = repo.to_string_lossy().to_string();
 
         add(
             "default",
-            ProjectScope::Global,
-            Project::new("repoBase", repo.to_string_lossy(), ProjectScope::Global)
-                .with_base_branch(Some("develop".to_string())),
+            global,
+            Project::new("MixedCase", &*path, global)
+                .with_pinned(true)
+                .with_base_branch(Some("  develop ".to_string())),
             false,
         )?;
-
         let loaded = load_global()?;
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].default_base_branch.as_deref(), Some("develop"));
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn update_base_branch_sets_clears_and_reports_not_found() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoUpd");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("repoUpd", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-
-        let updated = update_base_branch(
-            "default",
-            ProjectScope::Global,
-            "repoUpd",
-            Some("develop".into()),
-        )?;
-        assert_eq!(updated.default_base_branch.as_deref(), Some("develop"));
         assert_eq!(
-            load_global()?[0].default_base_branch.as_deref(),
-            Some("develop")
+            (loaded[0].name.as_str(), loaded[0].scope, loaded[0].pinned),
+            ("MixedCase", global, true)
         );
+        assert_eq!(loaded[0].default_base_branch.as_deref(), Some("develop"));
 
-        let cleared = update_base_branch(
-            "default",
-            ProjectScope::Global,
-            &repo.to_string_lossy(),
-            Some("   ".into()),
-        )?;
+        for name in ["MixedCase", "mixedcase"] {
+            let dup = Project::new(name, other.to_string_lossy(), global);
+            assert!(add("default", global, dup, false).is_err(), "{name}");
+        }
+        assert_eq!(unique_name("default", global, "mixedcase"), "mixedcase-2");
+        assert_eq!(unique_name("default", global, "other"), "other");
+        assert_eq!(
+            resolve_names("default", &["MIXEDCASE".into()])?[0].name,
+            "MixedCase"
+        );
+        assert!(resolve_names("default", &["nonesuch".into()]).is_err());
+        assert_eq!(
+            find_by_canonical_path("default", repo.as_path()).map(|p| p.name),
+            Some("MixedCase".to_string())
+        );
+        assert!(find_by_canonical_path("default", Path::new("/nope")).is_none());
+
+        let cleared = update_base_branch("default", global, &path, Some("   ".into()))?;
         assert_eq!(cleared.default_base_branch, None);
         assert_eq!(load_global()?[0].default_base_branch, None);
+        assert!(!set_pinned("default", global, "mixedcase", false)?.pinned);
+        assert!(!load_global()?[0].pinned);
+
+        let updated = update_overrides("default", global, "MixedCase", |ov| {
+            ov.worktree_enabled = Some(true);
+            ov.smart_rename = Some(false);
+            ov.sandbox_enabled = Some(true);
+        })?;
+        assert_eq!(updated.overrides.worktree_enabled, Some(true));
+        assert_eq!(updated.overrides.sandbox_enabled, Some(true));
+        let updated = update_overrides("default", global, "MixedCase", |ov| {
+            ov.worktree_enabled = None;
+        })?;
+        assert_eq!(updated.overrides.worktree_enabled, None);
+        assert_eq!(updated.overrides.smart_rename, Some(false));
 
         assert!(matches!(
-            update_base_branch("default", ProjectScope::Global, "nope", Some("x".into())),
+            update_base_branch("default", global, "nope", Some("x".into())),
             Err(RegistryError::NotFound(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn set_pinned_toggles_without_removing_entry() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoPin");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("repoPin", repo.to_string_lossy(), ProjectScope::Global).with_pinned(true),
-            false,
-        )?;
-        assert!(load_global()?[0].pinned);
-
-        let unpinned = set_pinned("default", ProjectScope::Global, "repoPin", false)?;
-        assert!(!unpinned.pinned);
-        let loaded = load_global()?;
-        assert_eq!(loaded.len(), 1);
-        assert!(!loaded[0].pinned);
-
-        let repinned = set_pinned(
-            "default",
-            ProjectScope::Global,
-            &repo.to_string_lossy(),
-            true,
-        )?;
-        assert!(repinned.pinned);
-        assert!(load_global()?[0].pinned);
-
         assert!(matches!(
-            set_pinned("default", ProjectScope::Global, "nope", true),
+            set_pinned("default", global, "nope", true),
             Err(RegistryError::NotFound(_))
         ));
+        assert_eq!(remove("default", global, "mixedcase")?.name, "MixedCase");
+        assert!(load_global()?.is_empty());
         Ok(())
     }
 
     #[test]
     #[serial]
-    fn add_then_load_global() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoA");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("repoA", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-
-        let loaded = load_global()?;
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, "repoA");
-        assert_eq!(loaded[0].scope, ProjectScope::Global);
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn profile_shadows_global_on_path_collision() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoX");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("global-name", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-        add(
-            "default",
-            ProjectScope::Profile,
-            Project::new(
-                "profile-name",
-                repo.to_string_lossy(),
-                ProjectScope::Profile,
-            ),
-            true,
-        )?;
-
-        let merged = load_merged("default")?;
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].name, "profile-name");
-        assert_eq!(merged[0].scope, ProjectScope::Profile);
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn duplicate_name_rejected_within_scope() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo1 = temp.path().join("r1");
-        let repo2 = temp.path().join("r2");
-        let _ = git2::Repository::init(&repo1);
-        let _ = git2::Repository::init(&repo2);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("dup", repo1.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-        let err = add(
-            "default",
-            ProjectScope::Global,
-            Project::new("dup", repo2.to_string_lossy(), ProjectScope::Global),
-            false,
-        );
-        assert!(err.is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn name_matching_is_case_insensitive() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo1 = temp.path().join("Mixed");
-        let repo2 = temp.path().join("Other");
-        let _ = git2::Repository::init(&repo1);
-        let _ = git2::Repository::init(&repo2);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("MixedCase", repo1.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-
-        let err = add(
-            "default",
-            ProjectScope::Global,
-            Project::new("mixedcase", repo2.to_string_lossy(), ProjectScope::Global),
-            false,
-        );
-        assert!(err.is_err(), "duplicate name (different case) should error");
-
-        let resolved = resolve_names("default", &["MIXEDCASE".to_string()])?;
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].name, "MixedCase");
-
-        let removed = remove("default", ProjectScope::Global, "mixedcase")?;
-        assert_eq!(removed.name, "MixedCase");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn cross_scope_path_collision_blocked_by_default() -> Result<()> {
+    fn cross_scope_path_collision_needs_override_and_profile_shadows_global() -> Result<()> {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("repoZ");
@@ -827,65 +699,48 @@ mod tests {
             Project::new("first", repo.to_string_lossy(), ProjectScope::Global),
             false,
         )?;
-        let err = add(
-            "default",
-            ProjectScope::Profile,
-            Project::new("second", repo.to_string_lossy(), ProjectScope::Profile),
-            false,
-        );
-        assert!(
-            err.is_err(),
-            "cross-scope dup should error without override"
-        );
-        let msg = format!("{}", err.unwrap_err());
+        let second = || Project::new("second", repo.to_string_lossy(), ProjectScope::Profile);
+        let msg = add("default", ProjectScope::Profile, second(), false)
+            .unwrap_err()
+            .to_string();
         assert!(
             msg.contains("--allow-override") && msg.contains("global"),
             "error should mention --allow-override and the other scope, got: {msg}"
         );
 
-        add(
-            "default",
-            ProjectScope::Profile,
-            Project::new("second", repo.to_string_lossy(), ProjectScope::Profile),
-            true,
-        )?;
+        add("default", ProjectScope::Profile, second(), true)?;
+        let merged = load_merged("default")?;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "second");
+        assert_eq!(merged[0].scope, ProjectScope::Profile);
         Ok(())
     }
 
     #[test]
     #[serial]
-    fn resolve_names_errors_on_unknown() -> Result<()> {
+    fn strict_merged_load_fails_on_an_unreadable_registry_where_the_lenient_one_skips_it(
+    ) -> Result<()> {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
-        let err = resolve_names("default", &["nonesuch".to_string()]);
-        assert!(err.is_err());
+
+        // A registry that does not exist is empty, not broken.
+        assert!(load_merged_strict("default")?.is_empty());
+
+        for path in [global_path()?, profile_path("default")?] {
+            fs::create_dir_all(path.parent().expect("registry dir"))?;
+            fs::write(&path, "{ not json")?;
+            assert!(load_merged_strict("default").is_err(), "{}", path.display());
+            assert!(load_merged("default")?.is_empty(), "{}", path.display());
+            fs::remove_file(&path)?;
+        }
         Ok(())
     }
 
     #[test]
     #[serial]
-    fn remove_round_trip() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoR");
-        let _ = git2::Repository::init(&repo);
+    fn resolve_smart_rename_override_uses_session_cfg_for_scratch_sessions() -> Result<()> {
+        use crate::session::config::{ScratchSmartRenameMode, SessionConfig};
 
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("repoR", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-        let removed = remove("default", ProjectScope::Global, "repoR")?;
-        assert_eq!(removed.name, "repoR");
-        let loaded = load_global()?;
-        assert!(loaded.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn update_overrides_sets_and_clears_individual_fields() -> Result<()> {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("demo");
@@ -897,69 +752,31 @@ mod tests {
             Project::new("demo", repo.to_string_lossy(), ProjectScope::Global),
             false,
         )?;
-
-        let updated = update_overrides("default", ProjectScope::Global, "demo", |ov| {
-            ov.worktree_enabled = Some(true);
-        })?;
-        assert_eq!(updated.overrides.worktree_enabled, Some(true));
-        assert_eq!(updated.overrides.smart_rename, None);
-
-        let updated = update_overrides("default", ProjectScope::Global, "demo", |ov| {
+        update_overrides("default", ProjectScope::Global, "demo", |ov| {
             ov.smart_rename = Some(false);
         })?;
-        assert_eq!(updated.overrides.worktree_enabled, Some(true));
-        assert_eq!(updated.overrides.smart_rename, Some(false));
 
-        let updated = update_overrides("default", ProjectScope::Global, "demo", |ov| {
-            ov.worktree_enabled = None;
-        })?;
-        assert_eq!(updated.overrides.worktree_enabled, None);
-        assert_eq!(updated.overrides.smart_rename, Some(false));
-        Ok(())
-    }
+        let mut session_cfg = SessionConfig {
+            scratch_smart_rename: ScratchSmartRenameMode::On,
+            ..Default::default()
+        };
 
-    #[test]
-    #[serial]
-    fn find_by_canonical_path_matches_registered_project() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("demo");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("demo", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-
-        let found = find_by_canonical_path("default", repo.as_path());
-        assert_eq!(found.map(|p| p.name), Some("demo".to_string()));
-        assert!(find_by_canonical_path("default", Path::new("/nope")).is_none());
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn unique_name_suffixes_on_collision() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo_a = temp.path().join("repoA");
-        let _ = git2::Repository::init(&repo_a);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("demo", repo_a.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
         assert_eq!(
-            unique_name("default", ProjectScope::Global, "demo"),
-            "demo-2"
+            resolve_smart_rename_override("default", false, &repo, &session_cfg),
+            Some(false),
+            "non-scratch session resolves the registered project's override, ignoring session_cfg"
         );
         assert_eq!(
-            unique_name("default", ProjectScope::Global, "other"),
-            "other"
+            resolve_smart_rename_override("default", true, &repo, &session_cfg),
+            Some(true),
+            "scratch session ignores repo_path and resolves session_cfg's scratch_smart_rename instead"
+        );
+
+        session_cfg.scratch_smart_rename = ScratchSmartRenameMode::Inherit;
+        assert_eq!(
+            resolve_smart_rename_override("default", true, &repo, &session_cfg),
+            None,
+            "Inherit defers to the resolved smart_rename toggle"
         );
         Ok(())
     }

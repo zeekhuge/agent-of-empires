@@ -42,6 +42,10 @@ pub(super) struct NativeStateBoundary {
     origin_root: PathBuf,
     private_stage: guard::PrivateStage,
     stopped_original: Option<PathBuf>,
+    /// The per-instance store this launch publishes into.
+    own_store: PathBuf,
+    /// Directories holding per-instance stores or retired originals.
+    opaque_roots: Vec<PathBuf>,
     paths: Vec<(PathBuf, StateOrigin)>,
     patterns: Vec<(PathBuf, Arc<NativeRule>, StateOrigin)>,
     routes: Vec<(PathBuf, PathBuf)>,
@@ -56,6 +60,8 @@ impl NativeStateBoundary {
             origin_root: source.to_path_buf(),
             private_stage,
             stopped_original: None,
+            own_store: canonical_expected_path(destination)?,
+            opaque_roots: Vec::new(),
             paths: Vec::new(),
             patterns: Vec::new(),
             routes: Vec::new(),
@@ -220,17 +226,43 @@ impl NativeStateBoundary {
 
     fn add_storage_root(&mut self, root: &Path) -> Result<()> {
         let canonical = canonical_expected_path(root)?;
+        let recovery = crate::migrations::v033_isolate_sandbox_content::RECOVERY;
         for parent in [root.parent(), canonical.parent()].into_iter().flatten() {
-            self.add_classified_path(
-                parent.join(crate::migrations::v033_isolate_sandbox_content::RECOVERY),
-                StateOrigin::Storage,
-            );
+            self.add_classified_path(parent.join(recovery), StateOrigin::Storage);
         }
         for name in [SANDBOX_SUBDIR, SANDBOX_PRIVATE_SUBDIR] {
             self.add_classified_path(root.join(name), StateOrigin::Storage);
             self.add_classified_path(canonical.join(name), StateOrigin::Storage);
         }
+        let stores = canonical.join(SANDBOX_PRIVATE_SUBDIR);
+        let retired = canonical.parent().map(|parent| parent.join(recovery));
+        for opaque in std::iter::once(stores).chain(retired) {
+            let opaque = canonical_expected_path(&opaque)?;
+            if !self.opaque_roots.contains(&opaque) {
+                self.opaque_roots.push(opaque);
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `physical` lies in another instance's store or a retired
+    /// original, which storage inventory treats as opaque. A container links
+    /// only within one mount, and any mount wide enough to reach such a tree
+    /// can read and write it directly, so inode identity there proves nothing;
+    /// path refusal still fences it. Trees this launch reads or writes stay walked.
+    fn foreign_store(&self, physical: &Path) -> bool {
+        let ours = |path: &Path| {
+            path.starts_with(&self.own_store)
+                || self
+                    .stopped_original
+                    .as_ref()
+                    .is_some_and(|original| path.starts_with(original))
+        };
+        !ours(physical)
+            && physical
+                .ancestors()
+                .skip(1)
+                .any(|parent| self.opaque_roots.iter().any(|root| root == parent))
     }
 
     fn add_state_rule(
@@ -1696,7 +1728,10 @@ fn read_document(
     };
     let text = text.trim_start_matches('\u{feff}');
     let parsed = if yaml {
-        serde_yaml::from_str::<serde_json::Value>(text).map_err(anyhow::Error::from)
+        let mut options = crate::yaml::options();
+        options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::LastWins;
+        serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
+            .map_err(anyhow::Error::from)
     } else {
         serde_json::from_str(text).map_err(anyhow::Error::from)
     };
@@ -1982,55 +2017,43 @@ mod tests {
     }
 
     #[test]
-    fn carried_directory_cannot_redirect_its_declared_root_to_internal_history() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        fs::create_dir_all(source.join("history-tree/proj")).unwrap();
-        fs::create_dir(&active).unwrap();
-        let history = source.join("history-tree/proj/session.jsonl");
-        fs::write(&history, b"OTHER_NATIVE_HISTORY").unwrap();
-        std::os::unix::fs::symlink("history-tree", source.join("projects")).unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-        boundary.add_path(source.join("history-tree"));
-        let result = carry_sandbox_state(&source, &active, &["projects"], &boundary);
-        assert!(
-            result.is_err(),
-            "a redirected carried directory must fail: {result:?}"
-        );
-        assert!(!active.join("projects").exists());
-        assert_eq!(fs::read(&history).unwrap(), b"OTHER_NATIVE_HISTORY");
-        assert_eq!(
-            fs::read_link(source.join("projects")).unwrap(),
-            Path::new("history-tree")
-        );
-    }
-
-    #[test]
-    fn carried_file_cannot_redirect_its_declared_root_to_internal_history() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&active).unwrap();
-        let history = source.join("history.db");
-        fs::write(&history, b"OTHER_NATIVE_DATABASE").unwrap();
-        std::os::unix::fs::symlink("history.db", source.join("opencode.db")).unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-        boundary.add_path(history.clone());
-        let result = carry_sandbox_state(&source, &active, &["opencode.db*"], &boundary);
-        assert!(
-            result.is_err(),
-            "a redirected carried file must fail: {result:?}"
-        );
-        assert!(!active.join("opencode.db").exists());
-        assert_eq!(fs::read(&history).unwrap(), b"OTHER_NATIVE_DATABASE");
-        assert_eq!(
-            fs::read_link(source.join("opencode.db")).unwrap(),
-            Path::new("history.db")
-        );
+    fn carried_entries_cannot_redirect_their_declared_root_to_internal_history() {
+        // (history dir, history file, declared link, link target, boundary path, pattern)
+        for (dir, history, link, target, internal, pattern) in [
+            (
+                "history-tree/proj",
+                "history-tree/proj/session.jsonl",
+                "projects",
+                "history-tree",
+                "history-tree",
+                "projects",
+            ),
+            (
+                "",
+                "history.db",
+                "opencode.db",
+                "history.db",
+                "history.db",
+                "opencode.db*",
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let source = temporary.path().join("source");
+            let active = temporary.path().join("active");
+            fs::create_dir_all(source.join(dir)).unwrap();
+            fs::create_dir(&active).unwrap();
+            let history = source.join(history);
+            fs::write(&history, b"OTHER_NATIVE_HISTORY").unwrap();
+            std::os::unix::fs::symlink(target, source.join(link)).unwrap();
+            let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
+            boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
+            boundary.add_path(source.join(internal));
+            let result = carry_sandbox_state(&source, &active, &[pattern], &boundary);
+            assert!(result.is_err(), "a redirected {link} must fail: {result:?}");
+            assert!(!active.join(link).exists(), "{link}");
+            assert_eq!(fs::read(&history).unwrap(), b"OTHER_NATIVE_HISTORY");
+            assert_eq!(fs::read_link(source.join(link)).unwrap(), Path::new(target));
+        }
     }
 
     #[test]

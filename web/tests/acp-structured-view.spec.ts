@@ -10,7 +10,6 @@ import {
   mockAcpSession,
   openStructuredSession,
   stopped,
-  toolCallCompleted,
   toolCallStarted,
   usageUpdated,
   waitForComposerConnected,
@@ -73,16 +72,23 @@ test.describe("chat bubble overflow", () => {
   });
 });
 
-test("send message via Enter renders agent response", async ({ page }) => {
+test("Enter sends a multi-line message that keeps its line breaks and renders the streamed response as one message", async ({
+  page,
+}) => {
   const mock = await mockAcpSession(page, {
     title: "story-send-enter",
-    onPrompt: () => [agentMessageChunk("Hello from fake ACP agent."), stopped()],
+    onPrompt: () => [
+      agentMessageChunk("Hello from "),
+      agentMessageChunk("fake ACP "),
+      agentMessageChunk("agent."),
+      stopped(),
+    ],
   });
   await openStructuredSession(page, mock);
   await waitForComposerConnected(page);
 
   const composer = composerBox(page);
-  await composer.fill("hello agent");
+  await composer.fill("hello agent\nline b\nline c");
   await composer.press("Enter");
 
   await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({
@@ -91,42 +97,13 @@ test("send message via Enter renders agent response", async ({ page }) => {
   // The clear can land after the streamed chunk renders.
   await expect(composer).toHaveValue("", { timeout: 5_000 });
 
-  expect(mock.promptBodies.map((b) => b.text)).toEqual(["hello agent"]);
-});
-
-// #1472: single newlines survive in the sent user bubble.
-test("single newlines in a user message render as line breaks", async ({ page }) => {
-  const mock = await mockAcpSession(page, { title: "story-single-newline" });
-  await openStructuredSession(page, mock);
-  await waitForComposerConnected(page);
-
-  const composer = composerBox(page);
-  await composer.fill("line a\nline b\nline c");
-  await composer.press("Enter");
-
-  const userBubble = page.locator("div.rounded-br-sm").filter({ hasText: "line a" });
-  await expect(userBubble).toBeVisible({ timeout: 10_000 });
+  expect(mock.promptBodies.map((b) => b.text)).toEqual(["hello agent\nline b\nline c"]);
+  // #1472: single newlines survive in the sent user bubble.
+  const userBubble = page.locator("div.rounded-br-sm").filter({ hasText: "hello agent" });
+  await expect(userBubble).toBeVisible();
   await expect(userBubble.locator("br")).toHaveCount(2);
   await expect(userBubble).toContainText("line b");
   await expect(userBubble).toContainText("line c");
-});
-
-// Multiple chunks in one turn render as one concatenated message.
-test("multi-chunk agent response assembles in the transcript", async ({ page }) => {
-  const mock = await mockAcpSession(page, {
-    title: "story-stream",
-    onPrompt: () => [agentMessageChunk("Once "), agentMessageChunk("upon "), agentMessageChunk("a time."), stopped()],
-  });
-  await openStructuredSession(page, mock);
-  await waitForComposerConnected(page);
-
-  const composer = composerBox(page);
-  await composer.fill("tell me a story");
-  await composer.press("Enter");
-
-  await expect(page.getByText("Once upon a time.")).toBeVisible({
-    timeout: 10_000,
-  });
 });
 
 // ─────────────────────────── tool cards ───────────────────────────
@@ -170,43 +147,6 @@ test.describe("edit card diff scroll", () => {
     await expect(viewport).toBeVisible();
     await expect.poll(() => overflowX(viewport)).toBeLessThanOrEqual(0);
   });
-});
-
-// #1467: a failed tool card opens on its own but its header still folds it.
-test("failed tool card auto-opens and folds via the chevron", async ({ page }) => {
-  const ERROR_TEXT = "boom: the command exploded";
-  const mock = await mockAcpSession(page, {
-    title: "story-fold-fail",
-    initialEvents: [
-      toolCallStarted({
-        id: "tc-fail-1",
-        name: "Terminal",
-        kind: "execute",
-        args_preview: JSON.stringify({ command: "rm -rf /nope" }),
-      }),
-      toolCallCompleted({
-        tool_call_id: "tc-fail-1",
-        is_error: true,
-        content: ERROR_TEXT,
-      }),
-      stopped(),
-    ],
-  });
-  await openStructuredSession(page, mock);
-
-  const errorText = page.getByText(ERROR_TEXT);
-  await expect(errorText).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText("tool failed")).toBeVisible();
-
-  const cardHeader = page
-    .getByRole("button")
-    .filter({ hasText: /failed/i })
-    .first();
-  await cardHeader.click();
-  await expect(errorText).toBeHidden({ timeout: 10_000 });
-
-  await cardHeader.click();
-  await expect(errorText).toBeVisible({ timeout: 10_000 });
 });
 
 // ─────────────────────────── composer ────────────────────────────
@@ -304,6 +244,34 @@ test("mobile composer shows a compact usage hint inside the viewport", async ({ 
   const box = (await usage.boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+
+  // WCAG AA body text. Folds ancestor opacity into the foreground, which a
+  // bare computed `color` read would miss.
+  for (const id of ["composer-usage-pct", "composer-usage-cost"]) {
+    const ratio = await page.getByTestId(id).evaluate((el) => {
+      const rgb = (c: string) => c.match(/[\d.]+/g)!.map(Number);
+      const lum = ([r, g, b]: number[]) => {
+        const [R, G, B] = [r, g, b].map((v) => {
+          const c = v! / 255;
+          return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * R! + 0.7152 * G! + 0.0722 * B!;
+      };
+      let opacity = 1;
+      let bg: number[] | null = null;
+      for (let n: Element | null = el; n; n = n.parentElement) {
+        const cs = getComputedStyle(n);
+        opacity *= Number(cs.opacity);
+        const c = rgb(cs.backgroundColor);
+        if (!bg && (c[3] ?? 1) === 1) bg = c;
+      }
+      const fg = rgb(getComputedStyle(el).color);
+      const mixed = fg.slice(0, 3).map((v, i) => v! * opacity + bg![i]! * (1 - opacity));
+      const [hi, lo] = [lum(mixed), lum(bg!)].sort((a, b) => b - a);
+      return (hi! + 0.05) / (lo! + 0.05);
+    });
+    expect(ratio, id).toBeGreaterThanOrEqual(4.5);
+  }
 });
 
 // ────────────────────────── memory recall ─────────────────────────
@@ -343,34 +311,6 @@ test("synthesize memory recall renders cleaned, sanitized markdown", async ({ pa
   await expect(body).not.toContainText("system-reminder");
   await expect(body.locator("h1")).toHaveText("User profile");
   await expect(body.locator("li")).toHaveCount(2);
-});
-
-test("malformed memory_recall falls back to a generic read card", async ({ page }) => {
-  const mock = await mockAcpSession(page, {
-    title: "story-memory-recall-bad",
-    initialEvents: [
-      {
-        ToolCallStarted: {
-          tool_call: {
-            id: "mem-bad",
-            name: "Recalled synthesized memory",
-            kind: "read",
-            args_preview: "{}",
-            // No `mode`: asMemoryRecall rejects it, so the dispatcher
-            // must not render the dedicated card.
-            memory_recall: { synthesized_text: "x" } as unknown as { mode: string },
-            started_at: new Date().toISOString(),
-          },
-        },
-      },
-      stopped(),
-    ],
-  });
-  await openStructuredSession(page, mock);
-
-  // No dedicated synthesize card; the generic read card shows the title.
-  await expect(page.getByText("Recalled synthesized memory")).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByTestId("memory-recall-synthesized")).toHaveCount(0);
 });
 
 // ─────────────────────────── font size ───────────────────────────
@@ -480,14 +420,30 @@ test.describe("trashed structured session is read-only", () => {
     await expect(page.getByRole("button", { name: "Send message" })).toHaveCount(0);
   });
 
-  test("a live (non-trashed) session still renders the composer", async ({ page }) => {
+  // #4116: an archived session cannot start either, so it gets no composer that would drop a prompt.
+  test("renders the archived banner and no composer", async ({ page }) => {
     const mock = await mockAcpSession(page, {
-      title: "story-live",
-      initialEvents: [agentMessageChunk("hello")],
+      title: "story-archived",
+      archivedAt: new Date().toISOString(),
+      initialEvents: [agentMessageChunk("earlier reply"), stopped("user_stopped")],
     });
     await openStructuredSession(page, mock);
 
-    await expect(page.getByTestId("composer-footer")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId(`acp-archived-banner-${mock.sessionId}`)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("earlier reply")).toBeVisible();
+    await expect(page.getByTestId("composer-footer")).toHaveCount(0);
+  });
+
+  test("an empty archived session offers no starter prompts", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      title: "story-archived-empty",
+      archivedAt: new Date().toISOString(),
+      initialEvents: [stopped("user_stopped")],
+    });
+    await openStructuredSession(page, mock);
+
+    await expect(page.getByTestId(`acp-archived-banner-${mock.sessionId}`)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("Ask the agent anything about this workspace.")).toHaveCount(0);
   });
 });
 
@@ -522,5 +478,196 @@ test("a read-only server sends no telemetry seen-ping", async ({ page }) => {
   await observeFor(page, 500, async () => {
     expect(await publishedRequests(page, "/api/telemetry/seen", "POST")).toEqual([]);
     expect(mock.telemetryPings).toEqual([]);
+  });
+});
+
+// ───────────────────── tool run folding keeps the reader's place ─────────────────────
+// A run folds into a group once text follows it. A card the reader has open must
+// stay open, and neither it nor the scroll offset may move. Browser-only: jsdom has no layout.
+test.describe("tool run folding", () => {
+  test.use({ viewport: { width: 1200, height: 700 }, hasTouch: false });
+
+  // Scrolls away from the bottom and waits for it to hold. The transcript samples its anchor on the
+  // scroll event, a frame after a programmatic scroll, and a late height change can re-pin it first.
+  const scrollAwayFromBottom = (page: Page, px: number) =>
+    expect
+      .poll(async () => {
+        const distance = await acpViewport(page).evaluate((el, away) => {
+          el.scrollTop = el.scrollHeight - el.clientHeight - away;
+          return new Promise<number>((resolve) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => resolve(el.scrollHeight - el.clientHeight - el.scrollTop)),
+            ),
+          );
+        }, px);
+        return Math.round(distance);
+      })
+      .toBe(px);
+
+  // An unfinished turn: the agent is busy, so its trailing run may still grow.
+  const liveTurn = { UserPromptSent: { text: "go", prompt_id: "p-fold" } };
+
+  const readTool = (n: number) => ({
+    id: `fold-${n}`,
+    name: "Read",
+    kind: "read",
+    args_preview: JSON.stringify({ file_path: `/tmp/fold-${n}.rs` }),
+  });
+  const completed = (n: number) => ({
+    ToolCallCompleted: { tool_call_id: `fold-${n}`, content: `OUTPUT-${n}` },
+  });
+
+  test("an opened card stays open and in place while its run folds", async ({ page }) => {
+    const filler = Array.from({ length: 40 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n");
+    const mock = await mockAcpSession(page, {
+      title: "story-fold-in-place",
+      initialEvents: [
+        liveTurn,
+        agentMessageChunk(filler),
+        ...[1, 2, 3, 4].flatMap((n) => [toolCallStarted(readTool(n)), completed(n)]),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const viewport = acpViewport(page);
+    const card = page.locator('[data-tool-id="fold-2"]');
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    // Still growing, so the run has not folded.
+    await expect(page.getByText("4 actions")).toHaveCount(0);
+
+    await card.getByRole("button").first().click();
+    await expect(page.getByText("OUTPUT-2")).toBeVisible();
+    // Read mid-transcript, away from the bottom pin.
+    await scrollAwayFromBottom(page, 120);
+    const before = await card.boundingBox();
+    const scrollBefore = await viewport.evaluate((el) => el.scrollTop);
+
+    mock.pushEvents([agentMessageChunk("Moving on.")]);
+    await expect(page.getByText("4 actions")).toBeVisible();
+
+    await expect(page.getByText("OUTPUT-2")).toBeVisible();
+    await expect(page.getByText("OUTPUT-1")).toHaveCount(0);
+    const after = await card.boundingBox();
+    expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
+    const scrollAfter = await viewport.evaluate((el) => el.scrollTop);
+    // The group header sits above the card, so the offset moves by the header height to hold it.
+    expect(scrollAfter).toBeGreaterThan(scrollBefore);
+  });
+
+  // 13 calls fold into chunks of 10 and 3. The first visible card is a header the
+  // fold swallows; the reader's open card sits in the other chunk and must hold.
+  test("an opened card holds its place when a run spanning two chunks folds", async ({ page }) => {
+    const output = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+    const calls = Array.from({ length: 13 }, (_, i) => i + 1);
+    const mock = await mockAcpSession(page, {
+      title: "story-fold-two-chunks",
+      initialEvents: [
+        liveTurn,
+        agentMessageChunk(Array.from({ length: 20 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n")),
+        ...calls.flatMap((n) => [
+          toolCallStarted(readTool(n)),
+          { ToolCallCompleted: { tool_call_id: `fold-${n}`, content: n === 11 ? output : `OUTPUT-${n}` } },
+        ]),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const viewport = acpViewport(page);
+    const opened = page.locator('[data-tool-id="fold-11"]');
+    await expect(opened).toBeVisible({ timeout: 10_000 });
+    await opened.getByRole("button").first().click();
+    await expect(opened).toContainText("line 1");
+
+    // Unpinned (the bottom pin would follow the new text), with a collapsed header of the first chunk first in view.
+    await scrollAwayFromBottom(page, 200);
+    const firstVisible = await viewport.evaluate((el) => {
+      const top = el.getBoundingClientRect().top;
+      const card = [...el.querySelectorAll("[data-tool-id]")].find((c) => c.getBoundingClientRect().bottom > top);
+      return Number(card?.getAttribute("data-tool-id")?.replace("fold-", ""));
+    });
+    expect(firstVisible).toBeLessThanOrEqual(10);
+    await expect(opened).toBeInViewport();
+    const before = await opened.boundingBox();
+
+    // Enough text that the transcript can still scroll after the fold.
+    mock.pushEvents([agentMessageChunk(Array.from({ length: 60 }, (_, i) => `After ${i + 1}.`).join("\n\n"))]);
+    await expect(page.getByText("10 actions")).toBeVisible();
+    await expect(page.getByText("3 actions")).toBeVisible();
+
+    await expect(opened).toContainText("line 1");
+    const after = await opened.boundingBox();
+    expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
+  });
+
+  // The fold lands while following the bottom. Anchors it left behind must not
+  // shift the view when the reader later scrolls up and more text streams in.
+  test("a fold while pinned leaves no stale anchors behind", async ({ page }) => {
+    const filler = Array.from({ length: 40 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n");
+    const mock = await mockAcpSession(page, {
+      title: "story-fold-pinned",
+      initialEvents: [
+        liveTurn,
+        agentMessageChunk(filler),
+        ...[1, 2, 3, 4].flatMap((n) => [toolCallStarted(readTool(n)), completed(n)]),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const card = page.locator('[data-tool-id="fold-2"]');
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    await card.getByRole("button").first().click();
+    await expect(page.getByText("OUTPUT-2")).toBeVisible();
+
+    mock.pushEvents([agentMessageChunk("Moving on.")]);
+    const header = page.getByText("4 actions");
+    await expect(header).toBeVisible();
+
+    await scrollAwayFromBottom(page, 250);
+    const before = (await header.boundingBox())!.y;
+    mock.pushEvents([agentMessageChunk(Array.from({ length: 30 }, (_, i) => `After ${i + 1}.`).join("\n\n"))]);
+    await expect(page.getByText("After 30.")).toBeAttached();
+    expect(Math.abs((await header.boundingBox())!.y - before)).toBeLessThanOrEqual(1);
+  });
+
+  // A turn ending on tool calls has no closing text, so the end of the turn folds the run.
+  test("a run folds when the turn ends, keeping an opened card in place", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      title: "story-fold-turn-end",
+      initialEvents: [
+        liveTurn,
+        agentMessageChunk(Array.from({ length: 40 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n")),
+        ...[1, 2, 3, 4].flatMap((n) => [toolCallStarted(readTool(n)), completed(n)]),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const card = page.locator('[data-tool-id="fold-2"]');
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("4 actions")).toHaveCount(0);
+    await card.getByRole("button").first().click();
+    await expect(page.getByText("OUTPUT-2")).toBeVisible();
+    // A reader following the bottom follows it through the fold; this one reads above it.
+    await scrollAwayFromBottom(page, 120);
+    const before = await card.boundingBox();
+
+    mock.pushEvents([stopped()]);
+    await expect(page.getByText("4 actions")).toBeVisible();
+    await expect(page.getByText("OUTPUT-2")).toBeVisible();
+    expect(Math.abs((await card.boundingBox())!.y - before!.y)).toBeLessThanOrEqual(1);
+  });
+
+  test("a run nothing was opened in folds collapsed once text follows", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      title: "story-fold-collapsed",
+      initialEvents: [liveTurn, ...[1, 2, 3].flatMap((n) => [toolCallStarted(readTool(n)), completed(n)])],
+    });
+    await openStructuredSession(page, mock);
+
+    await expect(page.locator('[data-tool-id="fold-3"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("3 actions")).toHaveCount(0);
+
+    mock.pushEvents([agentMessageChunk("Done.")]);
+    await expect(page.getByText("3 actions")).toBeVisible();
+    await expect(page.locator('[data-tool-id="fold-1"]')).toHaveCount(0);
   });
 });

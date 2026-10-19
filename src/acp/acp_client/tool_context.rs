@@ -1,8 +1,9 @@
 //! The bounded per-tool-call context cache that fills in permission requests
 //! whose raw input arrived empty.
 
+use crate::acp::acp_client::update_events::is_wake_tool_title;
 use crate::acp::state::Event;
-use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol::schema::v1::{SessionUpdate, ToolCallStatus};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -14,6 +15,8 @@ pub(super) const TOOL_CONTEXT_CACHE_LIMIT: usize = 256;
 pub(super) struct ToolCallContextCache {
     raw_inputs: HashMap<String, serde_json::Value>,
     insertion_order: VecDeque<String>,
+    /// Wake tools only: their later updates may omit the title.
+    wake_titles: HashMap<String, String>,
 }
 
 impl ToolCallContextCache {
@@ -123,6 +126,41 @@ pub(super) fn update_tool_context_cache(
     }
 }
 
+/// claude-agent-acp can send a `Monitor` call's args in `ToolCallUpdate`s
+/// whose title is unset, so the name the wake-tool synthesis keys on is
+/// remembered from the initial `ToolCall`. Returns it for an untitled update.
+pub(super) fn restore_wake_tool_title(
+    cache: &ToolContextCache,
+    update: &SessionUpdate,
+) -> Option<String> {
+    let mut cache = cache.lock().expect("tool context cache mutex poisoned");
+    match update {
+        SessionUpdate::ToolCall(tc) if is_wake_tool_title(&tc.title) => {
+            cache
+                .wake_titles
+                .insert(tc.tool_call_id.0.to_string(), tc.title.clone());
+            None
+        }
+        SessionUpdate::ToolCallUpdate(u) => {
+            let id = u.tool_call_id.0.to_string();
+            let restored = u
+                .fields
+                .title
+                .is_none()
+                .then(|| cache.wake_titles.get(&id).cloned())
+                .flatten();
+            if matches!(
+                u.fields.status,
+                Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+            ) {
+                cache.wake_titles.remove(&id);
+            }
+            restored
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn raw_input_for_tool_event(
     source_update: &SessionUpdate,
     tool_call_id: &str,
@@ -145,90 +183,96 @@ pub(super) fn raw_input_for_tool_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::v1::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
+    use serde_json::json;
 
     #[test]
-    fn permission_raw_input_uses_cached_context_when_request_is_empty() {
-        let cached = serde_json::json!({ "command": "mkdir -p /tmp/opencode", "workdir": "/tmp" });
-        let enriched = permission_raw_input_with_context(None, Some(&cached))
-            .expect("cached context should be used");
-
-        assert_eq!(enriched.get("command"), cached.get("command"));
-        assert_eq!(enriched.get("workdir"), cached.get("workdir"));
+    fn wake_title_restored_on_untitled_updates() {
+        let cache: ToolContextCache = Default::default();
+        let untitled = |status| {
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "tc-1",
+                ToolCallUpdateFields::new().status(status),
+            ))
+        };
+        restore_wake_tool_title(
+            &cache,
+            &SessionUpdate::ToolCall(ToolCall::new("tc-1", "Monitor")),
+        );
+        let restore = |status| restore_wake_tool_title(&cache, &untitled(status));
+        assert_eq!(
+            restore(ToolCallStatus::InProgress).as_deref(),
+            Some("Monitor")
+        );
+        assert_eq!(
+            restore(ToolCallStatus::Completed).as_deref(),
+            Some("Monitor")
+        );
+        assert_eq!(restore(ToolCallStatus::InProgress), None);
     }
 
     #[test]
-    fn permission_raw_input_merges_cached_context_without_overwriting_request() {
-        let permission =
-            serde_json::json!({ "filepath": "/tmp/opencode", "command": "permission command" });
-        let cached = serde_json::json!({ "command": "mkdir -p /tmp/opencode", "workdir": "/tmp" });
-        let enriched = permission_raw_input_with_context(Some(&permission), Some(&cached))
-            .expect("non-empty permission args should remain present");
-
-        assert_eq!(enriched.get("command"), permission.get("command"));
-        assert_eq!(enriched.get("filepath"), permission.get("filepath"));
-        assert_eq!(enriched.get("workdir"), cached.get("workdir"));
-    }
-
-    #[test]
-    fn permission_raw_input_preserves_aoe_metadata_when_falling_back() {
-        let permission = serde_json::json!({ "_aoe_title": "external_directory" });
-        let cached = serde_json::json!({ "command": "mkdir -p /tmp/opencode" });
-        let enriched = permission_raw_input_with_context(Some(&permission), Some(&cached))
-            .expect("cached context should enrich bookkeeping-only requests");
-
-        assert_eq!(enriched.get("_aoe_title"), permission.get("_aoe_title"));
-        assert_eq!(enriched.get("command"), cached.get("command"));
-    }
-
-    #[test]
-    fn permission_raw_input_keeps_non_empty_non_object_request() {
-        let permission = serde_json::json!(["already", "specific"]);
-        let cached = serde_json::json!({ "command": "mkdir -p /tmp/opencode" });
-        let enriched = permission_raw_input_with_context(Some(&permission), Some(&cached))
-            .expect("non-empty permission args should remain present");
-
-        assert_eq!(enriched, permission);
-    }
-
-    #[test]
-    fn permission_raw_input_ignores_empty_cached_context() {
-        let cached = serde_json::json!({});
-        let enriched = permission_raw_input_with_context(None, Some(&cached));
-
-        assert!(enriched.is_none());
-    }
-
-    #[test]
-    fn tool_context_cache_ignores_empty_context_entries() {
-        let mut cache = ToolCallContextCache::default();
-        cache.record("tc-1".to_string(), serde_json::json!({}));
-
-        assert!(cache.get("tc-1").is_none());
-    }
-
-    #[test]
-    fn tool_context_cache_removes_completed_entries() {
-        let mut cache = ToolCallContextCache::default();
-        cache.record("tc-1".to_string(), serde_json::json!({ "command": "ls" }));
-        assert!(cache.get("tc-1").is_some());
-
-        cache.remove("tc-1");
-
-        assert!(cache.get("tc-1").is_none());
-        assert!(!cache.insertion_order.iter().any(|id| id == "tc-1"));
-    }
-
-    #[test]
-    fn tool_context_cache_enforces_bounded_size() {
-        let mut cache = ToolCallContextCache::default();
-        for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
-            cache.record(format!("tc-{idx}"), serde_json::json!({ "idx": idx }));
+    fn tool_context_cases() {
+        let cached = json!({ "command": "mkdir -p /tmp/opencode", "workdir": "/tmp" });
+        // (request, cached, expected)
+        let cases = [
+            // An empty request falls back to the cached context.
+            (None, Some(cached.clone()), Some(cached.clone())),
+            // The request wins shared keys; cached fills the rest.
+            (
+                Some(json!({ "filepath": "/tmp/opencode", "command": "permission command" })),
+                Some(cached.clone()),
+                Some(json!({
+                    "filepath": "/tmp/opencode",
+                    "command": "permission command",
+                    "workdir": "/tmp",
+                })),
+            ),
+            // Bookkeeping-only requests keep their aoe metadata.
+            (
+                Some(json!({ "_aoe_title": "external_directory" })),
+                Some(cached.clone()),
+                Some(json!({
+                    "_aoe_title": "external_directory",
+                    "command": "mkdir -p /tmp/opencode",
+                    "workdir": "/tmp",
+                })),
+            ),
+            // A non-empty non-object request is left as is.
+            (
+                Some(json!(["already", "specific"])),
+                Some(cached.clone()),
+                Some(json!(["already", "specific"])),
+            ),
+            (None, Some(json!({})), None),
+        ];
+        for (request, cached, expected) in cases {
+            assert_eq!(
+                permission_raw_input_with_context(request.as_ref(), cached.as_ref()),
+                expected,
+                "{request:?}"
+            );
         }
 
-        assert_eq!(cache.raw_inputs.len(), TOOL_CONTEXT_CACHE_LIMIT);
-        assert!(cache.get("tc-0").is_none());
-        assert!(cache
-            .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
-            .is_some());
+        {
+            let mut cache = ToolCallContextCache::default();
+            cache.record("empty".to_string(), json!({}));
+            assert!(cache.get("empty").is_none());
+
+            cache.record("tc-1".to_string(), json!({ "command": "ls" }));
+            assert!(cache.get("tc-1").is_some());
+            cache.remove("tc-1");
+            assert!(cache.get("tc-1").is_none());
+            assert!(!cache.insertion_order.iter().any(|id| id == "tc-1"));
+
+            for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
+                cache.record(format!("tc-{idx}"), json!({ "idx": idx }));
+            }
+            assert_eq!(cache.raw_inputs.len(), TOOL_CONTEXT_CACHE_LIMIT);
+            assert!(cache.get("tc-0").is_none());
+            assert!(cache
+                .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
+                .is_some());
+        }
     }
 }

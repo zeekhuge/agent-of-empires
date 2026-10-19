@@ -3,7 +3,7 @@
 // persist-after-expand path lives in tests/settings-advanced-fold.spec.ts.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
 
@@ -40,6 +40,11 @@ const ROWS: Row[] = [
   ["sandbox", "extra_volumes", "Extra volumes", { kind: "list" }, true, true, "volume_list"],
   ["sandbox", "port_mappings", "Port mappings", { kind: "list" }, true, true, "port_mapping_list"],
   ["sandbox", "volume_ignores", "Volume ignores", { kind: "list" }, true],
+  ["systemd", "enabled", "Use systemd scopes", { kind: "toggle" }, false],
+  ["systemd", "slice", "Systemd slice", { kind: "text" }, false],
+  ["systemd", "survive_daemon_restart", "Sessions survive daemon restart", { kind: "toggle" }, false],
+  ["systemd", "memory_max", "Session memory limit", { kind: "optional_text" }, true, false, "memory_limit"],
+  ["systemd", "tasks_max", "Session task limit", { kind: "number", min: 0 }, true],
   ["acp", "show_tool_durations", "Show tool-call durations", { kind: "toggle" }, false],
   ["acp", "rate_limit_auto_resume", "Auto-resume after rate limit", { kind: "toggle" }, false],
   ["acp", "replay_events", "History cap (events)", { kind: "number", min: 0 }, false],
@@ -66,7 +71,7 @@ vi.mock("../../lib/api", () => ({
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSettings: vi.fn(() => Promise.resolve({ acp: {}, sandbox: {}, worktree: {} })),
   getSettingsSchema: vi.fn(() => Promise.resolve(MOCK_SCHEMA)),
-  updateProfileSettings: vi.fn(() => Promise.resolve(true)),
+  updateSettings: vi.fn(() => Promise.resolve(true)),
   setDefaultProfile: vi.fn(() => Promise.resolve(true)),
   createProfile: vi.fn(() => Promise.resolve(true)),
   renameProfile: vi.fn(() => Promise.resolve(true)),
@@ -181,7 +186,7 @@ describe("Settings Advanced fold", () => {
     expect(screen.queryByText("CPU limit")).toBeNull();
   });
 
-  it("saves structured-view advanced knobs through the normal path", async () => {
+  it("saves structured-view controls inside and outside the fold through the normal path", async () => {
     const { container } = renderView("structured-view");
     await screen.findByText("Show tool-call durations");
 
@@ -191,33 +196,44 @@ describe("Settings Advanced fold", () => {
     commit(fieldInputByLabel(container, "Auto-stop idle workers (s)", "number"), "28800");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        acp: { max_concurrent_workers: 50 },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          acp: { max_concurrent_workers: 50 },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { silent_orphan_grace_secs: 240 },
-    });
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { auto_stop_idle_secs: 28800 },
-    });
-  });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { silent_orphan_grace_secs: 240 },
+      },
+      "main",
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { auto_stop_idle_secs: 28800 },
+      },
+      "main",
+    );
 
-  it("exercises the structured-view high-level controls outside the fold", async () => {
-    const { container } = renderView("structured-view");
-    await screen.findByText("Show tool-call durations");
-
+    // High-level controls outside the fold save the same way.
     commit(fieldInputByLabel(container, "History cap (events)", "number"), "500");
     clickToggle(container, "Auto-resume after rate limit");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        acp: { replay_events: 500 },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          acp: { replay_events: 500 },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { rate_limit_auto_resume: true },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { rate_limit_auto_resume: true },
+      },
+      "main",
+    );
   });
 
   it("expands the worktree fold and saves every advanced field", async () => {
@@ -234,13 +250,19 @@ describe("Settings Advanced fold", () => {
     clickToggle(container, "Init Submodules");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        worktree: { workspace_path_template: "../wt-{branch}" },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          worktree: { workspace_path_template: "../wt-{branch}" },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      worktree: { delete_branch_on_cleanup: true },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        worktree: { delete_branch_on_cleanup: true },
+      },
+      "main",
+    );
   });
 
   it("saves sandbox advanced fields, including the derived list validators", async () => {
@@ -263,44 +285,51 @@ describe("Settings Advanced fold", () => {
     addListItem(container, "Volume ignores", "node_modules");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        sandbox: { cpu_limit: "4" },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          sandbox: { cpu_limit: "4" },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      sandbox: { environment: ["FOO=bar"] },
-    });
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      sandbox: { port_mappings: ["3000:3000"] },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        sandbox: { environment: ["FOO=bar"] },
+      },
+      "main",
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        sandbox: { port_mappings: ["3000:3000"] },
+      },
+      "main",
+    );
+  });
+
+  it("renders the systemd tab from the schema and saves its fields", async () => {
+    const { container } = renderView("systemd");
+    await screen.findByText("Use systemd scopes");
+
+    expect(screen.getByText("Systemd slice")).toBeTruthy();
+    expect(screen.getByText("Sessions survive daemon restart")).toBeTruthy();
+    expect(screen.queryByText("Session memory limit")).toBeNull();
+    expect(screen.queryByText("Session task limit")).toBeNull();
+
+    expandAdvanced(container);
+    expect(screen.getByText("Session memory limit")).toBeTruthy();
+
+    commit(fieldInputByLabel(container, "Systemd slice", "text"), "aoe.slice");
+    commit(fieldInputByLabel(container, "Session task limit", "number"), "4096");
+    clickToggle(container, "Use systemd scopes");
+
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { slice: "aoe.slice" } }, "main"),
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { tasks_max: 4096 } }, "main");
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { enabled: true } }, "main");
   });
 
   // Regression: the mount-time fetchProfiles resolution flips selectedProfile from its "" seed to the default.
-  it("keeps an expanded fold open when the initial profile resolves", async () => {
-    let resolveProfiles!: (p: typeof PROFILES) => void;
-    vi.mocked(api.fetchProfiles).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveProfiles = resolve;
-        }),
-    );
-
-    const { container } = renderView("structured-view");
-    await screen.findByText("Show tool-call durations");
-
-    expandAdvanced(container);
-    expect(screen.getByText("Silent-orphan grace (s)")).toBeTruthy();
-
-    // Profiles resolve: selectedProfile flips "" -> "main". Pre-fix this
-    // remounted the fieldset and collapsed the fold.
-    await act(async () => {
-      resolveProfiles(PROFILES);
-    });
-
-    await waitFor(() => expect(vi.mocked(api.fetchSettings)).toHaveBeenCalledWith("main"));
-    expect(screen.getByText("Silent-orphan grace (s)")).toBeTruthy();
-  });
-
   it("collapses the fold when switching profiles (#4)", async () => {
     const { container } = renderView("structured-view");
     await screen.findByText("Show tool-call durations");

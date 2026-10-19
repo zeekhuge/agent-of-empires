@@ -7,6 +7,7 @@ use crate::session::Status;
 use crate::session::Storage;
 use std::sync::Arc;
 
+use super::push::publish_status_change;
 use super::state::{AppState, StatusSource};
 use super::structured_repair::{
     persist_structured_row_repairs, repair_structured_rows_from_live_workers,
@@ -54,19 +55,15 @@ pub(super) fn load_all_instances(
 /// Carry over the in-memory-only fields from the prior `state.instances` entry into the
 /// freshly-loaded one.
 pub(super) fn merge_runtime_fields(prior: Instance, mut fresh: Instance) -> Instance {
-    if fresh.active_execution == prior.active_execution {
-        fresh.session_id_poller = prior.session_id_poller;
-        fresh.poller_repair = prior.poller_repair;
-        fresh.session_id_poller_retry_after = prior.session_id_poller_retry_after;
-    } else {
-        prior.stop_poller();
-    }
+    fresh.adopt_poller(&prior);
+    fresh.adopt_poller_repair(&prior);
     fresh.last_error_check = prior.last_error_check;
     fresh.last_start_time = prior.last_start_time;
     if fresh.status == Status::Error {
         fresh.last_error = prior.last_error;
     }
     fresh.acp_load_session_capable = prior.acp_load_session_capable;
+    fresh.plugin_revival_pending = prior.plugin_revival_pending;
     fresh
 }
 
@@ -206,6 +203,7 @@ pub(crate) async fn reload_state_instances_from_disk(
     status_source: StatusSource,
     read_epoch: u64,
 ) {
+    let reload_guard = state.session_service.disk_reload_guard().await;
     // Snapshot suppression here so a worker that unmarks between the caller's input build
     // and the per-id decision cannot combine a cleared mark with a stale row to re-emit the
     // phantom Error transition the suppression exists to prevent.
@@ -307,8 +305,19 @@ pub(crate) async fn reload_state_instances_from_disk(
 
     apply_acp_overlay_inplace(&prior_by_id, &mut merged);
 
+    // The one place a polled or reloaded status reaches the live rows, so it publishes the moves
+    // it makes, from the live status at this instant. A handler publishes its own move under the
+    // same lock, so whichever lands first leaves nothing for the other to repeat, and a snapshot
+    // rejected above publishes nothing.
+    for row in &merged {
+        if let Some(prior) = prior_by_id.get(&row.id) {
+            publish_status_change(&state.status_tx, row, prior.status);
+        }
+    }
+
     *current = merged;
     drop(current);
+    drop(reload_guard);
 
     persist_structured_row_repairs(state, repairs, repair_guards);
 }
@@ -333,6 +342,136 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    fn terminal_row(status: Status) -> Instance {
+        let mut row = Instance::new("reload-publish", "/tmp/aoe-reload-publish");
+        row.source_profile = "default".to_string();
+        row.tool = "claude".to_string();
+        row.status = status;
+        row
+    }
+
+    /// A reload that applies a different status than the live row holds is the one place that
+    /// moves it, so it publishes the move: from the live status at that instant, not from the
+    /// stale tick snapshot the caller diffed against.
+    #[tokio::test]
+    async fn a_reload_publishes_the_status_move_it_applies() {
+        // (live status, status in the snapshot, source, expected move)
+        let cases = [
+            (
+                Status::Running,
+                Status::Error,
+                StatusSource::TmuxApplied,
+                Some((Status::Running, Status::Error)),
+            ),
+            (
+                Status::Starting,
+                Status::Error,
+                StatusSource::TmuxApplied,
+                Some((Status::Starting, Status::Error)),
+            ),
+            (Status::Idle, Status::Idle, StatusSource::TmuxApplied, None),
+            // A disk-only reload never decides a status, so it moves nothing.
+            (
+                Status::Running,
+                Status::Stopped,
+                StatusSource::DiskOnly,
+                None,
+            ),
+        ];
+        for (live, snapshot, source, want) in cases {
+            let row = terminal_row(live);
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            let mut rx = state.status_tx.subscribe();
+            let mut fresh = row.clone();
+            fresh.status = snapshot;
+            let read_epoch = state
+                .mutation_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+
+            reload_state_instances_from_disk(&state, vec![fresh], Vec::new(), source, read_epoch)
+                .await;
+
+            let got = rx.try_recv().ok().map(|c| (c.old, c.new));
+            assert_eq!(got, want, "live={live:?} snapshot={snapshot:?} {source:?}");
+        }
+    }
+
+    /// A snapshot that predates a lifecycle mutation is dropped whole, so it publishes nothing.
+    #[tokio::test]
+    async fn a_rejected_snapshot_publishes_nothing() {
+        let row = terminal_row(Status::Running);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let mut rx = state.status_tx.subscribe();
+        let read_epoch = state
+            .mutation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        state
+            .mutation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut fresh = row.clone();
+        fresh.status = Status::Error;
+
+        reload_state_instances_from_disk(
+            &state,
+            vec![fresh],
+            Vec::new(),
+            StatusSource::TmuxApplied,
+            read_epoch,
+        )
+        .await;
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.instances.read().await[0].status, Status::Running);
+    }
+
+    /// The window the poll used to publish a second time: a reload holding a snapshot of the disk
+    /// as the handler left it is parked behind the reload gate while the real archive handler
+    /// moves the live row and publishes. Applying the snapshot afterwards must add nothing.
+    #[tokio::test]
+    async fn a_parked_reload_does_not_repeat_a_handlers_move() {
+        let row = terminal_row(Status::Running);
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let mut rx = state.status_tx.subscribe();
+        // What the poll read from disk once the archive had settled the row to Idle.
+        let mut fresh = row.clone();
+        fresh.status = Status::Idle;
+        let read_epoch = state
+            .mutation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let gate = state.session_service.disk_reload_guard().await;
+        let mut reload = Box::pin(reload_state_instances_from_disk(
+            &state,
+            vec![fresh],
+            Vec::new(),
+            StatusSource::TmuxApplied,
+            read_epoch,
+        ));
+        assert!(
+            futures_util::poll!(reload.as_mut()).is_pending(),
+            "the reload must be parked on the gate"
+        );
+
+        crate::server::api::sessions::update_session_archive(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(id),
+            Ok(axum::Json(
+                crate::server::api::sessions::UpdateArchiveBody {
+                    archived: true,
+                    kill_pane: false,
+                },
+            )),
+        )
+        .await;
+        drop(gate);
+        reload.await;
+
+        let first = rx.try_recv().expect("the handler published its move");
+        assert_eq!((first.old, first.new), (Status::Running, Status::Idle));
+        assert!(rx.try_recv().is_err(), "the reload must not repeat it");
+    }
 
     fn live_repair_fixture() -> (Arc<AppState>, Instance, LiveStructuredWorkerRecord, Storage) {
         let mut row = Instance::new("repair-transition", "/tmp/repo");
@@ -438,12 +577,85 @@ mod tests {
         inst
     }
 
-    /// The other half of #2690 / #2697: for a structured row the live ACP status is
-    /// authoritative, so the tmux decision is skipped, the baseline stays in step with
-    /// the carried status, and a tmux error left over from a converted terminal session
-    /// is cleared. A tmux-backed row keeps every field for the poller instead.
+    /// Tick-level status decisions over the structured and tmux halves of
+    /// #2690 / #2697: a structured row whose live status did not move reports no
+    /// transition, a row new since the last snapshot keeps its disk status, a
+    /// recently restarted row is forced to Starting (and that transition is
+    /// reported), and a failed tmux batch probe holds the live statuses.
     #[test]
-    fn skip_tmux_decision_for_structured_carries_the_live_status() {
+    fn apply_tick_status_decisions_cases() {
+        use std::collections::{HashMap, HashSet};
+        let tmux_row = |status| {
+            let mut inst = Instance::new("tmux-session", "/tmp/test");
+            inst.status = status;
+            inst
+        };
+        let probed = HashMap::new();
+        // (name, row, prev status, restarted, metadata, want status, want transitions)
+        let cases = [
+            (
+                "structured phantom",
+                phantom_structured_row("acp-session"),
+                Some(Status::Error),
+                false,
+                Some(&probed),
+                Status::Error,
+                vec![],
+            ),
+            (
+                "new since last snapshot",
+                phantom_structured_row("acp-session"),
+                None,
+                false,
+                Some(&probed),
+                Status::Idle,
+                vec![],
+            ),
+            (
+                "recently restarted",
+                phantom_structured_row("acp-session"),
+                Some(Status::Error),
+                true,
+                Some(&probed),
+                Status::Starting,
+                vec![(0, Status::Error)],
+            ),
+            (
+                "probe failed, idle on disk",
+                tmux_row(Status::Idle),
+                Some(Status::Running),
+                false,
+                None,
+                Status::Running,
+                vec![],
+            ),
+            (
+                "probe failed, unknown on disk",
+                tmux_row(Status::Unknown),
+                Some(Status::Error),
+                false,
+                None,
+                Status::Error,
+                vec![],
+            ),
+        ];
+        for (name, inst, prev_status, restarted, metadata, want, transitions) in cases {
+            let id = inst.id.clone();
+            let prev: HashMap<_, _> = prev_status.map(|s| (id.clone(), s)).into_iter().collect();
+            let suppressed: HashSet<_> = restarted.then_some(id).into_iter().collect();
+            let mut instances = vec![inst];
+            apply_tick_status_decisions(&mut instances, &prev, &suppressed, metadata);
+            assert_eq!(instances[0].status, want, "{name}");
+            assert_eq!(
+                observed_transitions(&instances, &prev),
+                transitions,
+                "{name}"
+            );
+            if prev_status.is_none() {
+                assert_eq!(instances[0].live_status_baseline, None, "{name}");
+            }
+        }
+
         let mut carried = phantom_structured_row("acp-session");
         carried.live_status_baseline = Some(Status::Error);
         assert!(skip_tmux_decision_for_structured(&mut carried));
@@ -476,106 +688,13 @@ mod tests {
     }
 
     #[test]
-    fn tick_reports_no_transition_for_a_structured_phantom() {
-        // The regression at tick level, over the two halves together.
-        let inst = phantom_structured_row("acp-session");
-        let prev = std::collections::HashMap::from([(inst.id.clone(), Status::Error)]);
-        let mut instances = vec![inst];
-
-        apply_tick_status_decisions(
-            &mut instances,
-            &prev,
-            &std::collections::HashSet::new(),
-            Some(&std::collections::HashMap::new()),
-        );
-
-        assert_eq!(
-            observed_transitions(&instances, &prev),
-            vec![],
-            "a structured row whose live status did not move must report no \
-             transition, so status_tx stays silent and nothing is persisted or \
-             marked unread"
-        );
-        // Note this holds for *every* structured row, not just a phantom.
-    }
-
-    #[test]
-    fn tick_skips_a_row_that_is_new_since_the_last_snapshot() {
-        // No `prev` entry means the row was created since the last tick; there
-        // is no previous status to have transitioned from.
-        let mut instances = vec![phantom_structured_row("acp-session")];
-        let prev = std::collections::HashMap::new();
-
-        apply_tick_status_decisions(
-            &mut instances,
-            &prev,
-            &std::collections::HashSet::new(),
-            Some(&std::collections::HashMap::new()),
-        );
-
-        assert_eq!(instances[0].status, Status::Idle, "disk status stands");
-        assert_eq!(instances[0].live_status_baseline, None);
-        assert_eq!(observed_transitions(&instances, &prev), vec![]);
-    }
-
-    #[test]
-    fn tick_forces_a_recently_restarted_row_to_starting() {
-        // Two things at once.
-        let inst = phantom_structured_row("acp-session");
-        let id = inst.id.clone();
-        let prev = std::collections::HashMap::from([(id.clone(), Status::Error)]);
-        let mut instances = vec![inst];
-
-        apply_tick_status_decisions(
-            &mut instances,
-            &prev,
-            &std::collections::HashSet::from([id]),
-            Some(&std::collections::HashMap::new()),
-        );
-
-        assert_eq!(instances[0].status, Status::Starting);
-        assert_eq!(
-            observed_transitions(&instances, &prev),
-            vec![(0, Status::Error)],
-            "a transition the tick does own must still be reported"
-        );
-    }
-
-    #[test]
-    fn tick_holds_tmux_statuses_when_the_batch_probe_fails() {
-        for (disk, live) in [
-            (Status::Idle, Status::Running),
-            (Status::Unknown, Status::Error),
-        ] {
-            let mut inst = Instance::new("tmux-session", "/tmp/test");
-            inst.status = disk;
-            let id = inst.id.clone();
-            let prev = std::collections::HashMap::from([(id, live)]);
-            let mut instances = vec![inst];
-
-            apply_tick_status_decisions(
-                &mut instances,
-                &prev,
-                &std::collections::HashSet::new(),
-                None,
-            );
-
-            assert_eq!(instances[0].status, live, "disk status was {disk:?}");
-            assert_eq!(observed_transitions(&instances, &prev), vec![]);
-        }
-    }
-
-    #[test]
     fn seed_tick_tracking_carries_prior_tick_fields_onto_fresh_instance() {
         // `load_all_instances` always resets these `#[serde(skip)]` fields to
         // their defaults, mimicking status_poll_loop's fresh disk load.
-        let mut fresh = vec![Instance::new("sess-1", "/tmp/seed")];
-        assert!(!fresh[0].ever_confirmed_present);
-        assert_eq!(fresh[0].unknown_since, None);
-        assert_eq!(
-            fresh[0].detection,
-            crate::session::DetectionState::default()
-        );
+        let mut fresh = vec![
+            Instance::new("sess-1", "/tmp/seed"),
+            Instance::new("sess-unseen", "/tmp/seed"),
+        ];
 
         let confirmed_at = std::time::Instant::now() - std::time::Duration::from_secs(3);
         let mut prev = std::collections::HashMap::new();
@@ -611,19 +730,13 @@ mod tests {
             "prior tick's proposal must seed the fresh instance so the poll \
              that agrees with it can publish it (#3642)"
         );
-    }
-
-    #[test]
-    fn seed_tick_tracking_leaves_unknown_ids_untouched() {
-        let mut fresh = vec![Instance::new("sess-unseen", "/tmp/seed")];
-        let prev = std::collections::HashMap::new();
-
-        seed_tick_tracking(&mut fresh, &prev);
-
-        assert!(!fresh[0].ever_confirmed_present);
-        assert_eq!(fresh[0].unknown_since, None);
+        assert!(
+            !fresh[1].ever_confirmed_present,
+            "an unseen id is untouched"
+        );
+        assert_eq!(fresh[1].unknown_since, None);
         assert_eq!(
-            fresh[0].detection,
+            fresh[1].detection,
             crate::session::DetectionState::default()
         );
     }
@@ -757,18 +870,27 @@ mod tests {
         );
         assert_eq!(merged(Status::Error, Status::Idle), None);
         assert_eq!(merged(Status::Idle, Status::Idle), None);
-    }
 
-    #[test]
-    fn merge_runtime_fields_preserves_acp_load_session_capability() {
         let mut prior = Instance::new("seed", "/tmp/seed");
         prior.acp_load_session_capable = Some(true);
+        let merged = merge_runtime_fields(prior, Instance::new("seed", "/tmp/seed"));
+        assert_eq!(merged.acp_load_session_capable, Some(true));
+    }
+
+    /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
+    /// disk load defaults it to `false`; without carrying it here, a revival slower than one
+    /// tick would silently stop counting toward its plugin's concurrency cap.
+    #[test]
+    fn merge_runtime_fields_preserves_plugin_revival_pending() {
+        let mut prior = Instance::new("seed", "/tmp/seed");
+        prior.plugin_revival_pending = true;
 
         let fresh = Instance::new("seed", "/tmp/seed");
         let merged = merge_runtime_fields(prior, fresh);
 
-        assert_eq!(merged.acp_load_session_capable, Some(true));
+        assert!(merged.plugin_revival_pending);
     }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn reload_captures_publications_from_a_replaced_execution() {
@@ -806,10 +928,10 @@ mod tests {
                         agent: "claude".into(),
                         stores: vec![app.path().to_path_buf()],
                         configuration: Vec::new(),
-                        exported_default_store: false,
                         cwd: app.path().to_path_buf(),
                         cwd_filesystem: "host".into(),
                         filesystem: "host".into(),
+                        exported_default_store: None,
                     },
                     "capture": { "Hooks": hooks.join(format!("session_id.{launch}")) },
                     "container": null,
@@ -863,6 +985,160 @@ mod tests {
             assert_eq!(
                 stored.agent_session_binding.unwrap().provenance,
                 ConversationProvenance::Observed
+            );
+        }
+    }
+
+    /// The window a row armed is about the execution it armed it for. Both halves of that matter:
+    /// a row with nothing to poll holds no poller and no execution, and keeps its window, while a
+    /// row another process gave a new execution does not inherit one armed for the old.
+    #[test]
+    fn a_reload_keeps_the_repair_pacing_of_a_row_about_the_same_execution() {
+        let now = std::time::Instant::now();
+        let execution = |id: &str| {
+            Some(crate::session::ActiveExecution {
+                launch_id: id.to_string(),
+                binding: crate::session::ExecutionBinding {
+                    agent: "claude".into(),
+                    stores: Vec::new(),
+                    configuration: Vec::new(),
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    cwd_filesystem: "host".into(),
+                    filesystem: "host".into(),
+                    exported_default_store: None,
+                },
+                capture: None,
+                container: None,
+            })
+        };
+        let mut mergers: Vec<fn(Instance, Instance) -> Instance> = vec![merge_runtime_fields];
+        mergers.push(|prior, mut fresh| {
+            fresh.merge_runtime_from_reload(&prior);
+            fresh
+        });
+        for merge in mergers {
+            // What the repair walk leaves behind on a row with no poller: a re-probe ladder and a
+            // store-retry deadline.
+            let mut prior = Instance::new("poller-less", "/tmp/poller-less");
+            prior.poller_repair.reprobe(now);
+            let deadline = now + std::time::Duration::from_secs(30);
+            prior.session_id_poller_retry_after = Some(deadline);
+            assert!(prior.session_id_poller.is_none());
+
+            let merged = merge(prior, Instance::new("poller-less", "/tmp/poller-less"));
+
+            assert_eq!(
+                merged.poller_repair.current_reprobe_delay(),
+                Some(std::time::Duration::from_secs(5)),
+                "the row keeps its window, or it re-resolves every tick"
+            );
+            assert_eq!(
+                merged.session_id_poller_retry_after,
+                Some(deadline),
+                "and so does its store-retry deadline"
+            );
+
+            // Another process gave the row a new execution while it was waiting: the window was
+            // armed for the old one and paces nothing this row can still use.
+            let mut prior = Instance::new("replaced", "/tmp/replaced");
+            prior.active_execution = execution("launch-1");
+            prior.poller_repair.reprobe(now);
+            let deadline = now + std::time::Duration::from_secs(30);
+            prior.session_id_poller_retry_after = Some(deadline);
+            let mut fresh = Instance::new("replaced", "/tmp/replaced");
+            fresh.active_execution = execution("launch-2");
+
+            let merged = merge(prior, fresh);
+
+            assert!(
+                merged.poller_repair.due(std::time::Instant::now()),
+                "a window armed for the superseded execution does not hold the new one back"
+            );
+            assert_eq!(
+                merged.session_id_poller_retry_after, None,
+                "and neither does the deadline that went with it"
+            );
+        }
+    }
+
+    /// A profile move can change a row's agent on disk while it holds no execution on either side,
+    /// and a poller that watched no execution belongs to an agent just as much. Carrying it would
+    /// leave the row watching the previous agent's capture, and the repair walk skips on a
+    /// running poller, so nothing else would replace it.
+    #[test]
+    fn a_reload_drops_the_poller_of_an_agent_the_row_no_longer_runs() {
+        let mut prior = Instance::new("swapped-agent", "/tmp/swapped-agent");
+        prior.tool = "claude".to_string();
+        let mut poller = crate::session::poller::SessionPoller::new(
+            "test-tmux-swapped-agent".to_string(),
+            "claude".to_string(),
+            None,
+        );
+        assert_eq!(
+            poller.start(prior.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
+            crate::session::poller::PollerSpawn::Spawned
+        );
+        prior.session_id_poller = Some(std::sync::Arc::new(std::sync::Mutex::new(poller)));
+        assert!(
+            prior.active_execution.is_none(),
+            "fixture: no execution on either side"
+        );
+        let mut fresh = Instance::new("swapped-agent", "/tmp/swapped-agent");
+        fresh.tool = "codex".to_string();
+
+        let merged = merge_runtime_fields(prior, fresh);
+
+        assert_eq!(merged.tool, "codex");
+        assert!(
+            merged.session_id_poller.is_none(),
+            "the previous agent's watcher does not follow the row to a new one"
+        );
+    }
+
+    /// The window a row armed is about the agent and the execution it armed it for. A row that has
+    /// nothing to poll holds neither, and keeps its window; a row another agent took over does not
+    /// inherit one paced for the previous agent.
+    #[test]
+    fn a_reload_keeps_the_repair_pacing_of_a_row_on_the_same_runtime() {
+        let now = std::time::Instant::now();
+        let mut mergers: Vec<fn(Instance, Instance) -> Instance> = vec![merge_runtime_fields];
+        mergers.push(|prior, mut fresh| {
+            fresh.merge_runtime_from_reload(&prior);
+            fresh
+        });
+        for merge in mergers {
+            let mut prior = Instance::new("poller-less", "/tmp/poller-less");
+            prior.poller_repair.reprobe(now);
+            let deadline = now + std::time::Duration::from_secs(30);
+            prior.session_id_poller_retry_after = Some(deadline);
+
+            let merged = merge(prior, Instance::new("poller-less", "/tmp/poller-less"));
+
+            assert_eq!(
+                merged.poller_repair.current_reprobe_delay(),
+                Some(std::time::Duration::from_secs(5)),
+                "the row keeps its window, or it re-resolves every tick"
+            );
+            assert_eq!(merged.session_id_poller_retry_after, Some(deadline));
+
+            // The same row, another agent: the window paces the previous agent's capture.
+            let mut prior = Instance::new("other-agent", "/tmp/other-agent");
+            prior.tool = "claude".to_string();
+            prior.poller_repair.reprobe(now);
+            prior.session_id_poller_retry_after = Some(now + std::time::Duration::from_secs(30));
+            let mut fresh = Instance::new("other-agent", "/tmp/other-agent");
+            fresh.tool = "codex".to_string();
+
+            let merged = merge(prior, fresh);
+
+            assert_eq!(merged.tool, "codex");
+            assert!(
+                merged.poller_repair.due(std::time::Instant::now()),
+                "a window armed for the previous agent does not hold this one back"
+            );
+            assert_eq!(
+                merged.session_id_poller_retry_after, None,
+                "and neither does the deadline that went with it"
             );
         }
     }

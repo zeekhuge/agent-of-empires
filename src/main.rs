@@ -41,23 +41,29 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
     })
 }
 
+fn main() -> Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next();
+    let helper = args.next();
+    if helper.as_deref() == Some("__frozen-env") {
+        return agent_of_empires::process::exec_frozen_environment();
+    }
+    if helper.as_deref() == Some("__opencode-yolo") {
+        return agent_of_empires::process::exec_post_login_opencode_yolo();
+    }
+    async_main(helper, args)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    // Hidden helper for the VT live preview, handled before clap so it stays off the CLI surface.
-    {
-        let mut a = std::env::args();
-        let _ = a.next();
-        if a.next().as_deref() == Some("__vt-pipe") {
-            let sock = a.next().unwrap_or_default();
-            return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
-        }
+async fn async_main(helper: Option<String>, mut a: std::env::Args) -> Result<()> {
+    if helper.as_deref() == Some("__vt-pipe") {
+        let sock = a.next().unwrap_or_default();
+        return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
     }
 
-    // Hidden smart-rename helper, handled before clap so it stays off the CLI surface.
+    // Hidden smart-rename helper bypasses clap.
     {
-        let mut a = std::env::args();
-        let _ = a.next();
-        if a.next().as_deref() == Some("__smart-rename") {
+        if helper.as_deref() == Some("__smart-rename") {
             let mut next = a.next();
             let force = next.as_deref() == Some("--force");
             if force {
@@ -86,6 +92,9 @@ async fn main() -> Result<()> {
             }
         }
     };
+    if let Some(Commands::PrimeRunner(args)) = cli.command {
+        return agent_of_empires::process::prime::run(args).await;
+    }
 
     if let Some(err) = serve_unavailable_error(&cli) {
         err.exit();
@@ -287,7 +296,6 @@ async fn run(
             };
         }
         Some(Commands::Settings { command }) => return cli::settings::run(command),
-        Some(Commands::Telemetry { command }) => return cli::telemetry::run(command),
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
             return cli::mcp::run(&profile, command).await;
@@ -296,6 +304,7 @@ async fn run(
         Some(Commands::Uninstall(args)) => return cli::uninstall::run(args).await,
         Some(Commands::Update(args)) => return cli::update::run(args).await,
         Some(Commands::Migrate) => return cli::migrate::run(),
+
         Some(Commands::Stop { .. }) => return cli::killall::stop_trap(),
         _ => {}
     }
@@ -347,9 +356,16 @@ async fn run(
         Some(Commands::Worktree { command }) => cli::worktree::run(&profile, command).await,
         // Runs after migrations because `apply` writes the project registry.
         Some(Commands::Cityhall { command }) => cli::cityhall::run(command),
+        // After migrations: enable/disable rewrite config.toml through the
+        // current schema, which drops any key a pending migration would carry.
+        Some(Commands::Telemetry { command }) => cli::telemetry::run(command),
         Some(Commands::Serve(args)) => cli::serve::run(&profile, args).await,
         Some(Commands::Url(args)) => cli::url::run(args),
         Some(Commands::Sandbox { command }) => cli::sandbox::run(command),
+        // Runs after migrations, which run for every command: `approve` writes
+        // state.toml, and on a pre-v021 install v021 strips [app_state] from
+        // config.toml without copying it, dropping every other key.
+        Some(Commands::Hooks { command }) => cli::hooks::run(&profile, command),
         Some(Commands::Acp { command }) => cli::acp::run(command).await,
         Some(Commands::AcpRunner(args)) => agent_of_empires::process::runner::run(*args).await,
         None => {

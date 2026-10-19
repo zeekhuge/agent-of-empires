@@ -28,15 +28,15 @@ The diff refreshes automatically after you save and exit the editor.
 
 ## In the web dashboard
 
-The changed-files list has two layouts, toggled in its header: **flat** lists every path, **tree** nests them under collapsible directories with per-directory file counts and `+`/`-` stats. Arrow keys move the selection, left and right expand or collapse a directory, and Enter or Space opens a file. Per-repo collapse state persists to your web settings. Right-click a file or folder for **Copy relative path**.
+The changed-files list has two layouts, toggled in its header: **flat** lists every path, **tree** nests them under collapsible directories with per-directory file counts and `+`/`-` stats. Arrow keys move the selection, left and right expand or collapse a directory, and Enter or Space opens a file. Per-repo collapse state persists to your web settings. Right-click a file or folder for **Copy relative path**. On a file, **Open file** opens its current working-tree copy in a new browser tab. It is disabled for deleted files.
 
-The **Files** pane (folder icon in the activity bar) browses the session's whole working directory, not just its git changes, so it lists files even in a non-git scratch session. Markdown renders as HTML with a **Rendered** / **Raw** toggle, in this pane and from the diff list. Files an agent cites that live outside the session's repo open only when that agent actually read or wrote them during this session: the dashboard cannot open an arbitrary host path.
+The **Files** pane (folder icon in the activity bar) browses the session's whole working directory, not just its git changes, so it lists files even in a non-git scratch session. Right-click a file there for the same **Open file** and **Copy relative path** actions. Markdown renders as HTML with a **Rendered** / **Raw** toggle, in this pane and from the diff list. Files an agent cites that live outside the session's repo open only when that agent actually read or wrote them during this session: the dashboard cannot open an arbitrary host path.
 
 ### Split view
 
 Split layout shows old on the left and new on the right, with an aligned placeholder opposite a pure addition or deletion. The TUI stores the choice in `[diff].split_view`; the web dashboard stores it per browser (**Settings > Diff**). Both fall back to unified on a narrow pane.
 
-### Comments (structured view sessions)
+### Diff comments (web)
 
 The dashboard can annotate diff lines and send the comments to the agent as one prompt:
 
@@ -44,7 +44,7 @@ The dashboard can annotate diff lines and send the comments to the agent as one 
 2. Write the comment (markdown supported); `Cmd/Ctrl+Enter` saves, `Esc` cancels. Saved comments render inline as editable cards.
 3. A banner above the file list appears once you have one: **Send** (`Cmd/Ctrl+Shift+S`) opens a dialog with an editable intro, a preview of each comment with its captured snippet, and an outro. Comments clear on success unless you uncheck "Clear comments after sending".
 
-Comments live in `localStorage` per session. If the agent edits a file so a range no longer matches, the comment moves to a stale-comments block with a `[stale]` chip; its captured snippet still goes to the agent. The feature is hidden for terminal sessions, and Send is disabled while the worker is stopped.
+Comments live in `localStorage` per session. If the agent edits a file so a range no longer matches, the comment moves to a stale-comments block with a `[stale]` chip; its captured snippet still goes to the agent. Both structured and terminal sessions can annotate. Structured sends use a typed ACP prompt and wake a dormant worker; terminal sends submit assembled markdown to the agent pane. Terminal input strips ESC characters before pasting, so source text cannot embed a bracketed-paste terminator. Send is disabled for archived or trashed sessions, and terminal sends are disabled in read-only mode. A failed send keeps comments and the dialog open for retry.
 
 ## Base override
 

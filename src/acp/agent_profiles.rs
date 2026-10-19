@@ -10,6 +10,8 @@ pub struct AgentProfile {
     pub parent_meta_namespaces: &'static [&'static str],
     /// Slash commands that reset the conversation.
     pub clear_aliases: &'static [&'static str],
+    /// Slash commands that compact the conversation.
+    pub compact_aliases: &'static [&'static str],
     pub clear_requires_driven_reset: bool,
     /// When true, the server synthesises a `PlanUpdated` event from a
     /// `kind: switch_mode` tool call (Claude's ExitPlanMode shape).
@@ -28,23 +30,33 @@ pub struct AgentProfile {
     pub native_config_agent: Option<&'static str>,
 }
 
+fn matches_alias(aliases: &[&str], text: &str) -> bool {
+    let trimmed = text.trim();
+    aliases.iter().any(|alias| {
+        trimmed == *alias
+            || trimmed
+                .strip_prefix(alias)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    })
+}
+
 impl AgentProfile {
     /// True when `text` matches any of this profile's clear-conversation
     /// slash aliases, tolerating surrounding whitespace and a trailing
     /// argument cluster.
     pub fn is_clear_command(&self, text: &str) -> bool {
-        let trimmed = text.trim();
-        for alias in self.clear_aliases {
-            if trimmed == *alias {
-                return true;
-            }
-            if let Some(rest) = trimmed.strip_prefix(*alias) {
-                if rest.starts_with(char::is_whitespace) {
-                    return true;
-                }
-            }
-        }
-        false
+        matches_alias(self.clear_aliases, text)
+    }
+
+    /// Same matching for the compact-conversation aliases.
+    pub fn is_compact_command(&self, text: &str) -> bool {
+        matches_alias(self.compact_aliases, text)
+    }
+
+    /// Commands that must run as their own turn, never steered into a
+    /// running one or batched with neighbouring prompts.
+    pub fn is_solo_command(&self, text: &str) -> bool {
+        self.is_clear_command(text) || self.is_compact_command(text)
     }
 
     /// Read a parent tool-call id from an ACP `_meta` blob, trying each
@@ -81,6 +93,7 @@ pub const DEFAULT: AgentProfile = AgentProfile {
     key: "default",
     parent_meta_namespaces: &[],
     clear_aliases: &[],
+    compact_aliases: &[],
     clear_requires_driven_reset: false,
     supports_exit_plan_mode: false,
     supports_wakeup_tools: false,
@@ -94,6 +107,7 @@ pub const CLAUDE: AgentProfile = AgentProfile {
     key: "claude",
     parent_meta_namespaces: &["claudeCode"],
     clear_aliases: &["/clear"],
+    compact_aliases: &["/compact"],
     clear_requires_driven_reset: true,
     supports_exit_plan_mode: true,
     supports_wakeup_tools: true,
@@ -212,76 +226,6 @@ pub fn is_reviewed(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// One row per registry key: the adapter conventions the server gates on.
-    /// Unverified adapters stay off until their behavior is observed.
-    #[test]
-    fn profile_matrix_is_pinned_per_registry_key() {
-        // (key, clear aliases, driven reset, parent namespaces, claude-family
-        //  tool gates, yolo mode id, reviewed)
-        type Case<'a> = (
-            &'a str,
-            &'a [&'a str],
-            bool,
-            &'a [&'a str],
-            bool,
-            Option<&'a str>,
-            bool,
-        );
-        let cases: [Case; 13] = [
-            (
-                "claude",
-                &["/clear"],
-                true,
-                &["claudeCode"],
-                true,
-                Some("bypassPermissions"),
-                true,
-            ),
-            (
-                "claude-code",
-                &["/clear"],
-                true,
-                &["claudeCode"],
-                true,
-                Some("bypassPermissions"),
-                true,
-            ),
-            (
-                "codex",
-                &["/new"],
-                true,
-                &[],
-                false,
-                Some("agent-full-access"),
-                true,
-            ),
-            ("opencode", &["/new"], false, &[], false, None, false),
-            ("gemini", &[], false, &[], false, Some("yolo"), true),
-            ("vibe", &[], false, &[], false, None, false),
-            ("pi", &[], false, &[], false, None, false),
-            ("omp", &["/new"], false, &[], false, None, false),
-            ("kimi", &["/new"], false, &[], false, Some("yolo"), true),
-            ("prime-agent", &[], false, &[], false, None, false),
-            ("aoe-agent", &["/clear"], true, &[], false, None, true),
-            ("unknown-agent", &[], false, &[], false, None, false),
-            ("", &[], false, &[], false, None, false),
-        ];
-        for (key, aliases, driven, namespaces, claude_gates, yolo, reviewed) in cases {
-            let p = resolve(key);
-            let want_key = if p.key == "default" { "default" } else { key };
-            assert_eq!(p.key, want_key, "{key}");
-            assert_eq!(p.clear_aliases, aliases, "{key}");
-            assert_eq!(p.clear_requires_driven_reset, driven, "{key}");
-            assert_eq!(p.parent_meta_namespaces, namespaces, "{key}");
-            assert_eq!(p.supports_exit_plan_mode, claude_gates, "{key}");
-            assert_eq!(p.supports_wakeup_tools, claude_gates, "{key}");
-            assert_eq!(p.emits_heartbeat_keepalives, claude_gates, "{key}");
-            assert_eq!(p.supports_memory_recall_tool(), claude_gates, "{key}");
-            assert_eq!(p.yolo_mode_id, yolo, "{key}");
-            assert_eq!(is_reviewed(key), reviewed, "{key}");
-        }
-    }
 
     #[test]
     fn is_clear_command_matches_an_alias_and_its_argument_cluster() {

@@ -61,14 +61,24 @@ pub struct SpawnConfig {
     /// Lifecycle epoch stamped on the runner's registry record.
     pub generation: u64,
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
+    /// Trusted environment before the current hook overlay or Claude routing.
+    pub base_host_environment: Vec<(String, String)>,
+    /// Claude routing flags for the session's provider pick, from
+    /// `session::environment::provider_override_env`. Its own field
+    /// rather than an entry in `provider_env` or `host_environment`: it has to
+    /// outrank both, and a respawn that re-derives `host_environment` from
+    /// `base_host_environment` must not drop it.
+    pub provider_routing: Vec<(String, String)>,
 }
 
-/// Request-sourced `provider_env` keys: the shared deny policy, plus Claude's
-/// store routing, which the session's conversation pins.
-pub(super) fn request_env_denyreason(key: &str) -> Option<&'static str> {
-    provider_env_denyreason(key).or_else(|| {
-        (key == "CLAUDE_CONFIG_DIR").then_some("Claude store routing, pinned by the session")
-    })
+impl SpawnConfig {
+    pub(crate) fn uses_native_prime(&self) -> bool {
+        self.wrapper_substitution
+            .as_ref()
+            .map(|(_, base)| base.as_str())
+            .unwrap_or(&self.agent_key)
+            == "prime-agent"
+    }
 }
 
 /// Request-sourced keys may not redirect infrastructure the operator env
@@ -86,6 +96,13 @@ pub(super) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Request-sourced environment cannot redirect a conversation's Claude store.
+pub(super) fn request_env_denyreason(key: &str) -> Option<&'static str> {
+    provider_env_denyreason(key).or_else(|| {
+        (key == "CLAUDE_CONFIG_DIR").then_some("Claude store routing, pinned by the session")
+    })
 }
 
 /// Trusted operator config may set infrastructure keys (as a terminal pane
@@ -115,22 +132,6 @@ pub(super) fn scrub_stderr_secrets(line: &str) -> std::borrow::Cow<'_, str> {
     });
     re.replace_all(line, "<redacted-secret>")
 }
-
-/// Forwarded to every host-side agent on both spawn paths. Provider
-/// credentials come only from the adapter allowlist or session config.
-pub(super) const ALWAYS_FORWARD_ENV: &[&str] = &[
-    "PATH",
-    "HOME",
-    // Drives `get_app_dir()` on Linux; a mismatch puts the runner's registry
-    // record where the daemon never looks (#1383).
-    "XDG_CONFIG_HOME",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "USER",
-    // Lets the agent's git authenticate over SSH (#2691).
-    "SSH_AUTH_SOCK",
-];
 
 /// The inherited host environment (desktop vars etc., #3262), applied first so
 /// every later layer wins on a shared key. Sandboxed agents get none.
@@ -199,7 +200,7 @@ pub(super) fn apply_env_filter(
         cmd.env(&key, value);
         keys.inherited.push(key);
     }
-    for &name in ALWAYS_FORWARD_ENV {
+    for &name in crate::session::environment::HOST_BASE_ENV_KEYS {
         let Ok(mut value) = std::env::var(name) else {
             continue;
         };
@@ -223,7 +224,40 @@ pub(super) fn apply_env_filter(
         cmd.env(key, value);
         keys.provider.push(key.clone());
     }
+
     keys
+}
+
+/// Applies the pin after ambient, inherited, allowlist, and provider layers.
+pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: &SpawnConfig) {
+    let Some(pin) = config.claude_store_pin.as_ref() else {
+        return;
+    };
+    let home = config
+        .host_environment
+        .iter()
+        .rev()
+        .find(|(key, value)| key == "HOME" && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .or_else(|| effective_env_value(cmd, "HOME").filter(|value| !value.is_empty()))
+        .or_else(|| std::env::var("HOME").ok().filter(|value| !value.is_empty()))
+        .map(PathBuf::from);
+    let should_export = crate::session::capture::exports_claude_store(pin, home.as_deref());
+    if should_export {
+        cmd.env("CLAUDE_CONFIG_DIR", &pin.store);
+    } else {
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+    }
+}
+
+fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String> {
+    let mut result = None;
+    for (name, value) in cmd.get_envs() {
+        if name == key {
+            result = value.and_then(|value| value.to_str().map(str::to_owned));
+        }
+    }
+    result
 }
 
 /// `dirs` first, then `path`, dropping any already present.
@@ -246,9 +280,14 @@ fn apply_stdio_env(
 ) -> EnvKeys {
     cmd.env_clear();
     let mut keys = apply_env_filter(cmd.as_std_mut(), config, extra_path_dirs);
-    // Last, so trusted operator config outranks request-sourced env. The
-    // runner path carries these on `ACP_AGENT_ENV` instead.
-    for (key, value) in &config.host_environment {
+    // Last, so trusted operator config outranks request-sourced env, and the
+    // session's provider pick outranks even that. The runner path carries both
+    // on `ACP_AGENT_ENV` instead.
+    for (key, value) in config
+        .host_environment
+        .iter()
+        .chain(&config.provider_routing)
+    {
         if let Some(reason) = host_environment_denyreason(key) {
             warn!(target: "acp", key = %key, reason, "rejecting configured host environment key");
             continue;
@@ -256,6 +295,7 @@ fn apply_stdio_env(
         cmd.env(key, value);
         keys.host.push(key.clone());
     }
+    apply_claude_store_route(cmd.as_std_mut(), config);
     if let Some(socket_path) = &config.socket_path {
         cmd.env("AOE_ACP_SOCKET", socket_path);
     }
@@ -278,12 +318,7 @@ pub(super) fn native_store_snapshot(
             .rev()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
-            .or_else(|| {
-                command
-                    .get_envs()
-                    .find(|(key, _)| *key == name)
-                    .and_then(|(_, value)| value?.to_str().map(str::to_owned))
-            })
+            .or_else(|| effective_env_value(command, name))
             .filter(|value| !value.is_empty())
     };
     let cwd = crate::session::capture::canonicalize_allowing_missing_leaf(&config.cwd)?;
@@ -297,21 +332,113 @@ pub(super) fn native_store_snapshot(
     } else {
         cwd.join(root)
     };
-    let exported_default_store = exported.is_some()
-        && home
-            .as_ref()
-            .is_some_and(|home| crate::session::capture::is_default_claude_store(&root, home));
+    let store = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
+    let exported_default_store = Some(
+        exported.is_some()
+            && home
+                .as_ref()
+                .is_some_and(|home| crate::session::capture::is_default_claude_store(&store, home)),
+    );
     Some(crate::session::ExecutionBinding {
         agent: "claude".into(),
-        stores: vec![crate::session::capture::canonicalize_allowing_missing_leaf(
-            &root,
-        )?],
+        stores: vec![store],
         configuration: Vec::new(),
-        exported_default_store,
         cwd,
-        filesystem: "host".into(),
         cwd_filesystem: "host".into(),
+        filesystem: "host".into(),
+        exported_default_store,
     })
+}
+
+pub(super) fn prime_runtime_for_spawn(
+    config: &SpawnConfig,
+    program: &str,
+    command: &std::process::Command,
+    overrides: &[(String, String)],
+    sandbox_argv: Option<&super::session_sandbox::SandboxArgv>,
+) -> Result<Option<crate::process::prime::PrimeRuntime>, AcpError> {
+    if !config.uses_native_prime() {
+        return Ok(None);
+    }
+    if let (Some(sandbox), Some(argv)) = (&config.sandbox_info, sandbox_argv) {
+        let id = sandbox.container_id.as_ref().ok_or_else(|| {
+            AcpError::Spawn("Prime requires a pinned sandbox container ID".into())
+        })?;
+        let script = format!(
+            r#"printf '%s\n' "${{PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}}"; command -v {}"#,
+            crate::session::environment::shell_escape(&config.spec.command)
+        );
+        let transport = crate::containers::RuntimeExecutionSnapshot::capture(
+            &crate::containers::get_container_runtime(),
+        )
+        .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let mut probe = transport.command(&[]);
+        probe
+            .args(&argv.docker_args[..argv.exec_prefix_len])
+            .args(["sh", "-c", &script])
+            .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
+        let bytes = crate::session::capture::run_with_timeout_limit(
+            probe,
+            std::time::Duration::from_secs(5),
+            "Prime sandbox route",
+            8192,
+        )
+        .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let output = String::from_utf8(bytes).map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let mut lines = output.lines();
+        let root = lines
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AcpError::Spawn("Prime sandbox agent-dir missing".into()))?;
+        let native_program = lines
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AcpError::Spawn("Prime sandbox binary missing".into()))?;
+        let cwd = sandbox
+            .container_workdir
+            .clone()
+            .ok_or_else(|| AcpError::Spawn("Prime sandbox workdir is not pinned".into()))?;
+        return Ok(Some(
+            crate::process::prime::PrimeRuntime::new(
+                native_program.into(),
+                root.into(),
+                Some(crate::process::prime::PrimeContainer {
+                    transport,
+                    id: id.clone(),
+                    cwd: cwd.into(),
+                }),
+            )
+            .map_err(|error| AcpError::Spawn(error.to_string()))?,
+        ));
+    }
+    let env = |key: &str| {
+        overrides
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| effective_env_value(command, key))
+    };
+    let root = env("PRIME_AGENT_CODING_AGENT_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".prime/agent"))
+        })
+        .ok_or_else(|| {
+            AcpError::Spawn("Prime agent-dir and HOME missing from launch environment".into())
+        })?;
+    let root = if root.is_absolute() {
+        root
+    } else {
+        config.cwd.join(root)
+    };
+    Ok(Some(
+        crate::process::prime::PrimeRuntime::new(program.into(), root, None)
+            .map_err(|error| AcpError::Spawn(error.to_string()))?,
+    ))
 }
 
 pub(super) fn spawn_subprocess(
@@ -320,6 +447,7 @@ pub(super) fn spawn_subprocess(
     (
         tokio::process::Child,
         Option<crate::session::ExecutionBinding>,
+        Option<crate::process::prime::PrimeCleanupGuard>,
     ),
     AcpError,
 > {
@@ -359,6 +487,34 @@ pub(super) fn spawn_subprocess(
     );
 
     let native_store = native_store_snapshot(config, cmd.as_std(), &[]);
+    let prime_runtime = prime_runtime_for_spawn(config, &spawn_command, cmd.as_std(), &[], None)?;
+    if let Some(runtime) = &prime_runtime {
+        let environment: Vec<_> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+            .collect();
+        let mut owned = tokio::process::Command::new(
+            std::env::current_exe().map_err(|e| AcpError::Spawn(e.to_string()))?,
+        );
+        owned
+            .arg("__prime-agent")
+            .arg("--runtime")
+            .arg(serde_json::to_string(runtime).map_err(|e| AcpError::Spawn(e.to_string()))?)
+            .arg("--")
+            .arg(&spawn_command)
+            .args(&config.spec.args)
+            .arg("--daemon-socket")
+            .arg(runtime.socket())
+            .current_dir(&config.cwd)
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd = owned;
+    }
     let mut child = cmd.spawn().map_err(|e| {
         warn!(
             target: "acp.protocol.spawn",
@@ -391,7 +547,11 @@ pub(super) fn spawn_subprocess(
             "child has no stderr handle; agent crashes will be silent"
         ),
     }
-    Ok((child, native_store))
+    Ok((
+        child,
+        native_store,
+        prime_runtime.map(|runtime| crate::process::prime::PrimeCleanupGuard(Some(runtime), None)),
+    ))
 }
 
 /// An undrained stderr pipe fills and blocks the agent, which looks like a
@@ -434,6 +594,7 @@ mod tests {
         let mut cmd = std::process::Command::new("/bin/true");
         cmd.env_clear();
         apply_env_filter(&mut cmd, config, &[]);
+        apply_claude_store_route(&mut cmd, config);
         cmd.get_envs()
             .filter_map(|(k, v)| {
                 Some((
@@ -465,33 +626,6 @@ mod tests {
         }
     }
 
-    /// The worker's handoff binding records an exported default store the way the
-    /// terminal launch does, so an explicit selection keeps matching across surfaces.
-    #[test]
-    fn claude_snapshot_records_only_an_exported_default_store() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let config = env_test_spawn_config(home.clone());
-        let command = std::process::Command::new("true");
-        let default = home.join(".claude");
-        let custom = home.join("custom");
-        for (exported, expected) in [
-            (None, false),
-            (Some(&default), true),
-            (Some(&custom), false),
-        ] {
-            let mut overrides = vec![("HOME".to_string(), home.display().to_string())];
-            overrides.extend(
-                exported.map(|dir| ("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string())),
-            );
-            let snapshot = native_store_snapshot(&config, &command, &overrides).unwrap();
-            assert_eq!(
-                snapshot.exported_default_store, expected,
-                "exported={exported:?}"
-            );
-        }
-    }
-
     #[test]
     fn env_deny_policies() {
         for (key, provider_denied, host_denied) in [
@@ -508,11 +642,12 @@ mod tests {
             ("MY_CUSTOM_VAR", false, false),
             ("XDG_CONFIG_HOME", false, false),
             ("CODEX_HOME", false, false),
+            ("CLAUDE_CONFIG_DIR", true, false),
             ("1BAD", false, true),
             ("HAS-DASH", false, true),
         ] {
             assert_eq!(
-                provider_env_denyreason(key).is_some(),
+                request_env_denyreason(key).is_some(),
                 provider_denied,
                 "{key}"
             );
@@ -523,8 +658,6 @@ mod tests {
             );
         }
         assert!(host_environment_denyreason(crate::process::runner::ACP_AGENT_ENV).is_some());
-        // #2691: both spawn paths read this one list.
-        assert!(ALWAYS_FORWARD_ENV.contains(&"SSH_AUTH_SOCK"));
     }
 
     /// #3262: structured-view agents get the desktop env; sandboxed ones
@@ -550,6 +683,7 @@ mod tests {
             );
         }
         config.sandbox_info = Some(SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "alpine:latest".into(),
@@ -634,19 +768,132 @@ mod tests {
                 assert!(!applied.contains_key(*key), "{key} leaked: {applied:#?}");
             }
         }
+    }
+    #[test]
+    #[serial_test::serial]
+    fn unpinned_claude_allowlist_preserves_an_operator_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let other = tmp.path().join("other");
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CONFIG_DIR",
+            other.to_str().unwrap(),
+        )]);
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.spec.env_allowlist = Some(vec!["CLAUDE_CONFIG_DIR".into()]);
+        config.claude_store_pin = None;
 
-        // A request cannot move a worker off the store its conversation pins.
-        config.spec = crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap();
+        assert_eq!(
+            applied_env(&config).get("CLAUDE_CONFIG_DIR"),
+            Some(&other.display().to_string())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn final_claude_route_removes_ambient_allowlist_and_provider_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let default = home.join(".claude");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&default).unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", other.to_str().unwrap()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "witness"),
+        ]);
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.spec.env_allowlist = Some(vec![
+            "CLAUDE_CONFIG_DIR".into(),
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+        ]);
         config.provider_env = vec![
-            ("CLAUDE_CONFIG_DIR".into(), "/request".into()),
-            ("ANTHROPIC_API_KEY".into(), "sk-request".into()),
+            ("CLAUDE_CONFIG_DIR".into(), other.display().to_string()),
+            ("ANTHROPIC_API_KEY".into(), "request-auth".into()),
         ];
+        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            store: default,
+            exported_default_store: Some(false),
+        });
+
         let applied = applied_env(&config);
+        assert!(!applied.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            applied.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+            Some("witness")
+        );
         assert_eq!(
             applied.get("ANTHROPIC_API_KEY").map(String::as_str),
-            Some("sk-request")
+            Some("request-auth")
         );
-        assert!(!applied.contains_key("CLAUDE_CONFIG_DIR"), "{applied:#?}");
+    }
+
+    #[test]
+    fn native_snapshot_records_the_effective_default_route_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let mut config = env_test_spawn_config(home.clone());
+        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            store: home.join(".claude"),
+            exported_default_store: Some(false),
+        });
+        let command = std::process::Command::new("/bin/true");
+        let snapshot = native_store_snapshot(
+            &config,
+            &command,
+            &[("HOME".into(), home.display().to_string())],
+        )
+        .unwrap();
+        assert_eq!(snapshot.exported_default_store, Some(false));
+
+        let snapshot = native_store_snapshot(
+            &config,
+            &command,
+            &[
+                ("HOME".into(), home.display().to_string()),
+                (
+                    "CLAUDE_CONFIG_DIR".into(),
+                    home.join(".claude").display().to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(snapshot.exported_default_store, Some(true));
+
+        let custom = home.join("custom");
+        let snapshot = native_store_snapshot(
+            &config,
+            &command,
+            &[
+                ("HOME".into(), home.display().to_string()),
+                ("CLAUDE_CONFIG_DIR".into(), custom.display().to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(snapshot.exported_default_store, Some(false));
+    }
+    #[test]
+    fn native_snapshot_uses_the_last_route_after_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let default = home.join(".claude");
+        let other = home.join("other");
+        let mut config = env_test_spawn_config(home.clone());
+        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            store: default.clone(),
+            exported_default_store: Some(false),
+        });
+        let mut command = std::process::Command::new("/bin/true");
+        command.env("CLAUDE_CONFIG_DIR", &other);
+        command.env_remove("CLAUDE_CONFIG_DIR");
+        let snapshot = native_store_snapshot(
+            &config,
+            &command,
+            &[("HOME".into(), home.display().to_string())],
+        )
+        .unwrap();
+        assert_eq!(snapshot.stores, vec![default]);
+        assert_eq!(snapshot.exported_default_store, Some(false));
     }
 
     #[test]
@@ -731,7 +978,7 @@ mod tests {
     /// resets context before the connection ends on a soft stop.
     #[cfg(unix)]
     #[tokio::test]
-    async fn unsupported_session_prompt_rejection_emits_context_reset_before_error() {
+    async fn recoverable_startup_failures_do_not_surface_startup_errors() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut client = scripted_agent(
@@ -757,27 +1004,24 @@ mod tests {
         );
         assert_eq!(kinds[1], "stopped:stored_session_rejected");
         let _ = client.shutdown().await;
-    }
 
-    /// #3514: a limit hit at `session/new` parks the session instead of
-    /// failing startup and burning the restart budget.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn handshake_rate_limit_parks_the_session_instead_of_failing_startup() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let mut client = scripted_agent(
-            dir.path(),
-            false,
-            &[(
-                "session/new",
-                r#""error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your limit","errorKind":"rate_limit"}}"#,
-            )],
-            None,
-        )
-        .await;
-        let kinds = terminal_events(&mut client).await;
-        assert_eq!(kinds, ["rate_limit:rate_limit", "stopped:rate_limited"]);
-        let _ = client.shutdown().await;
+        // #3514: a limit hit at `session/new` parks the session instead of
+        // failing startup and burning the restart budget.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut client = scripted_agent(
+                dir.path(),
+                false,
+                &[(
+                    "session/new",
+                    r#""error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your limit","errorKind":"rate_limit"}}"#,
+                )],
+                None,
+            )
+            .await;
+            let kinds = terminal_events(&mut client).await;
+            assert_eq!(kinds, ["rate_limit:rate_limit", "stopped:rate_limited"]);
+            let _ = client.shutdown().await;
+        }
     }
 }

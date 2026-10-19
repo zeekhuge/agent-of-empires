@@ -19,6 +19,7 @@ export const TODO_GROUP_NAME = "_aoe_todo_group";
 
 /** Two in a row stay inline; three or more fold. */
 const TOOL_GROUP_MIN_RUN = 3;
+const TOOL_GROUP_MAX_RUN = 10;
 
 /** React key for the fold point: the last `/clear` id, "none" before one, "all" when unfolded. */
 export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTurns: boolean): string {
@@ -38,6 +39,8 @@ const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> =
   // `session/load` fallback after a restart: the model's window is empty.
   context_reset: (text) => `> ⚠️ **Conversation context reset**; ${text}`,
   compacted: (text) => `> ⚠️ **Conversation compacted**; ${text.replace(/^Conversation compacted[;,]?\s*/, "")}`,
+  // The banner is capped and retired by the next prompt, so history lives here.
+  advisory: (text) => `> ℹ️ **Notice**; ${text}`,
   summary: (text) =>
     `> 📝 **Summary of conversation so far**\n>\n${text
       .split("\n")
@@ -58,9 +61,9 @@ export function activityToThreadMessages(
 
   const messages: ThreadMessageLike[] = [];
   let currentAssistant: AssistantBuilder | null = null;
-  const flushAssistant = () => {
+  const flushAssistant = (tail = false) => {
     if (!currentAssistant) return;
-    messages.push(currentAssistant.build(todosEnabled, profile));
+    messages.push(currentAssistant.build(todosEnabled, profile, tail));
     currentAssistant = null;
   };
   const pushUser = (
@@ -85,6 +88,20 @@ export function activityToThreadMessages(
       });
       continue;
     }
+    // Rendered collapsed by `AssistantText`; summaries run to thousands of chars.
+    if (row.kind === "compaction_summary") {
+      // Empty until the summary arrives; the row only anchors its position.
+      if (!row.text) continue;
+      flushAssistant();
+      messages.push({
+        id: `assistant-${row.id}`,
+        role: "assistant",
+        content: [{ type: "text", text: row.text }],
+        createdAt: parseDate(row.at),
+        ...withCustom("compactionSummary", true),
+      });
+      continue;
+    }
     if (row.kind === "user_prompt") {
       // Images become image parts; other attachments show as a labelled line.
       const parts = [
@@ -95,7 +112,11 @@ export function activityToThreadMessages(
             : { type: "text" as const, text: `📎 ${att.name ?? att.kind} (${att.mimeType})` },
         ),
       ];
-      pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }]);
+      pushUser(
+        row,
+        parts.length > 0 ? parts : [{ type: "text", text: "" }],
+        withCustom("originPlugin", row.originPlugin),
+      );
       continue;
     }
     // Structured payloads ride on metadata so the user card renders without parsing text.
@@ -128,7 +149,7 @@ export function activityToThreadMessages(
       currentAssistant.appendText(row.text);
     }
   }
-  flushAssistant();
+  flushAssistant(visiblyBusy);
 
   const last = messages[messages.length - 1];
   if (visiblyBusy && last?.role === "assistant") {
@@ -200,8 +221,9 @@ class AssistantBuilder {
     part.isError = isError || undefined;
   }
 
-  build(todosEnabled: boolean, profile: AgentProfile = DEFAULT_AGENT_PROFILE): ThreadMessageLike {
-    const grouped = collapseToolRuns(collapseSubagents(this.parts, profile), todosEnabled);
+  /** `tail` marks the thread's last message while the agent is busy, whose trailing run may still grow. */
+  build(todosEnabled: boolean, profile: AgentProfile = DEFAULT_AGENT_PROFILE, tail = false): ThreadMessageLike {
+    const grouped = collapseToolRuns(collapseSubagents(this.parts, profile), todosEnabled, tail);
     return {
       id: this.id,
       role: "assistant",
@@ -273,28 +295,40 @@ function collapseSubagents(parts: DraftPart[], profile: AgentProfile): DraftPart
   return out;
 }
 
-/** Fold runs of 3+ consecutive tool calls between text into one group. Group ids
- *  anchor on the first child so a growing run keeps its card and expand state. */
-function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean): DraftPart[] {
+/** Fold runs of 3+ consecutive tool calls between text into groups, splitting
+ *  generic runs into chunks of at most TOOL_GROUP_MAX_RUN. Group ids anchor on
+ *  each chunk's first child so a growing run keeps its cards and expand state.
+ *  With `tail`, the trailing run stays flat until later content or the end of
+ *  the turn closes it, so cards the reader has open do not fold away mid-run. */
+function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean, tail: boolean): DraftPart[] {
   const out: DraftPart[] = [];
   let run: ToolPart[] = [];
-  const group = (toolName: string, prefix: string) =>
+  const group = (toolName: string, prefix: string, children: ToolPart[]) =>
     out.push({
       type: "tool-call",
-      toolCallId: `${prefix}-${run[0]!.toolCallId}`,
+      toolCallId: `${prefix}-${children[0]!.toolCallId}`,
       toolName,
-      argsText: JSON.stringify({ children: run.map(childPayload) }),
+      argsText: JSON.stringify({ children: children.map(childPayload) }),
     });
-  const flushRun = () => {
+  const flushRun = (closed: boolean) => {
+    if (!closed) {
+      out.push(...run);
+      run = [];
+      return;
+    }
     const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled);
     if (run.length >= TOOL_GROUP_MIN_RUN && run.every(isTodo)) {
-      group(TODO_GROUP_NAME, "todogroup");
+      group(TODO_GROUP_NAME, "todogroup", run);
     } else if (
       run.length >= TOOL_GROUP_MIN_RUN &&
       // A todo update among real work, or a subagent card, stays inline.
       !run.some((p) => isTodo(p) || p.toolName === SUBAGENT_TASK_NAME)
     ) {
-      group(TOOL_GROUP_NAME, "group");
+      for (let i = 0; i < run.length; i += TOOL_GROUP_MAX_RUN) {
+        const chunk = run.slice(i, i + TOOL_GROUP_MAX_RUN);
+        if (chunk.length >= TOOL_GROUP_MIN_RUN) group(TOOL_GROUP_NAME, "group", chunk);
+        else out.push(...chunk);
+      }
     } else {
       out.push(...run);
     }
@@ -304,10 +338,10 @@ function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean): DraftPart[
     if (part.type === "tool-call") {
       run.push(part);
     } else {
-      flushRun();
+      flushRun(true);
       out.push(part);
     }
   }
-  flushRun();
+  flushRun(!tail);
   return out;
 }

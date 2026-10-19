@@ -10,12 +10,14 @@ pub(crate) mod assets;
 pub(crate) mod attach_project;
 pub mod auth;
 pub mod callback;
+pub(crate) mod create_progress;
 pub(crate) mod disk_watch;
 pub(crate) mod idle_reap;
 pub(crate) mod ip_discovery;
 pub mod live_ws;
 pub mod login;
 mod pane;
+pub mod plugin_status;
 pub mod push;
 pub mod push_send;
 pub mod rate_limit;
@@ -31,9 +33,10 @@ pub(crate) mod startup_recovery;
 pub(crate) mod state;
 pub(crate) mod status_poll;
 pub(crate) mod structured_repair;
+mod systemd_reconcile;
 #[cfg(test)]
 mod test_helpers;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_support;
 pub(crate) mod token;

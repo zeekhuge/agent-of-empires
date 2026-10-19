@@ -139,6 +139,7 @@ impl SessionResponse {
                     .unwrap_or(inst.tool.as_str());
                 (!resolved.is_empty()).then(|| resolved.to_string())
             },
+            acp_provider: inst.agent_provider.clone(),
             // The create-time guard calls the same classifier, so the web
             // "Fork" affordance and server-side acceptance cannot drift.
             acp_can_fork: agent_is_structured_fork_capable(&inst.tool, inst.agent_name.as_deref()),
@@ -363,11 +364,18 @@ impl ProjectRegistryCache {
             .map(|(_, p)| p)
     }
 
+    /// Scratch sessions have no stable path to key a registry entry on, so their override lives
+    /// on `session_cfg` (already resolved by the caller) instead of the project registry.
     pub(super) fn smart_rename_override(
         &mut self,
         profile: &str,
+        scratch: bool,
         project_path: &str,
+        session_cfg: &crate::session::config::SessionConfig,
     ) -> Option<bool> {
+        if scratch {
+            return session_cfg.scratch_smart_rename.as_override();
+        }
         self.find(profile, project_path)
             .and_then(|p| p.overrides.smart_rename)
     }

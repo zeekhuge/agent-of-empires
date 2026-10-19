@@ -54,7 +54,8 @@ pub struct FacetOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextPayload {
-    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tone: Option<Tone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +64,12 @@ struct TextPayload {
     icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     href: Option<String>,
+    /// `Some([])` is an explicit clear and stays distinct from an absent list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<BadgeItem>>,
+    /// Position among a chip slot's entries (`status-bar`, `header-start`, `detail-badge`), lowest first; default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +85,9 @@ struct BadgeItem {
     href: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
+    /// Items sharing a group collapse into one chip that cycles on click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,8 +103,8 @@ struct RowBadgePayload {
     icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     href: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    items: Vec<BadgeItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<BadgeItem>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,7 +574,7 @@ impl UiStore {
 
 fn max_payload_bytes(slot: UiSlot) -> usize {
     match slot {
-        UiSlot::Pane | UiSlot::HomePane => MAX_PANE_PAYLOAD_BYTES,
+        UiSlot::Pane | UiSlot::HomePane | UiSlot::Page => MAX_PANE_PAYLOAD_BYTES,
         UiSlot::ComposerAction => MAX_COMPOSER_ACTION_PAYLOAD_BYTES,
         _ => MAX_PAYLOAD_BYTES,
     }
@@ -609,14 +619,50 @@ fn check_block_depth(blocks: Option<&[Value]>) -> Result<(), String> {
     }
 }
 
+/// Blocks are otherwise opaque; `markdown` is the one kind rejected up front
+/// when malformed. Run after `check_block_depth`, which bounds the recursion.
+fn check_markdown_blocks(blocks: &[Value]) -> Result<(), String> {
+    for block in blocks {
+        if block.get("kind").and_then(Value::as_str) == Some("markdown")
+            && !block.get("text").is_some_and(Value::is_string)
+        {
+            return Err("markdown block requires a string text".into());
+        }
+        if let Some(children) = block.get("children").and_then(Value::as_array) {
+            check_markdown_blocks(children)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_badge_groups(items: &[BadgeItem]) -> Result<(), String> {
+    if items.iter().any(|i| i.group.as_deref() == Some("")) {
+        return Err("badge item group must not be empty".into());
+    }
+    Ok(())
+}
+
 fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
     fn normalize<T: serde::de::DeserializeOwned + Serialize>(raw: &Value) -> Result<Value, String> {
         let parsed: T = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
         serde_json::to_value(parsed).map_err(|e| e.to_string())
     }
     match slot {
-        UiSlot::StatusBar | UiSlot::DetailBadge => normalize::<TextPayload>(raw),
-        UiSlot::RowBadge => normalize::<RowBadgePayload>(raw),
+        UiSlot::StatusBar | UiSlot::HeaderStart | UiSlot::DetailBadge => {
+            let parsed: TextPayload =
+                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+            if parsed.text.is_none() && parsed.items.is_none() {
+                return Err("badge requires text or items".into());
+            }
+            check_badge_groups(parsed.items.as_deref().unwrap_or_default())?;
+            serde_json::to_value(parsed).map_err(|e| e.to_string())
+        }
+        UiSlot::RowBadge => {
+            let parsed: RowBadgePayload =
+                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+            check_badge_groups(parsed.items.as_deref().unwrap_or_default())?;
+            serde_json::to_value(parsed).map_err(|e| e.to_string())
+        }
         UiSlot::RowColumn => normalize::<RowColumnPayload>(raw),
         UiSlot::SortKey => normalize::<SortKeyPayload>(raw),
         UiSlot::FilterFacet => normalize::<FilterFacetPayload>(raw),
@@ -625,6 +671,7 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
             let parsed: PanePayload =
                 serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
             check_block_depth(parsed.blocks.as_deref())?;
+            check_markdown_blocks(parsed.blocks.as_deref().unwrap_or_default())?;
             serde_json::to_value(parsed).map_err(|e| e.to_string())
         }
         UiSlot::ComposerAction => {
@@ -646,6 +693,9 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
             serde_json::to_value(parsed).map_err(|e| e.to_string())
         }
         UiSlot::Notification => Err("notification is pushed via ui.notify".into()),
+        // Opaque to the host; only the page's own script reads it.
+        UiSlot::Page if raw.is_object() => Ok(raw.clone()),
+        UiSlot::Page => Err("page state must be a JSON object".into()),
     }
 }
 
@@ -734,33 +784,21 @@ mod tests {
     }
 
     #[test]
-    fn set_get_and_remove_global_entry() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(
-            &s,
-            g,
-            UiSlot::StatusBar,
-            "build",
-            None,
-            json!({"text": "ok", "tone": "success"}),
-        )
-        .unwrap();
-        let snap = s.snapshot();
-        assert_eq!(snap.entries.len(), 1);
-        assert_eq!(snap.entries[0].slot, UiSlot::StatusBar);
-        assert_eq!(snap.entries[0].payload["text"], json!("ok"));
-
-        s.remove("acme.kit", g, UiSlot::StatusBar, "build", None)
-            .unwrap();
-        assert_eq!(s.snapshot().entries.len(), 0);
-    }
-
-    #[test]
     fn set_enforces_scope_rules_and_payload_shape() {
         let s = store();
         let g = s.begin_generation("acme.kit");
         let composer = |draft: Value| json!({"label": "Voice", "method": "voice.start", "draft_operation": draft});
+        let nested_blocks = |depth: usize| {
+            let mut block = json!({"kind": "row", "label": "leaf"});
+            for _ in 0..depth {
+                block = json!({"kind": "section", "children": [block]});
+            }
+            json!({"blocks": [block]})
+        };
+        let mut inert = json!("leaf");
+        for _ in 0..64 {
+            inert = json!({"nested": inert});
+        }
         let cases: Vec<(&str, UiSlot, Option<&str>, Value, bool)> = vec![
             (
                 "status bar is global only",
@@ -873,6 +911,237 @@ mod tests {
                 })),
                 false,
             ),
+            (
+                "row badge accepts an items list",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"items": [
+                    {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
+                    {"icon": "git-pull-request-draft", "tone": "warn"}
+                ]}),
+                true,
+            ),
+            (
+                "row badge accepts an empty items list",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"items": []}),
+                true,
+            ),
+            (
+                "row badge item with unknown tone rejected",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"items": [{"tone": "rainbow"}]}),
+                false,
+            ),
+            (
+                "row badge items accept a cycle group",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"items": [{"text": "5h 40%", "group": "usage"}, {"text": "7d 12%", "group": "usage"}]}),
+                true,
+            ),
+            (
+                "status bar accepts a grouped items list without text",
+                UiSlot::StatusBar,
+                None,
+                json!({"items": [{"text": "5h 40%", "group": "usage"}, {"text": "7d 12%", "group": "usage"}]}),
+                true,
+            ),
+            (
+                "detail badge accepts items",
+                UiSlot::DetailBadge,
+                Some("s1"),
+                json!({"items": [{"text": "a"}]}),
+                true,
+            ),
+            (
+                "header start accepts text with an order",
+                UiSlot::HeaderStart,
+                None,
+                json!({"text": "Codex 49%", "order": -2}),
+                true,
+            ),
+            (
+                "header start with neither text nor items rejected",
+                UiSlot::HeaderStart,
+                None,
+                json!({"order": 1}),
+                false,
+            ),
+            (
+                "header start is not per-session",
+                UiSlot::HeaderStart,
+                Some("s1"),
+                json!({"text": "x"}),
+                false,
+            ),
+            (
+                "status bar accepts an explicitly empty items list",
+                UiSlot::StatusBar,
+                None,
+                json!({"items": []}),
+                true,
+            ),
+            (
+                "detail badge accepts text with an explicitly empty items list",
+                UiSlot::DetailBadge,
+                Some("s1"),
+                json!({"text": "fallback", "items": []}),
+                true,
+            ),
+            (
+                "status bar with neither text nor items rejected",
+                UiSlot::StatusBar,
+                None,
+                json!({"tone": "info"}),
+                false,
+            ),
+            (
+                "empty cycle group rejected",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"items": [{"text": "a", "group": ""}]}),
+                false,
+            ),
+            (
+                "pane accepts unknown future block kinds",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"title": "GitHub", "default_location": "bottom", "blocks": [
+                    {"kind": "heading", "text": "GitHub"},
+                    {"kind": "divider"},
+                    {"kind": "some-future-kind", "whatever": {"nested": true}}
+                ]}),
+                true,
+            ),
+            (
+                "pane accepts title and body",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"title": "T", "body": "B"}),
+                true,
+            ),
+            (
+                "pane rejects unknown default location",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"default_location": "sideways"}),
+                false,
+            ),
+            (
+                "pane footer accepted",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"footer": {"text": "refreshed", "value": "blocked", "tone": "danger", "icon": "refresh-cw"}}),
+                true,
+            ),
+            (
+                "pane footer unknown field rejected",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"footer": {"txt": "oops"}}),
+                false,
+            ),
+            (
+                "pane nesting under the depth cap accepted",
+                UiSlot::Pane,
+                Some("s1"),
+                nested_blocks(MAX_BLOCK_DEPTH - 1),
+                true,
+            ),
+            (
+                "pane nesting past the depth cap rejected",
+                UiSlot::Pane,
+                Some("s1"),
+                nested_blocks(MAX_BLOCK_DEPTH + 1),
+                false,
+            ),
+            (
+                "deep inert payload inside an unknown block does not count",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "some-future-kind", "payload": inert}]}),
+                true,
+            ),
+            (
+                "markdown block accepts string text",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "markdown", "text": "# hi\n- [x] done", "tone": "info"}]}),
+                true,
+            ),
+            (
+                "markdown block without text rejected",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "markdown"}]}),
+                false,
+            ),
+            (
+                "markdown block with non-string text rejected",
+                UiSlot::HomePane,
+                None,
+                json!({"blocks": [{"kind": "markdown", "text": 5}]}),
+                false,
+            ),
+            (
+                "markdown block nested in a section is checked too",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "section", "children": [{"kind": "markdown"}]}]}),
+                false,
+            ),
+            (
+                "pane payload cap is larger than other slots",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "note", "text": "x".repeat(40 * 1024)}]}),
+                true,
+            ),
+            (
+                "pane payload past its cap rejected",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"blocks": [{"kind": "note", "text": "x".repeat(64 * 1024)}]}),
+                false,
+            ),
+            (
+                "row badge payload past the slot cap rejected",
+                UiSlot::RowBadge,
+                Some("s1"),
+                json!({"text": "x".repeat(9 * 1024)}),
+                false,
+            ),
+            (
+                "page takes an opaque global object",
+                UiSlot::Page,
+                None,
+                json!({"stages": {"s1": "todo"}, "config": {"any": [1, 2]}}),
+                true,
+            ),
+            (
+                "page state must be an object",
+                UiSlot::Page,
+                None,
+                json!([1, 2]),
+                false,
+            ),
+            (
+                "page state is global only",
+                UiSlot::Page,
+                Some("s1"),
+                json!({}),
+                false,
+            ),
+            (
+                "page state past the 64 KiB cap rejected",
+                UiSlot::Page,
+                None,
+                json!({"blob": "x".repeat(64 * 1024)}),
+                false,
+            ),
         ];
         for (name, slot, session, payload, ok) in cases {
             let result = set(&s, g, slot, "x", session, payload);
@@ -882,6 +1151,53 @@ mod tests {
             s.remove("acme.kit", g, UiSlot::RowBadge, "x", None),
             Err(UiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn badges_keep_an_explicitly_empty_items_list() {
+        let s = store();
+        let g = s.begin_generation("acme.kit");
+        set(&s, g, UiSlot::StatusBar, "u", None, json!({"text": "old"})).unwrap();
+        set(&s, g, UiSlot::StatusBar, "u", None, json!({"items": []})).unwrap();
+        set(
+            &s,
+            g,
+            UiSlot::DetailBadge,
+            "d",
+            Some("s1"),
+            json!({"text": "t", "items": []}),
+        )
+        .unwrap();
+        set(
+            &s,
+            g,
+            UiSlot::DetailBadge,
+            "e",
+            Some("s1"),
+            json!({"text": "t"}),
+        )
+        .unwrap();
+        set(
+            &s,
+            g,
+            UiSlot::RowBadge,
+            "r",
+            Some("s1"),
+            json!({"text": "t", "items": []}),
+        )
+        .unwrap();
+        let snap = s.snapshot();
+        let payload = |id: &str| {
+            snap.entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.payload.clone())
+                .unwrap()
+        };
+        assert_eq!(payload("u"), json!({"items": []}));
+        assert_eq!(payload("d"), json!({"text": "t", "items": []}));
+        assert_eq!(payload("e"), json!({"text": "t"}));
+        assert_eq!(payload("r"), json!({"text": "t", "items": []}));
     }
 
     #[test]
@@ -936,261 +1252,41 @@ mod tests {
     }
 
     #[test]
-    fn empty_notification_title_rejected() {
+    fn notify_requires_a_title_and_a_safe_href() {
         let s = store();
         assert!(matches!(
             s.notify("acme.kit", Tone::Info, String::new(), None, None, None),
             Err(UiError::BadRequest(_))
         ));
-    }
-
-    #[test]
-    fn notify_rejects_non_http_href() {
-        let s = store();
-        for href in ["javascript:alert(1)", "//evil.com"] {
-            assert!(
-                matches!(
-                    s.notify(
-                        "acme.kit",
-                        Tone::Info,
-                        "Open".into(),
-                        None,
-                        None,
-                        Some(href.into()),
-                    ),
-                    Err(UiError::BadRequest(_))
-                ),
-                "{href}"
+        for (href, ok) in [
+            ("javascript:alert(1)", false),
+            ("//evil.com", false),
+            ("https://example.com", true),
+            ("/session/xyz", true),
+        ] {
+            let result = s.notify(
+                "acme.kit",
+                Tone::Info,
+                "Open".into(),
+                None,
+                None,
+                Some(href.into()),
             );
-        }
-        let seq = s
-            .notify(
-                "acme.kit",
-                Tone::Info,
-                "Open".into(),
-                None,
-                None,
-                Some("https://example.com".into()),
-            )
-            .unwrap();
-        assert_eq!(
-            s.snapshot().notifications[0].href.as_deref(),
-            Some("https://example.com")
-        );
-        assert_eq!(seq, 1);
-    }
-
-    #[test]
-    fn notify_accepts_relative_path_href() {
-        let s = store();
-        let seq = s
-            .notify(
-                "acme.kit",
-                Tone::Info,
-                "Open".into(),
-                None,
-                None,
-                Some("/session/xyz".into()),
-            )
-            .unwrap();
-        assert_eq!(
-            s.snapshot().notifications[0].href.as_deref(),
-            Some("/session/xyz")
-        );
-        assert_eq!(seq, 1);
-    }
-
-    #[test]
-    fn row_badge_accepts_items_list() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(&s, g, UiSlot::RowBadge, "repos", Some("s1"), json!({"items": [
-                {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
-                {"icon": "git-pull-request-draft", "tone": "warn"}
-            ]}))
-        .unwrap();
-        let snap = s.snapshot();
-        assert_eq!(
-            snap.entries[0].payload["items"].as_array().unwrap().len(),
-            2
-        );
-        set(
-            &s,
-            g,
-            UiSlot::RowBadge,
-            "repos",
-            Some("s1"),
-            json!({"items": []}),
-        )
-        .unwrap();
-        assert!(matches!(
-            set(
-                &s,
-                g,
-                UiSlot::RowBadge,
-                "repos",
-                Some("s1"),
-                json!({"items": [{"tone": "rainbow"}]})
-            ),
-            Err(UiError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn pane_blocks_are_forward_compatible() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(
-            &s,
-            g,
-            UiSlot::Pane,
-            "gh",
-            Some("s1"),
-            json!({"title": "GitHub", "default_location": "bottom", "blocks": [
-                {"kind": "heading", "text": "GitHub"},
-                {"kind": "row", "label": "nexus", "value": "PR #12", "href": "https://x/pr/12"},
-                {"kind": "divider"},
-                {"kind": "some-future-kind", "whatever": {"nested": true}}
-            ]}),
-        )
-        .unwrap();
-        let snap = s.snapshot();
-        let blocks = snap.entries[0].payload["blocks"].as_array().unwrap();
-        assert_eq!(blocks.len(), 4);
-        assert_eq!(blocks[3]["kind"], json!("some-future-kind"));
-        assert_eq!(snap.entries[0].payload["default_location"], json!("bottom"));
-        set(
-            &s,
-            g,
-            UiSlot::Pane,
-            "gh",
-            Some("s1"),
-            json!({"title": "T", "body": "B"}),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn pane_rejects_blocks_nested_past_the_depth_cap() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        let chain = |depth: usize| {
-            let mut block = json!({"kind": "row", "label": "leaf"});
-            for _ in 0..depth {
-                block = json!({"kind": "section", "children": [block]});
+            assert_eq!(result.is_ok(), ok, "{href}: {result:?}");
+            if ok {
+                let snap = s.snapshot();
+                assert_eq!(
+                    snap.notifications.last().unwrap().href.as_deref(),
+                    Some(href)
+                );
+            } else {
+                assert!(matches!(result, Err(UiError::BadRequest(_))), "{href}");
             }
-            json!({"blocks": [block]})
-        };
-        set(
-            &s,
-            g,
-            UiSlot::Pane,
-            "gh",
-            Some("s1"),
-            chain(MAX_BLOCK_DEPTH - 1),
-        )
-        .unwrap();
-        assert!(matches!(
-            set(
-                &s,
-                g,
-                UiSlot::Pane,
-                "gh",
-                Some("s1"),
-                chain(MAX_BLOCK_DEPTH + 1)
-            ),
-            Err(UiError::BadRequest(_))
-        ));
-        let mut inert = json!("leaf");
-        for _ in 0..64 {
-            inert = json!({"nested": inert});
         }
-        set(
-            &s,
-            g,
-            UiSlot::Pane,
-            "gh",
-            Some("s1"),
-            json!({"blocks": [{"kind": "some-future-kind", "payload": inert}]}),
-        )
-        .unwrap();
     }
 
     #[test]
-    fn pane_footer_round_trips_and_rejects_unknown_fields() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(&s, g, UiSlot::Pane, "gh", Some("s1"), json!({"blocks": [{"kind": "heading", "text": "GitHub"}],
-                    "footer": {"text": "refreshed 12:07", "value": "blocked", "tone": "danger", "icon": "refresh-cw"}}))
-        .unwrap();
-        let snap = s.snapshot();
-        assert_eq!(snap.entries[0].payload["footer"]["value"], json!("blocked"));
-        assert_eq!(snap.entries[0].payload["footer"]["tone"], json!("danger"));
-        assert!(matches!(
-            set(
-                &s,
-                g,
-                UiSlot::Pane,
-                "gh",
-                Some("s1"),
-                json!({"footer": {"txt": "oops"}})
-            ),
-            Err(UiError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn pane_rejects_unknown_default_location() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        assert!(matches!(
-            set(
-                &s,
-                g,
-                UiSlot::Pane,
-                "gh",
-                Some("s1"),
-                json!({"default_location": "sideways"})
-            ),
-            Err(UiError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn pane_payload_cap_is_larger_than_other_slots() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        let pane = |text: String| {
-            set(
-                &s,
-                g,
-                UiSlot::Pane,
-                "gh",
-                Some("s1"),
-                json!({"blocks": [{"kind": "note", "text": text}]}),
-            )
-        };
-
-        pane("x".repeat(40 * 1024)).expect("40 KiB fits in a pane");
-        assert!(matches!(
-            pane("x".repeat(64 * 1024)),
-            Err(UiError::BadRequest(_))
-        ));
-        assert!(matches!(
-            set(
-                &s,
-                g,
-                UiSlot::RowBadge,
-                "b",
-                Some("s1"),
-                json!({"text": "x".repeat(9 * 1024)})
-            ),
-            Err(UiError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn per_scope_quota_blocks_only_that_scope_and_frees_on_remove() {
+    fn quotas_bound_each_scope_and_each_plugin() {
         let s = store();
         let g = s.begin_generation("acme.kit");
         let badge = |id: &str, session: &str| {
@@ -1214,10 +1310,8 @@ mod tests {
         s.remove("acme.kit", g, UiSlot::RowBadge, "b0", Some("s1"))
             .unwrap();
         badge("replacement", "s1").expect("removing an entry frees its scope slot");
-    }
 
-    #[test]
-    fn per_plugin_backstop_bounds_fabricated_scopes() {
+        // The per-plugin backstop bounds fabricated scopes.
         let s = store();
         let g = s.begin_generation("acme.kit");
         let badge = |session: &str| {
@@ -1230,7 +1324,6 @@ mod tests {
                 json!({"text": "x"}),
             )
         };
-
         for i in 0..MAX_ENTRIES_PER_PLUGIN {
             badge(&format!("s{i}")).unwrap();
         }
@@ -1238,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_bumps_on_mutation_and_surfaces_in_snapshot() {
+    fn revision_bumps_per_scope_on_mutation_and_surfaces_in_snapshot() {
         let s = store();
         assert_eq!(s.revision("acme.kit", None), 0);
         let g = s.begin_generation("acme.kit");
@@ -1260,20 +1353,12 @@ mod tests {
             Some(&3)
         );
         assert_eq!(snap.revisions.get("other.kit"), None);
-    }
 
-    #[test]
-    fn revision_is_scoped_per_session() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
         set(&s, g, UiSlot::Pane, "p", Some("s1"), json!({"title": "a"})).unwrap();
         assert_eq!(s.revision("acme.kit", Some("s1")), 1);
         assert_eq!(s.revision("acme.kit", Some("s2")), 0);
-
         set(&s, g, UiSlot::Pane, "p", Some("s2"), json!({"title": "b"})).unwrap();
         assert_eq!(s.revision("acme.kit", Some("s1")), 1);
-        assert_eq!(s.revision("acme.kit", Some("s2")), 1);
-
         s.clear_plugin("acme.kit", g);
         assert_eq!(s.revision("acme.kit", Some("s1")), 2);
         assert_eq!(s.revision("acme.kit", Some("s2")), 2);

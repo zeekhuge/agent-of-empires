@@ -16,7 +16,9 @@ use std::io::Stdout;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -24,8 +26,8 @@ use tokio::time::Instant;
 
 use self::input::{Focus, InputContext, Intent};
 use self::state::{
-    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, StructuredViewState, ToastBanner,
-    ToastKind,
+    ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, StructuredViewState,
+    ToastBanner, ToastKind,
 };
 use crate::acp::client::{
     require_daemon, ws_connect_with, DaemonEndpoint, HttpClient, HttpError, ManagerError,
@@ -224,6 +226,7 @@ struct ViewSetup {
 pub(crate) struct ViewSideInfo {
     session: Result<crate::acp::session_paths::SessionViewInfo, String>,
     compaction_reminder: Option<u8>,
+    notice_policy: crate::session::config::NoticePolicy,
     /// Initial daemon-owned prompt-queue snapshot, so the queue strip and
     /// ArrowUp recall reflect prompts queued elsewhere. Empty on a fetch error.
     queued: Vec<QueuedPromptEntry>,
@@ -264,6 +267,13 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     None
                 }
             };
+            let notice_policy = match http.notice_policy().await {
+                Ok(policy) => policy,
+                Err(e) => {
+                    tracing::warn!(target: "acp.tui", "notice policy fetch failed; notices stay until dismissed: {e}");
+                    Default::default()
+                }
+            };
             let queued = match http.queue_list(&session_id).await {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -275,6 +285,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                 .send(ViewSideInfo {
                     session,
                     compaction_reminder,
+                    notice_policy,
                     queued,
                 })
                 .await;
@@ -410,6 +421,14 @@ pub async fn run_for_endpoint(
                     crate::tui::app::e2e_render_ack(false)?;
                     continue;
                 }
+                if let CrosstermEvent::Mouse(m) = &evt {
+                    if m.kind == MouseEventKind::Moved {
+                        if handle_hover(&mut state, m.column, m.row) {
+                            redraw(terminal, theme, &mut state)?;
+                        }
+                        continue;
+                    }
+                }
                 let should_exit = handle_terminal_event(&mut state, evt, &mut toast_deadline).await?;
                 if should_exit {
                     return Ok(());
@@ -470,6 +489,7 @@ fn apply_session_info(
 /// full-screen loop and the embedded preview.
 pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInfo) {
     state.compaction_reminder_percent = side.compaction_reminder;
+    state.notice_policy = side.notice_policy;
     state.set_queue_snapshot(side.queued);
     match side.session {
         Ok(info) => apply_session_info(state, info),
@@ -501,6 +521,7 @@ async fn apply_ws_message(
                 .transcript
                 .apply_reduced_state(seq, *reduced, &unchanged);
             state.reconcile_selection();
+            state.prune_dismissed_notices();
             auto_present_elicitation(state, toast_deadline);
             state.reconcile_slash_selection();
             let now_active = state.transcript.turn_active;
@@ -640,6 +661,7 @@ async fn handle_terminal_event(
                     Some(ChoicePurpose::OpenLink)
                 ),
                 has_modes: !state.transcript.available_modes.is_empty(),
+                has_notices: state.visible_notices().next().is_some(),
                 // Esc-to-cancel and other action gates read this: it must
                 // track only the main turn, not a display-only background
                 // sub-agent signal (see `AcpTranscript.background_agent_active`),
@@ -678,9 +700,12 @@ async fn handle_terminal_event(
             ensure_files_loaded(state, toast_deadline).await;
             return Ok(false);
         }
-        CrosstermEvent::Mouse(mouse) => {
-            input::dispatch_mouse(&mouse, state.focus, state.layout.as_ref())
-        }
+        CrosstermEvent::Mouse(mouse) => input::dispatch_mouse(
+            &mouse,
+            state.focus,
+            state.layout.as_ref(),
+            &state.mouse_targets.borrow(),
+        ),
         // Resize needs no bookkeeping: the next frame recomputes the layout.
         _ => return Ok(false),
     };
@@ -731,6 +756,11 @@ async fn handle_terminal_event(
             state.accept_selected_slash();
             Ok(false)
         }
+        Intent::SlashPick(idx) => {
+            state.slash_selected = idx;
+            state.accept_selected_slash();
+            Ok(false)
+        }
         Intent::SlashDismiss => {
             state.dismiss_slash();
             Ok(false)
@@ -740,6 +770,13 @@ async fn handle_terminal_event(
             Ok(false)
         }
         Intent::MentionAccept => {
+            accept_mention(state);
+            Ok(false)
+        }
+        Intent::MentionPick(idx) => {
+            if let Some(session) = state.mention.as_mut() {
+                session.selected = idx;
+            }
             accept_mention(state);
             Ok(false)
         }
@@ -791,6 +828,13 @@ async fn handle_terminal_event(
                 return Ok(false);
             }
             send_prompt_now(state, toast_deadline, &text).await;
+            Ok(false)
+        }
+        Intent::DismissNotice(id) => {
+            let id = id.or_else(|| state.visible_notices().next().map(|n| n.id.clone()));
+            if let Some(id) = id {
+                state.dismissed_notices.insert(id);
+            }
             Ok(false)
         }
         Intent::ClearQueue => {
@@ -984,6 +1028,39 @@ async fn handle_terminal_event(
             Ok(false)
         }
     }
+}
+
+/// Track the pointer over the last frame's mouse targets: a picker row takes
+/// the highlight, as the arrow keys would, while a button only gets painted.
+/// Returns whether anything visible changed, so callers redraw only then.
+pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) -> bool {
+    let pos = ratatui::layout::Position::new(col, row);
+    let (picker_row, buttons) = {
+        let targets = state.mouse_targets.borrow();
+        // The picker covers any button drawn under it.
+        let buttons: Vec<_> = if input::over_picker(&targets, pos) {
+            Vec::new()
+        } else {
+            targets.buttons.iter().map(|(rect, _)| *rect).collect()
+        };
+        (input::picker_row_at(&targets, pos), buttons)
+    };
+    let mut changed = state.hover.update(col, row, &buttons);
+    let hovered = picker_row.map(|(_, idx)| idx);
+    changed |= match picker_row.map(|(kind, _)| kind) {
+        Some(PickerKind::Choice) => state
+            .choice
+            .as_mut()
+            .is_some_and(|picker| crate::tui::dialogs::hover_select(&mut picker.selected, hovered)),
+        Some(PickerKind::Slash) => {
+            crate::tui::dialogs::hover_select(&mut state.slash_selected, hovered)
+        }
+        Some(PickerKind::Mention) => state.mention.as_mut().is_some_and(|session| {
+            crate::tui::dialogs::hover_select(&mut session.selected, hovered)
+        }),
+        None => false,
+    };
+    changed
 }
 
 /// Async pull from the structured view WebSocket. `None` when no ws handle is
@@ -1856,6 +1933,8 @@ mod tests {
         assert_eq!(state.pane_scroll, u16::MAX);
         apply_pane_scroll(&mut state, i32::MIN);
         assert_eq!(state.pane_scroll, 0, "g jumps to the top");
+        apply_pane_scroll(&mut state, -5);
+        assert_eq!(state.pane_scroll, 0, "saturates at the top");
     }
 
     #[test]
@@ -1874,38 +1953,27 @@ mod tests {
     }
 
     #[test]
-    fn pane_scroll_up_at_the_top_saturates() {
-        let mut state = test_state();
-        state.last_pane_scroll_max.set(30);
-        apply_pane_scroll(&mut state, -5);
-        assert_eq!(state.pane_scroll, 0);
-    }
-
-    #[test]
     fn paste_inserts_at_caret_and_focuses_composer() {
-        let mut state = test_state();
-        state.focus = Focus::Transcript;
-        paste_into_composer(&mut state, "hello world");
-        assert_eq!(composer_text(&state), "hello world");
-        assert_eq!(state.focus, Focus::Composer);
-    }
-
-    #[test]
-    fn paste_normalizes_crlf_and_cr_to_newlines() {
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        paste_into_composer(&mut state, "one\r\ntwo\rthree");
-        assert_eq!(composer_text(&state), "one\ntwo\nthree");
-        assert_eq!(state.composer.lines().len(), 3);
-    }
-
-    #[test]
-    fn paste_appends_to_existing_draft() {
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        state.composer.insert_str("fix this: ");
-        paste_into_composer(&mut state, "Error: thing broke");
-        assert_eq!(composer_text(&state), "fix this: Error: thing broke");
+        // (draft, pasted, composer text after, mention picker opens)
+        for (draft, pasted, want, mention) in [
+            ("", "hello world", "hello world", false),
+            ("", "one\r\ntwo\rthree", "one\ntwo\nthree", false),
+            (
+                "fix this: ",
+                "Error: thing broke",
+                "fix this: Error: thing broke",
+                false,
+            ),
+            ("", "look at @src", "look at @src", true),
+        ] {
+            let mut state = test_state();
+            state.focus = Focus::Transcript;
+            state.composer.insert_str(draft);
+            paste_into_composer(&mut state, pasted);
+            assert_eq!(composer_text(&state), want);
+            assert_eq!(state.focus, Focus::Composer);
+            assert_eq!(state.mention.is_some(), mention, "{pasted:?}");
+        }
     }
 
     #[test]
@@ -2022,17 +2090,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paste_opens_mention_picker_when_text_ends_in_at_token() {
-        let mut state = test_state();
-        state.focus = Focus::Composer;
-        paste_into_composer(&mut state, "look at @src");
-        assert!(
-            state.mention.is_some(),
-            "pasted trailing @-token should open the mention picker"
-        );
-    }
-
     fn mode(id: &str, name: &str) -> crate::acp::state::ModeInfo {
         crate::acp::state::ModeInfo {
             id: id.into(),
@@ -2051,13 +2108,10 @@ mod tests {
         assert_eq!(picker.selected, 1, "current mode preselected");
         assert_eq!(picker.options[1].0, "plan");
         assert!(matches!(picker.purpose, ChoicePurpose::Mode));
-    }
 
-    #[test]
-    fn mode_picker_noops_without_advertised_modes() {
         let mut state = test_state();
         open_mode_picker(&mut state);
-        assert!(state.choice.is_none());
+        assert!(state.choice.is_none(), "no advertised modes: no-op");
     }
 
     fn select_question(
@@ -2132,6 +2186,7 @@ mod tests {
                 select_question("question_0", "Proceed?", true, &["Yes", "No"]),
                 // The AskUserQuestion optional custom-answer box is skipped.
                 free_text_question("question_0_custom", false),
+                select_question("question_1", "Second?", true, &["C", "D"]),
             ],
         ));
         start_elicitation_answer(&mut state, &mut deadline);
@@ -2147,7 +2202,9 @@ mod tests {
             } => {
                 assert_eq!(nonce, &expected_nonce);
                 assert_eq!(field_key, "question_0");
-                assert!(remaining.is_empty());
+                // Later questions are asked in sequence.
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining[0].field_key, "question_1");
                 assert!(answers.is_empty());
             }
             ChoicePurpose::Mode | ChoicePurpose::OpenLink | ChoicePurpose::Approval { .. } => {
@@ -2194,28 +2251,140 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multi_question_form_asks_questions_in_sequence() {
-        let mut state = test_state();
-        let mut deadline = None;
-        state.transcript.pending_elicitations.push(pending(
-            &test_nonce(),
-            vec![
-                select_question("question_0", "First?", true, &["A", "B"]),
-                select_question("question_1", "Second?", true, &["C", "D"]),
-            ],
-        ));
-        start_elicitation_answer(&mut state, &mut deadline);
-        let picker = state.choice.as_ref().expect("picker open");
-        assert!(picker.title.contains("First?"));
-        match &picker.purpose {
-            ChoicePurpose::Elicitation { remaining, .. } => {
-                assert_eq!(remaining.len(), 1);
-                assert_eq!(remaining[0].field_key, "question_1");
-            }
-            ChoicePurpose::Mode | ChoicePurpose::OpenLink | ChoicePurpose::Approval { .. } => {
-                panic!("expected elicitation purpose")
-            }
+    fn draw(state: &mut StructuredViewState) {
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| {
+                state.layout = Some(render::compute_layout(f.area(), state));
+                render::render(f, f.area(), &theme, state, true);
+            })
+            .expect("draw");
+    }
+
+    fn left_click(column: u16, row: u16) -> CrosstermEvent {
+        CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Each picker's rows, as drawn, take the highlight on hover (reporting a
+    /// change only when it moves) and accept on click the way Enter would.
+    /// The choice picker's click is `ChoicePick`, covered by the dispatcher.
+    #[tokio::test]
+    async fn picker_rows_follow_hover_and_accept_on_click() {
+        let slash = || {
+            let mut state = test_state();
+            state.transcript.available_commands = ["compact", "clear", "cost"]
+                .iter()
+                .map(|name| crate::acp::state::AvailableCommand {
+                    name: (*name).into(),
+                    description: String::new(),
+                    accepts_input: false,
+                })
+                .collect();
+            state.composer.insert_str("/c");
+            state
+        };
+        let mention = || {
+            let mut state = test_state();
+            state.file_index = FileIndex::Loaded {
+                files: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
+                truncated: false,
+            };
+            state.composer.insert_str("@");
+            refresh_mention(&mut state);
+            state
+        };
+        let choice = || {
+            let mut state = test_state();
+            open_link_picker(
+                &mut state,
+                ["x", "y", "z"]
+                    .iter()
+                    .map(|l| (format!("https://{l}"), (*l).to_string()))
+                    .collect(),
+            );
+            state
+        };
+        let selected = |state: &StructuredViewState, kind| match kind {
+            PickerKind::Choice => state.choice.as_ref().map(|c| c.selected),
+            PickerKind::Slash => Some(state.slash_selected),
+            PickerKind::Mention => state.mention.as_ref().map(|m| m.selected),
+        };
+        let cases: [(PickerKind, &dyn Fn() -> StructuredViewState); 3] = [
+            (PickerKind::Slash, &slash),
+            (PickerKind::Mention, &mention),
+            (PickerKind::Choice, &choice),
+        ];
+        for (kind, setup) in cases {
+            let mut state = setup();
+            draw(&mut state);
+            let target = state.mouse_targets.borrow().picker.expect("picker drawn");
+            assert_eq!((target.kind, target.first), (kind, 0));
+            let (x, y) = (target.rows.x + 1, target.rows.y);
+            assert!(handle_hover(&mut state, x, y + 1), "{kind:?}");
+            assert_eq!(selected(&state, kind), Some(1), "{kind:?}");
+            assert!(!handle_hover(&mut state, x + 1, y + 1), "{kind:?} same row");
+            // The border row is not a row.
+            assert!(!handle_hover(&mut state, x, target.area.y), "{kind:?}");
+            assert_eq!(selected(&state, kind), Some(1), "{kind:?}");
+
+            // The third row, as ranked on screen.
+            let want = match kind {
+                PickerKind::Slash => format!("/{} ", state.slash_matches()[2].name),
+                PickerKind::Mention => format!(":file[{}] ", filtered_mention_files(&state)[2]),
+                PickerKind::Choice => continue,
+            };
+            let mut deadline = None;
+            handle_terminal_event(&mut state, left_click(x, y + 2), &mut deadline)
+                .await
+                .expect("click");
+            assert_eq!(composer_text(&state), want, "{kind:?}");
+            assert!(state.mention.is_none(), "{kind:?}");
         }
+    }
+
+    /// Approval buttons paint under the pointer without moving focus or the
+    /// selection, and go inert while a choice picker owns the keyboard.
+    #[test]
+    fn approval_buttons_hover_is_visual_only() {
+        let mut state = test_state();
+        state
+            .transcript
+            .pending_approvals
+            .push(pending_approval(false, Vec::new()));
+        state.reconcile_selection();
+        state.focus = Focus::Composer;
+        draw(&mut state);
+        let buttons = state.mouse_targets.borrow().buttons.clone();
+        let intents: Vec<_> = buttons.iter().map(|(_, i)| i.clone()).collect();
+        assert_eq!(
+            intents,
+            vec![
+                Intent::ResolveApproval(ApprovalDecisionWire::Allow),
+                Intent::ResolveApproval(ApprovalDecisionWire::AllowAlways),
+                Intent::ResolveApproval(ApprovalDecisionWire::Deny),
+                Intent::CancelInFlight,
+            ]
+        );
+        let deny = buttons[2].0;
+        assert!(handle_hover(&mut state, deny.x, deny.y));
+        assert_eq!(state.hover.current(), Some(deny));
+        assert!(!handle_hover(&mut state, deny.right() - 1, deny.y));
+        assert_eq!(state.focus, Focus::Composer);
+        assert!(handle_hover(&mut state, 0, 0));
+        assert_eq!(state.hover.current(), None);
+
+        state.choice = Some(approval_option_picker(&pending_approval(
+            true,
+            answer_options(ApprovalOptionKind::AllowOnce),
+        )));
+        draw(&mut state);
+        assert!(state.mouse_targets.borrow().buttons.is_empty());
     }
 }

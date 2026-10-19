@@ -23,6 +23,20 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
         attachments: Vec::new(),
         prompt_id: None,
         no_revive: false,
+        queued_prompt_id: None,
+    }))
+}
+
+fn send_now_req(
+    text: &str,
+    queued_prompt_id: &str,
+) -> Result<Json<PromptRequest>, axum::extract::rejection::JsonRejection> {
+    Ok(Json(PromptRequest {
+        text: text.to_string(),
+        attachments: Vec::new(),
+        prompt_id: None,
+        no_revive: false,
+        queued_prompt_id: Some(queued_prompt_id.to_string()),
     }))
 }
 
@@ -34,6 +48,7 @@ fn no_revive_prompt_req(
         attachments: Vec::new(),
         prompt_id: None,
         no_revive: true,
+        queued_prompt_id: None,
     }))
 }
 
@@ -128,10 +143,17 @@ fn failing_start_state(
             })
         })
     });
-    let state = crate::server::test_support::build_test_app_state_with_launcher(
-        vec![structured_instance(id, false)],
-        launcher,
-    );
+    let inst = structured_instance(id, false);
+    // The launch admission rereads the stored row, as it exists in production.
+    crate::session::Storage::new_unwatched(&inst.source_profile)
+        .unwrap()
+        .update(|rows, _| {
+            rows.push(inst.clone());
+            Ok(())
+        })
+        .unwrap();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
     (state, launches)
 }
 
@@ -147,7 +169,11 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
     let state = structured_state(&id, false);
     let reservation = match state
         .acp_supervisor
-        .begin_resume(&id, ResumeKind::Spawn)
+        .begin_resume(
+            &id,
+            ResumeKind::Spawn,
+            crate::process::worker_registry::ResumeAuthority::Automatic,
+        )
         .await
         .expect("begin_resume must not error under capacity")
     {
@@ -292,7 +318,7 @@ async fn rate_limit_park_is_sendable_at_the_shared_decision_point() {
                 .await
                 .expect("session exists");
             service
-                .prompt_dispatch_under_submission(id_ref, false)
+                .prompt_dispatch_under_submission(id_ref, "", false, false)
                 .await
         };
         assert_eq!(
@@ -308,67 +334,58 @@ async fn rate_limit_park_is_sendable_at_the_shared_decision_point() {
 }
 
 /// #4081 review: `no_revive` must refuse a prompt to a fully stopped worker
-/// (`WorkerDown`) rather than queue it. Queuing still hands the prompt off
-/// once something else revives the worker, which is exactly the auto-revive
-/// `no_revive` asks to skip.
+/// (`WorkerDown`) rather than queue it, since queuing still hands the prompt
+/// off once something else revives the worker. An idle-dormant session is
+/// refused without waking it. Neither refusal may discard a pending initial
+/// turn on the way.
 #[tokio::test]
-async fn no_revive_refuses_a_prompt_to_a_stopped_worker() {
-    let id = "sess-no-revive-stopped".to_string();
-    let state = structured_state(&id, false);
+async fn no_revive_refuses_a_stopped_or_dormant_worker_without_side_effects() {
+    for dormant in [false, true] {
+        let id = format!("sess-no-revive-dormant-{dormant}");
+        let state = structured_state(&id, false);
+        {
+            let mut instances = state.instances.write().await;
+            if dormant {
+                instances[0].mark_idle_dormant();
+            }
+            instances[0].pending_initial_turn = Some(crate::session::PendingInitialTurn {
+                text: "queued before the park".to_string(),
+                attachments: Vec::new(),
+                synthesized: true,
+            });
+        }
 
-    let response = acp_prompt(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        no_revive_prompt_req("hello"),
-    )
-    .await
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(state
-        .session_service
-        .queued_prompts_snapshot(&id)
+        let response = acp_prompt(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            no_revive_prompt_req("hello"),
+        )
         .await
-        .is_empty());
-    assert!(!published(&state, &id, |e| matches!(
-        e,
-        Event::UserPromptSent { .. }
-    )));
-}
+        .into_response();
 
-/// #4081 review: `no_revive` must refuse an idle-dormant session without
-/// waking it. The wake (and the worker spawn it triggers) is exactly the
-/// side effect `no_revive` asks to skip, so it must not happen even
-/// partially before the refusal.
-#[tokio::test]
-async fn no_revive_refuses_a_prompt_to_an_idle_dormant_worker_without_waking_it() {
-    let id = "sess-no-revive-dormant".to_string();
-    let state = structured_state(&id, false);
-    state.instances.write().await[0].mark_idle_dormant();
-
-    let response = acp_prompt(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        no_revive_prompt_req("hello"),
-    )
-    .await
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(
-        state.instances.read().await[0].last_accessed_at.is_none(),
-        "no_revive must refuse before the wake touches the session"
-    );
-    assert!(state.instances.read().await[0].is_idle_dormant());
-    assert!(state
-        .session_service
-        .queued_prompts_snapshot(&id)
-        .await
-        .is_empty());
-    assert!(!published(&state, &id, |e| matches!(
-        e,
-        Event::UserPromptSent { .. }
-    )));
+        assert_eq!(response.status(), StatusCode::CONFLICT, "dormant={dormant}");
+        let inst = state.instances.read().await[0].clone();
+        assert!(
+            inst.pending_initial_turn.is_some(),
+            "dormant={dormant}: no_revive refusal must not clear the pending initial turn"
+        );
+        if dormant {
+            assert!(
+                inst.last_accessed_at.is_none(),
+                "no_revive must refuse before the wake touches the session"
+            );
+            assert!(inst.is_idle_dormant());
+        }
+        assert!(state
+            .session_service
+            .queued_prompts_snapshot(&id)
+            .await
+            .is_empty());
+        assert!(!published(&state, &id, |e| matches!(
+            e,
+            Event::UserPromptSent { .. }
+        )));
+    }
 }
 
 /// #3688 and the armed park: a prompt or review on a rate-limit park drives a
@@ -517,18 +534,31 @@ async fn no_revive_refuses_a_prompt_on_a_rate_limit_park() {
     }
 }
 
-/// #4081 review: refusing a `no_revive` prompt to a stopped worker must not
-/// discard a pending initial turn on the way to the refusal.
+/// #4109: a rate-limit park can retain a stale active-turn latch until the
+/// worker's `Stopped` event is persisted. `no_revive` still refuses while the
+/// worker is absent, regardless of the dispatch queue reason.
 #[tokio::test]
-async fn no_revive_refusal_preserves_a_pending_initial_turn() {
-    let id = "sess-no-revive-pending".to_string();
-    let state = structured_state(&id, false);
+async fn no_revive_refuses_a_workerless_rate_limit_park_with_a_stale_turn() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-no-revive-stale-rate-limit".to_string();
+    let (state, launches) = failing_start_state(&id, true);
+    seed_elapsed_rate_limit_park(&state, &id, true);
     state.instances.write().await[0].pending_initial_turn =
         Some(crate::session::PendingInitialTurn {
             text: "queued before the park".to_string(),
             attachments: Vec::new(),
             synthesized: true,
         });
+
+    assert!(!state.acp_supervisor.is_running(&id).await);
+    assert!(
+        state
+            .session_service
+            .fold_control_state(&id)
+            .await
+            .turn_active,
+        "the fixture must retain a stale active-turn latch"
+    );
 
     let response = acp_prompt(
         State(Arc::clone(&state)),
@@ -539,11 +569,28 @@ async fn no_revive_refusal_preserves_a_pending_initial_turn() {
     .into_response();
 
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        launches.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no_revive must not start a worker"
+    );
+    assert!(
+        state
+            .session_service
+            .queued_prompts_snapshot(&id)
+            .await
+            .is_empty(),
+        "a refusal must not enqueue the prompt"
+    );
+    assert!(
+        state.acp_event_store.rate_limit_park(&id).is_some(),
+        "the rate-limit park must remain intact"
+    );
     assert!(
         state.instances.read().await[0]
             .pending_initial_turn
             .is_some(),
-        "no_revive refusal must not clear the pending initial turn"
+        "the refusal must preserve the pending initial turn"
     );
 }
 
@@ -566,7 +613,7 @@ async fn a_direct_prompt_and_the_queue_drain_cannot_both_own_the_same_turn() {
             "queued follow-up".into(),
             vec![],
             None,
-            "t0".into(),
+            None,
         )
         .await
         .expect("session exists");
@@ -634,7 +681,14 @@ async fn diff_comments_refuse_to_open_a_turn_another_submission_started() {
 
     state
         .acp_supervisor
-        .publish_user_prompt_with_attachments(&id, "the winning turn".into(), &[], None, false)
+        .publish_user_prompt_with_attachments(
+            &id,
+            "the winning turn".into(),
+            &[],
+            None,
+            false,
+            None,
+        )
         .await;
     drop(winner);
 
@@ -648,6 +702,201 @@ async fn diff_comments_refuse_to_open_a_turn_another_submission_started() {
         e,
         Event::UserDiffCommentsPrompt { .. }
     )));
+}
+
+/// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
+/// whose park window has already elapsed, the state the install reads.
+/// Backdated an hour, under the redelivery cap. `busy` adds a running turn,
+/// which is what makes B queue rather than dispatch.
+fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
+    let store = &state.acp_event_store;
+    let long_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    let at = long_ago.timestamp_millis();
+    let mut events = vec![
+        Event::UserPromptSent {
+            text: "interrupted prompt A".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+        },
+        Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(long_ago),
+                kind: "usage".into(),
+            },
+        },
+        Event::Stopped {
+            reason: "rate_limited".into(),
+        },
+    ];
+    if busy {
+        events.push(Event::ThinkingStarted);
+    }
+    for (seq, event) in events.iter().enumerate() {
+        store
+            .record_at(id, seq as u64 + 1, event, at)
+            .expect("seed the rate-limit park");
+    }
+    state
+        .acp_supervisor
+        .hydrate_seqs([(id.to_string(), store.highest_seq(id))]);
+    let park = store.rate_limit_park(id).expect("an armed park");
+    assert!(!park.cap_reached, "the fixture must stay under the cap");
+    assert!(
+        store.rate_limited_turn_prompt(id).is_some(),
+        "the fixture must leave a continuation to install"
+    );
+}
+
+/// The pending continuation as it stands on disk, which the in-memory slot can
+/// disagree with. Reads the profile the writer resolved, and fails rather than
+/// returning `None` when the row is missing.
+async fn persisted_pending_turn(
+    state: &AppState,
+    id: &str,
+) -> Option<crate::session::PendingInitialTurn> {
+    let profile = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == id)
+        .expect("seeded session")
+        .source_profile
+        .clone();
+    crate::server::test_support::load_instances_from_disk_for_test(&profile)
+        .into_iter()
+        .find(|i| i.id == id)
+        .expect("the session row must be on disk, or this assertion is vacuous")
+        .pending_initial_turn
+}
+
+/// #4092: a manual prompt may not slip between a rate-limit continuation's
+/// store read and its installation. The producer holds the session's
+/// submission authority across that window, so B is provably serialized
+/// behind it rather than overtaking it and being overwritten.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_manual_prompt_cannot_overtake_a_continuation_install() {
+    // `queued` is the #4079 shape: a live worker with a turn in flight parks B
+    // on the server queue. `direct` has no turn, so B starts one.
+    for queued in [false, true] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let label = if queued { "queued" } else { "direct" };
+        let id = format!("sess-4092-{label}");
+        let inst = structured_instance(&id, false);
+        // An empty profile resolves the same way for the seeder, the writer and
+        // the reader, so all three land on one sessions.json.
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(&id)
+            .await;
+        seed_elapsed_rate_limit_park(&state, &id, queued);
+        // Causal precondition: the durable read this test ends on is live.
+        state
+            .session_service
+            .set_pending_initial_turn(&id, "probe".into(), Vec::new())
+            .await;
+        assert_eq!(
+            persisted_pending_turn(&state, &id).await.map(|t| t.text),
+            Some("probe".to_string()),
+            "{label}: a probe turn must reach disk before absence means anything"
+        );
+        state.session_service.clear_pending_initial_turn(&id).await;
+        assert!(persisted_pending_turn(&state, &id).await.is_none());
+
+        let mut barrier = state.session_service.arm_install_barrier();
+        let mut claims = state.session_service.watch_submission_claims();
+        let producer = tokio::spawn({
+            let state = Arc::clone(&state);
+            let id = id.clone();
+            async move {
+                let Some(submission) = state.session_service.try_prompt_submission(&id).await
+                else {
+                    return;
+                };
+                // B is blocked on the guard, so the queue is still empty here
+                // and the producer must decide the continuation stands.
+                let outcome = crate::server::acp_reconciler::install_rate_limit_continuation(
+                    &state, &id, submission,
+                )
+                .await;
+                assert!(matches!(
+                    outcome,
+                    crate::server::acp_reconciler::ContinuationOutcome::Stands
+                ));
+            }
+        });
+        // Causal barrier: A has been read from the store and is not installed.
+        let (read_id, release) = tokio::time::timeout(Duration::from_secs(10), barrier.recv())
+            .await
+            .expect("the producer must reach the barrier")
+            .expect("the barrier tap outlives the producer");
+        assert_eq!(read_id, id, "{label}");
+        assert!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .is_none(),
+            "{label}: the barrier must sit before the installation"
+        );
+
+        let prompt = {
+            let state = Arc::clone(&state);
+            let id = id.clone();
+            async move {
+                acp_prompt(State(state), Path(id), prompt_req("manual prompt B"))
+                    .await
+                    .into_response()
+            }
+        };
+        tokio::pin!(prompt);
+        // B reached its submission claim, so it is contending for the session
+        // the producer is holding. Its accepted decision must not land while
+        // that install is in progress; the deadline bounds the wait, the claim
+        // above is what establishes the contention.
+        assert!(futures_util::poll!(&mut prompt).is_pending());
+        assert_eq!(
+            claims.try_recv().expect("the prompt must reach its claim"),
+            id,
+            "{label}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut prompt)
+                .await
+                .is_err(),
+            "{label}: a submission must not land while the continuation install holds the session"
+        );
+
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(10), producer)
+            .await
+            .expect("the producer must finish once released")
+            .expect("the producer must not panic");
+        let response = tokio::time::timeout(Duration::from_secs(30), prompt)
+            .await
+            .expect("the prompt must finish once the producer releases the session");
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{label}");
+
+        assert_eq!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .as_ref()
+                .map(|t| t.text.as_str()),
+            None,
+            "{label}: B superseded A, so no continuation may survive it"
+        );
+        assert!(
+            persisted_pending_turn(&state, &id).await.is_none(),
+            "{label}: the superseded continuation must not reach disk"
+        );
+    }
 }
 
 #[test]
@@ -668,4 +917,316 @@ fn prompt_persist_tiers() {
     crate::server::session_service::apply_prompt_persist_to_disk(&mut disk, true);
     assert!(disk.snoozed_until.is_none());
     assert!(disk.last_accessed_at.is_some());
+}
+
+/// Send now on a queued plugin message keeps the sender the server stored, and the
+/// row is consumed exactly once.
+#[tokio::test]
+async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now";
+    let state = structured_state(id, true);
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "q1".into(),
+            "PR #7 was merged".into(),
+            vec![],
+            None,
+            Some("cron".into()),
+        )
+        .await
+        .expect("session exists");
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("PR #7 was merged", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { origin_plugin: Some(p), .. } if p == "cron"
+    )));
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+
+    let again = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("PR #7 was merged", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+}
+
+async fn state_with_queued_plugin_row(id: &str, idle: bool) -> Arc<AppState> {
+    let state = structured_state(id, idle);
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "q1".into(),
+            "PR #7 was merged".into(),
+            vec![],
+            None,
+            Some("cron".into()),
+        )
+        .await
+        .expect("session exists");
+    state
+}
+
+/// Different text must not be published under the plugin's name.
+#[tokio::test]
+async fn send_now_refuses_text_that_differs_from_the_stored_plugin_row() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-spoof";
+    let state = state_with_queued_plugin_row(id, true).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("something the plugin never said", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    assert_eq!(
+        state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .len(),
+        1
+    );
+}
+
+/// A send naming a row must carry that row's text, so a 202 never covers text the daemon
+/// does not hold (a queue edit racing Send now).
+#[tokio::test]
+async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-stale";
+    let state = structured_state(id, true);
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    state
+        .session_service
+        .enqueue_prompt(id, "q1".into(), "stored".into(), vec![], None, None)
+        .await
+        .expect("session exists");
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("edited elsewhere", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    let queue = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].text, "stored");
+}
+
+fn shot_ref() -> crate::daemon::PromptAttachmentRef {
+    crate::daemon::PromptAttachmentRef {
+        id: "att-1".into(),
+        kind: crate::daemon::PromptAttachmentKind::Image,
+        mime_type: "image/png".into(),
+        name: Some("shot.png".into()),
+        size: 6,
+    }
+}
+
+async fn state_with_attachment_row(id: &str, store_bytes: bool) -> Arc<AppState> {
+    let state = structured_state(id, true);
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "q1".into(),
+            "caption".into(),
+            vec![shot_ref()],
+            None,
+            None,
+        )
+        .await
+        .expect("session exists");
+    if store_bytes {
+        assert!(state.acp_event_store.record_pending_attachment(
+            id,
+            "q1",
+            &crate::acp::event_store::AttachmentBlob {
+                id: "att-1".into(),
+                kind: crate::daemon::PromptAttachmentKind::Image,
+                mime_type: "image/png".into(),
+                name: Some("shot.png".into()),
+                data: b"stored".to_vec(),
+            },
+        ));
+    }
+    state
+}
+
+/// Send now delivers the bytes the daemon stored for the row. Request attachments, even a
+/// valid different one of the same count, never replace them.
+#[tokio::test]
+async fn send_now_delivers_the_rows_stored_attachments_not_the_requests() {
+    use base64::Engine;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-attachments";
+    let state = state_with_attachment_row(id, true).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        Ok(Json(PromptRequest {
+            text: "caption".into(),
+            attachments: vec![crate::acp::protocol::PromptAttachmentUpload {
+                kind: crate::daemon::PromptAttachmentKind::Image,
+                mime_type: "image/png".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(b"swapped-bytes"),
+                name: Some("other.png".into()),
+            }],
+            prompt_id: None,
+            no_revive: false,
+            queued_prompt_id: Some("q1".into()),
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let sent = state
+        .acp_event_store
+        .replay_from(id, 0)
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            Event::UserPromptSent { attachments, .. } => Some(attachments),
+            _ => None,
+        })
+        .expect("prompt published");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].name.as_deref(), Some("shot.png"));
+    assert_eq!(sent[0].size, 6);
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+}
+
+/// A row whose bytes are gone cannot be sent as if it never had attachments.
+#[tokio::test]
+async fn send_now_keeps_a_row_whose_attachment_bytes_are_gone() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-expired";
+    let state = state_with_attachment_row(id, false).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("caption", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    assert_eq!(
+        state.session_service.queued_prompts_snapshot(id).await[0]
+            .attachments
+            .len(),
+        1
+    );
+}
+
+/// A refused send leaves the row for a retry instead of losing it.
+#[tokio::test]
+async fn a_refused_send_now_keeps_the_queued_row() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-refused";
+    let state = state_with_queued_plugin_row(id, false).await;
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        Ok(Json(PromptRequest {
+            text: "PR #7 was merged".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            no_revive: true,
+            queued_prompt_id: Some("q1".into()),
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let queue = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
+}
+
+/// A busy agent parks the send again: the same row stays, with its sender, and no copy is made.
+#[tokio::test]
+async fn send_now_behind_a_busy_agent_keeps_the_one_queued_row() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-busy";
+    let state = state_with_queued_plugin_row(id, true).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    state
+        .acp_supervisor
+        .publish_user_prompt_with_attachments(id, "the user's turn".into(), &[], None, false, None)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        send_now_req("PR #7 was merged", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let queue = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, "q1");
+    assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
 }

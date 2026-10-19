@@ -44,15 +44,42 @@ pub fn render_buttons(
     yes_focused: bool,
     hovered: Option<Rect>,
 ) -> (Rect, Rect) {
-    let yes_style = if yes_focused {
+    let focus = if yes_focused {
+        ButtonFocus::Yes
+    } else {
+        ButtonFocus::No
+    };
+    render_buttons_with_focus(frame, area, theme, labels, focus, hovered)
+}
+
+/// Which button, if either, owns keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ButtonFocus {
+    Yes,
+    No,
+    /// Focus is elsewhere in the dialog, such as on a checkbox.
+    Neither,
+}
+
+/// [`render_buttons`] for a dialog where focus can leave the buttons.
+pub fn render_buttons_with_focus(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    labels: (&str, &str),
+    focus: ButtonFocus,
+    hovered: Option<Rect>,
+) -> (Rect, Rect) {
+    let dimmed = Style::default().fg(theme.dimmed);
+    let yes_style = if focus == ButtonFocus::Yes {
         Style::default().fg(theme.error).bold()
     } else {
-        Style::default().fg(theme.dimmed)
+        dimmed
     };
-    let no_style = if yes_focused {
-        Style::default().fg(theme.dimmed)
-    } else {
+    let no_style = if focus == ButtonFocus::No {
         Style::default().fg(theme.running).bold()
+    } else {
+        dimmed
     };
     let yes_text = format!("[{}]", labels.0);
     let no_text = format!("[{}]", labels.1);
@@ -70,13 +97,7 @@ pub fn render_buttons(
     if area.width < row_width || area.height == 0 {
         return (Rect::default(), Rect::default());
     }
-    // Ratatui's `get_line_offset` centers with `width / 2 - line_width / 2`,
-    // which is NOT `(width - line_width) / 2`: the two disagree by a cell
-    // whenever the row is odd and the area even (a 13-cell "[Yes]    [No]"
-    // in a 48-wide dialog, say). Mirror ratatui exactly so the rects land on
-    // the glyphs the user sees and a click on the last bracket registers.
-    let left_pad = (area.width / 2).saturating_sub(row_width / 2);
-    let yes_x = area.x + left_pad;
+    let yes_x = crate::tui::dialogs::centered_x(area, row_width);
     let no_x = yes_x + yes_width + BUTTON_GAP;
     let yes_rect = Rect::new(yes_x, area.y, yes_width, 1);
     let no_rect = Rect::new(no_x, area.y, no_width, 1);

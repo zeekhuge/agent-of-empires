@@ -8,13 +8,19 @@ use aoe_plugin_api::acp::{
     AcpAgentCapability, AcpCapabilitiesResponse, AcpModeCapability, AcpModelCapability,
     AcpThinkingCapability, ApprovalClass, CatalogStatus,
 };
-use aoe_plugin_api::session::{SessionsCreateRequest, SessionsCreateResponse, TurnSendRequest};
+use aoe_plugin_api::session::{
+    MessageDisposition, MessageSendRequest, MessageSendResponse, SessionsCreateRequest,
+    SessionsCreateResponse, TurnSendRequest,
+};
 
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
 use crate::acp::state::ConfigOptionCategory;
-use crate::plugin::automation_policy::{classify_mode, AutomationPolicy, ModeDecision};
+use crate::plugin::automation_policy::{
+    classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
+};
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::protocol::codes;
+use crate::server::api::sessions::{send_terminal_message, SendKeysError};
 use crate::server::session_service::{
     CreateIdempotencyProbe, IdempotencyConflict, SendTurnError, SendTurnRequest, SessionCaller,
     SessionService,
@@ -28,17 +34,36 @@ const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
 const CAP_SESSION_CREATE: &str = "session.create";
 const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
+const CAP_SESSION_MESSAGE: &str = "session.message";
+
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// Whole-call bound for `sessions.message.send`: the structured worker wait plus a terminal
+/// resume and its pane-ready wait.
+const MESSAGE_DEADLINE: std::time::Duration =
+    crate::acp::supervisor::WORKER_READY_TIMEOUT.saturating_add(std::time::Duration::from_secs(15));
 
 pub struct SessionRpcDeps {
     pub session_service: Arc<SessionService>,
     pub policy: Arc<AutomationPolicy>,
     pub profile: String,
+    /// Terminal keystroke injection is closed in CityHall mode, so plugins may not reach it either.
+    pub cityhall_mode: bool,
+    /// Publishes the status move a terminal revive makes, as the HTTP send handler does.
+    pub status_tx: tokio::sync::broadcast::Sender<crate::server::push::StatusChange>,
+}
+
+async fn clear_revival_pending(session_service: &SessionService, id: &str) {
+    let mut instances = session_service.instances.write().await;
+    if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+        inst.plugin_revival_pending = false;
+    }
 }
 
 pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
         "acp.capabilities.get"
+            | "sessions.message.send"
             | "acp.capabilities.probe"
             | "sessions.create"
             | "sessions.turn.send"
@@ -51,6 +76,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
         "acp.capabilities.probe" => Some(CAP_ACP_CAPABILITIES_PROBE),
         "sessions.create" => Some(CAP_SESSION_CREATE),
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
+        "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
         _ => None,
     }
 }
@@ -77,6 +103,10 @@ pub(crate) async fn dispatch(
         "sessions.turn.send" => {
             ctx.require(CAP_SESSION_PROMPT)?;
             sessions_turn_send(deps, ctx, params).await
+        }
+        "sessions.message.send" => {
+            ctx.require(CAP_SESSION_MESSAGE)?;
+            sessions_message_send(deps, ctx, params).await
         }
         other => Err(DispatchError::internal(format!(
             "session_api routed unknown method {other:?}"
@@ -445,6 +475,7 @@ async fn admit_and_create(
         agent_effort: None,
         import_acp_session_id: None,
         fork_seed: None,
+        progress: None,
     };
 
     if let Some(key) = req.idempotency_key.as_deref() {
@@ -464,15 +495,17 @@ async fn admit_and_create(
         }
     }
 
+    // Counts sessions the plugin is still actively driving, not every session it has ever
+    // created and kept around for review; a finished run left un-archived (the common case
+    // for a plugin like cron, where past runs are meant to stay inspectable) must not
+    // permanently occupy a concurrency slot.
     let active_sessions = {
         let instances = deps.session_service.instances.read().await;
         instances
             .iter()
             .filter(|i| {
                 i.created_by_plugin.as_deref() == Some(plugin_id)
-                    && !i.is_archived()
-                    && !i.is_snoozed()
-                    && !i.is_trashed()
+                    && i.counts_toward_plugin_session_cap()
             })
             .count()
     };
@@ -535,17 +568,77 @@ async fn sessions_turn_send(
             .admit_prompt_submission(&caller, &req.session_id)
             .await
             .map_err(|e| map_send_error(e.into()))?;
-        let woke_idle_dormant = deps
+
+        // A target not currently counted (archived, snoozed, or not in one of the counted
+        // statuses) re-occupies a slot the instant it becomes counted. Mark it pending here,
+        // atomically with the cap check, under the one `instances` write lock: a plugin could
+        // otherwise create sessions past the cap once idle/archived/snoozed sessions stopped
+        // counting, then turn.send them all back to life at once before any of their statuses
+        // caught up. Cleared by the next real status transition this session gets (see
+        // `apply_status_intent` in `server::acp_events`), not by this RPC call returning:
+        // `send_turn` only queues the prompt, and `Instance.status` itself updates later,
+        // asynchronously, off the ACP event listener. Archived and trashed targets are exempt,
+        // since a prompt never revives them.
+        let marked_pending = {
+            let mut instances = deps.session_service.instances.write().await;
+            let needs_reservation = instances
+                .iter()
+                .find(|i| i.id == req.session_id)
+                .is_some_and(|i| i.ensure_startable().is_ok() && !i.counts_toward_plugin_session_cap());
+            if needs_reservation {
+                let active_sessions = instances
+                    .iter()
+                    .filter(|i| {
+                        i.id != req.session_id
+                            && i.created_by_plugin.as_deref() == Some(plugin_id.as_str())
+                            && i.counts_toward_plugin_session_cap()
+                    })
+                    .count();
+                if active_sessions >= MAX_ACTIVE_PLUGIN_SESSIONS {
+                    return Err(DispatchError::with_kind(
+                        codes::RATE_LIMITED,
+                        "concurrency_limited",
+                        format!(
+                            "plugin {plugin_id} already has {active_sessions} active or pending sessions (limit {MAX_ACTIVE_PLUGIN_SESSIONS})"
+                        ),
+                    ));
+                }
+                if let Some(target) = instances.iter_mut().find(|i| i.id == req.session_id) {
+                    target.plugin_revival_pending = true;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        let woke_idle_dormant = match deps
             .session_service
             .touch_and_wake_on_prompt(&req.session_id, false)
             .await
-            .idle_dormant();
+            .idle_dormant()
+        {
+            Ok(woke) => woke,
+            Err(blocked) => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(DispatchError::with_kind(
+                    codes::FAILED_PRECONDITION,
+                    blocked.code(),
+                    blocked.to_string(),
+                ));
+            }
+        };
         let dispatch = deps
             .session_service
-            .prompt_dispatch_under_submission(&req.session_id, woke_idle_dormant)
+            .prompt_dispatch_under_submission(&req.session_id, &req.text, woke_idle_dormant, false)
             .await;
         if let crate::acp::dispatch::PromptDispatch::Queued { reason } = dispatch {
             if !matches!(reason, crate::acp::dispatch::QueueReason::WorkerDown) {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
                 return Err(DispatchError::with_kind(
                     codes::SERVICE_UNAVAILABLE,
                     "agent_busy",
@@ -553,21 +646,24 @@ async fn sessions_turn_send(
                 ));
             }
         }
-        deps.session_service
+        let sent = deps
+            .session_service
             .send_turn(
                 &caller,
                 &req.session_id,
-                SendTurnRequest {
-                    text: &req.text,
-                    attachments: &[],
-                    woke_idle_dormant,
-                    prompt_id: None,
-                    synthesized: false,
-                    no_revive: false,
-                },
+                SendTurnRequest { resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit, text: &req.text,
+                attachments: &[],
+                woke_idle_dormant,
+                prompt_id: None,
+                synthesized: false,
+                no_revive: false, },
             )
-            .await
-            .map_err(map_send_error)
+            .await;
+        if sent.is_err() && marked_pending {
+            clear_revival_pending(&deps.session_service, &req.session_id).await;
+        }
+        sent.map_err(map_send_error)?;
+        Ok(())
     }
     .await;
 
@@ -584,6 +680,229 @@ async fn sessions_turn_send(
     );
     result?;
     Ok(serde_json::json!({}))
+}
+
+/// Deliver a short text message to any session, marked as sent by the plugin. Unlike
+/// `sessions.turn.send` there is no ownership check: the `session.message` grant is the gate.
+async fn sessions_message_send(
+    deps: &Arc<SessionRpcDeps>,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: MessageSendRequest = serde_json::from_value(params.clone())
+        .map_err(|e| DispatchError::invalid_params(format!("sessions.message.send params: {e}")))?;
+    if req.message.trim().is_empty() {
+        return Err(DispatchError::with_kind(
+            codes::INVALID_PARAMS,
+            "message_empty",
+            "message must not be empty",
+        ));
+    }
+    if req.message.len() > MAX_MESSAGE_BYTES {
+        return Err(DispatchError::with_kind(
+            codes::INVALID_PARAMS,
+            "message_too_long",
+            format!("message exceeds {} KiB", MAX_MESSAGE_BYTES / 1024),
+        ));
+    }
+    let plugin_id = ctx.plugin_id.clone();
+
+    let result = async {
+        deps.policy.admit_message(&plugin_id)?;
+        let (task_deps, task_req, task_plugin) = (Arc::clone(deps), req.clone(), plugin_id.clone());
+        within_deadline(MESSAGE_DEADLINE, async move {
+            deliver_message(&task_deps, &task_plugin, &task_req).await
+        })
+        .await
+    }
+    .await;
+
+    deps.policy.audit(
+        &plugin_id,
+        serde_json::json!({
+            "op": "sessions.message.send",
+            "session": req.session_id,
+            "decision": if result.is_ok() { "ok" } else { "denied" },
+            "kind": result.as_ref().err().and_then(|e| {
+                e.data.as_ref().and_then(|d| d.get("kind")).cloned()
+            }),
+        }),
+    );
+    serde_json::to_value(result?)
+        .map_err(|e| DispatchError::internal(format!("message response encode failed: {e}")))
+}
+
+/// Bounds how long the caller waits, not the delivery: a dropped future could stop between
+/// clearing the pending turn and enqueueing the message, or before the live row is synced.
+async fn within_deadline<T: Send + 'static>(
+    deadline: std::time::Duration,
+    delivery: impl std::future::Future<Output = Result<T, DispatchError>> + Send + 'static,
+) -> Result<T, DispatchError> {
+    match tokio::time::timeout(deadline, tokio::spawn(delivery)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(DispatchError::internal(format!(
+            "delivery task failed: {e}"
+        ))),
+        Err(_) => Err(DispatchError::with_kind(
+            codes::SERVICE_UNAVAILABLE,
+            "delivery_timeout",
+            "delivery did not finish in time; the message may still have been delivered",
+        )),
+    }
+}
+
+fn blocked_error(blocked: crate::session::StartBlocked) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        blocked.code(),
+        blocked.to_string(),
+    )
+}
+
+fn session_not_found() -> DispatchError {
+    map_send_error(SendTurnError::SessionNotFound)
+}
+
+async fn deliver_message(
+    deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
+    req: &MessageSendRequest,
+) -> Result<MessageSendResponse, DispatchError> {
+    let is_structured = {
+        let instances = deps.session_service.instances.read().await;
+        let inst = instances
+            .iter()
+            .find(|i| i.id == req.session_id)
+            .ok_or_else(session_not_found)?;
+        inst.ensure_startable().map_err(blocked_error)?;
+        inst.is_structured()
+    };
+    if is_structured {
+        return deliver_structured(&deps.session_service, plugin_id, req).await;
+    }
+    if deps.cityhall_mode {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "terminal_unavailable",
+            "terminal sessions take no plugin input in CityHall mode",
+        ));
+    }
+    let revived = send_terminal_message(
+        &deps.session_service,
+        &deps.status_tx,
+        &req.session_id,
+        req.message.clone(),
+        true,
+    )
+    .await
+    .map_err(map_terminal_error)?;
+    Ok(MessageSendResponse {
+        disposition: MessageDisposition::Sent,
+        revived,
+    })
+}
+
+/// The user-prompt path: a busy agent steers or queues the message instead of refusing it.
+async fn deliver_structured(
+    service: &Arc<SessionService>,
+    plugin_id: &str,
+    req: &MessageSendRequest,
+) -> Result<MessageSendResponse, DispatchError> {
+    use crate::acp::dispatch::{PromptDispatch, QueueReason};
+
+    let id = req.session_id.as_str();
+    let caller = SessionCaller::PluginMessage {
+        plugin_id: plugin_id.to_string(),
+    };
+    let _submission = service
+        .admit_prompt_submission(&caller, id)
+        .await
+        .map_err(|e| map_send_error(e.into()))?;
+    let woke_idle_dormant = service
+        .touch_and_wake_on_prompt(id, false)
+        .await
+        .idle_dormant()
+        .map_err(blocked_error)?;
+    let was_running = service.acp_supervisor.is_running(id).await;
+    let dispatch = service
+        .prompt_dispatch_under_submission(id, &req.message, woke_idle_dormant, false)
+        .await;
+    // A stopped worker is resumed by `send_turn` below, not queued behind a drain nothing starts.
+    if let PromptDispatch::Queued { reason } = dispatch {
+        if reason != QueueReason::WorkerDown {
+            service.clear_pending_initial_turn(id).await;
+            service
+                .enqueue_prompt(
+                    id,
+                    uuid::Uuid::new_v4().to_string(),
+                    req.message.clone(),
+                    Vec::new(),
+                    None,
+                    Some(plugin_id.to_string()),
+                )
+                .await
+                .ok_or_else(session_not_found)?;
+            return Ok(MessageSendResponse {
+                disposition: MessageDisposition::Queued,
+                revived: woke_idle_dormant,
+            });
+        }
+    }
+    let sent = service
+        .send_turn(
+            &caller,
+            id,
+            SendTurnRequest {
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: &req.message,
+                attachments: &[],
+                woke_idle_dormant,
+                prompt_id: None,
+                synthesized: false,
+                no_revive: false,
+            },
+        )
+        .await;
+    service.clear_pending_initial_turn(id).await;
+    sent.map_err(map_send_error)?;
+    Ok(MessageSendResponse {
+        disposition: if dispatch == PromptDispatch::Steered {
+            MessageDisposition::Steered
+        } else {
+            MessageDisposition::Sent
+        },
+        revived: woke_idle_dormant || !was_running,
+    })
+}
+
+fn map_terminal_error(e: SendKeysError) -> DispatchError {
+    match e {
+        SendKeysError::NotFound | SendKeysError::Gone => session_not_found(),
+        SendKeysError::Blocked(blocked) => blocked_error(blocked),
+        SendKeysError::NotRunning => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "session_not_running",
+            "the session's terminal is not running",
+        ),
+        SendKeysError::ResumeFailed(sid) => DispatchError {
+            code: codes::FAILED_PRECONDITION,
+            message: format!("resume failed for sid {sid}; preserved for explicit retry"),
+            data: Some(serde_json::json!({
+                "kind": "resume_failed",
+                "resume_session_id": sid,
+            })),
+        },
+        SendKeysError::Transient(status) => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "session_transient",
+            format!("session is {status:?}; retry when it settles"),
+        ),
+        SendKeysError::StructuredView => {
+            DispatchError::internal("terminal send reached a structured session")
+        }
+        SendKeysError::Tmux(e) => DispatchError::internal(format!("terminal send failed: {e:#}")),
+        SendKeysError::Internal => DispatchError::internal("terminal send failed"),
+    }
 }
 
 fn map_send_error(e: SendTurnError) -> DispatchError {
@@ -627,7 +946,7 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
 mod tests {
     use super::*;
     use crate::plugin::automation_policy::AutomationPolicy;
-    use crate::session::Instance;
+    use crate::session::{Instance, Status};
 
     fn ctx_with(caps: &[&str]) -> PluginRpcContext {
         PluginRpcContext {
@@ -659,6 +978,8 @@ mod tests {
                 session_service: state.session_service.clone(),
                 policy,
                 profile: "test".to_string(),
+                cityhall_mode: false,
+                status_tx: state.status_tx.clone(),
             }),
             state,
             dir,
@@ -690,6 +1011,7 @@ mod tests {
             "acp.capabilities.probe",
             "sessions.create",
             "sessions.turn.send",
+            "sessions.message.send",
         ] {
             let err = dispatch(&deps, &none, method, &serde_json::json!({}))
                 .await
@@ -702,20 +1024,20 @@ mod tests {
             .await
             .expect_err("session.prompt must not grant sessions.create");
         assert_eq!(err.code, codes::FORBIDDEN);
-    }
 
-    #[tokio::test]
-    async fn unattended_mode_requires_the_distinct_grant() {
-        let (deps, _dir) = test_deps(Vec::new());
-        let params = serde_json::json!({
+        let unattended = serde_json::json!({
             "agent_id": "claude",
             "project_path": "/tmp",
             "mode_id": "bypassPermissions",
         });
-        let ctx = ctx_with(&["session.create"]);
-        let err = dispatch(&deps, &ctx, "sessions.create", &params)
-            .await
-            .expect_err("unattended without the grant must be refused");
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.create"]),
+            "sessions.create",
+            &unattended,
+        )
+        .await
+        .expect_err("unattended without the grant must be refused");
         assert_eq!(err.code, codes::POLICY_DENIED);
         assert_eq!(kind(&err), "unattended_grant_required");
     }
@@ -757,13 +1079,16 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn create_refuses_a_model_off_the_profile_pin() {
+    async fn create_refuses_a_model_off_the_profile_pin_including_through_a_wrapper() {
         let _tmp = crate::session::test_support::isolate_app_dir();
         write_app_config(
-            "[acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
+            "[session.agent_detect_as]\nmy-claude = \"claude\"\n\n\
+             [acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
         );
+        crate::acp::option_catalog::record("my-claude", &[], "2026-01-01T00:00:00Z".into())
+            .expect("seed catalog");
         let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["session.create"]);
+        let ctx = ctx_with(&["session.create", "session.unattended"]);
 
         let err = dispatch(
             &deps,
@@ -802,21 +1127,8 @@ mod tests {
             assert_ne!(kind(&err), "model_pinned", "{params}");
             assert!(err.message.contains("project_path"), "{}", err.message);
         }
-    }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn create_reads_the_pin_of_the_agent_a_wrapper_spawns() {
-        let _tmp = crate::session::test_support::isolate_app_dir();
-        write_app_config(
-            "[session.agent_detect_as]\nmy-claude = \"claude\"\n\n\
-             [acp.acp_defaults.claude]\nmodel = \"claude-pinned\"\npin_model = true\n",
-        );
-        crate::acp::option_catalog::record("my-claude", &[], "2026-01-01T00:00:00Z".into())
-            .expect("seed catalog");
-        let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["session.create", "session.unattended"]);
-
+        // A wrapper agent is held to the pin of the agent it spawns.
         let err = dispatch(
             &deps,
             &ctx,
@@ -836,21 +1148,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_unknown_agent_is_noop_and_returns_catalog() {
-        let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["acp.capabilities.probe"]);
-        let out = dispatch(
-            &deps,
-            &ctx,
-            "acp.capabilities.probe",
-            &serde_json::json!({ "agent_id": "definitely-not-an-agent-xyz" }),
-        )
-        .await
-        .expect("probe returns the capability catalog");
-        assert!(out.get("agents").is_some());
-    }
-
-    #[tokio::test]
     async fn create_at_concurrency_limit_denies_a_new_key() {
         use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
         let prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS)
@@ -858,6 +1155,7 @@ mod tests {
                 let mut i = Instance::new("scheduled", "/tmp/aoe-2897-project");
                 i.id = format!("sess-{n}");
                 i.created_by_plugin = Some("cron".to_string());
+                i.status = Status::Running;
                 i
             })
             .collect();
@@ -876,7 +1174,426 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_send_maps_ownership_and_missing_session() {
+    async fn create_ignores_finished_runs_left_unarchived() {
+        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
+        // Unlike the denied case above, this path actually persists a session to disk, so it
+        // needs its own app dir: HOME is process-global, and running the full suite races this
+        // against every other test that installs or restores it.
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Past runs default to `Status::Idle` and are kept around, unarchived, for the user
+        // to review; they must not count against the concurrency limit like `sess-1` does.
+        let mut prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS)
+            .map(|n| {
+                let mut i = Instance::new("past run", "/tmp/aoe-2897-project");
+                i.id = format!("sess-idle-{n}");
+                i.created_by_plugin = Some("cron".to_string());
+                i
+            })
+            .collect();
+        let mut running = Instance::new("scheduled", "/tmp/aoe-2897-project");
+        running.id = "sess-1".to_string();
+        running.created_by_plugin = Some("cron".to_string());
+        running.status = Status::Running;
+        prior.push(running);
+        let (deps, _dir) = test_deps(prior);
+        let ctx = ctx_with(&["session.create"]);
+        dispatch(
+            &deps,
+            &ctx,
+            "sessions.create",
+            &serde_json::json!({ "agent_id": "claude", "project_path": "/tmp" }),
+        )
+        .await
+        .expect("idle, unarchived history must not occupy a concurrency slot");
+    }
+
+    fn message_params(session: &str, message: &str) -> Value {
+        serde_json::json!({ "session_id": session, "message": message })
+    }
+
+    /// A live structured session no plugin created, with a recording fake worker.
+    async fn foreign_live_session(
+        id: &str,
+    ) -> (
+        Arc<SessionRpcDeps>,
+        Arc<crate::server::AppState>,
+        tempfile::TempDir,
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        let mut foreign = Instance::new("foreign", "/tmp/aoe-msg-project");
+        foreign.id = id.to_string();
+        foreign.view = crate::session::View::Structured;
+        foreign.agent_name = Some("claude".to_string());
+        let (deps, state, dir) = test_deps_with_state(vec![foreign]);
+        let cmds = deps
+            .session_service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        (deps, state, dir, cmds)
+    }
+
+    #[tokio::test]
+    async fn message_send_needs_its_own_capability() {
+        let (deps, _dir) = test_deps(Vec::new());
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.prompt", "session.create"]),
+            "sessions.message.send",
+            &message_params("s", "hi"),
+        )
+        .await
+        .expect_err("session.prompt must not grant sessions.message.send");
+        assert_eq!(err.code, codes::FORBIDDEN);
+        assert_eq!(kind(&err), "capability_missing");
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.turn.send",
+            &serde_json::json!({ "session_id": "s", "text": "hi" }),
+        )
+        .await
+        .expect_err("session.message must not grant sessions.turn.send");
+        assert_eq!(err.code, codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn message_send_validates_the_message_before_admitting_it() {
+        let (deps, _dir) = test_deps(Vec::new());
+        let ctx = ctx_with(&["session.message"]);
+        let oversize = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        let at_limit = "x".repeat(MAX_MESSAGE_BYTES);
+        for (label, message, want) in [
+            ("empty", "", Some("message_empty")),
+            ("whitespace", " \n\t ", Some("message_empty")),
+            ("oversize", oversize.as_str(), Some("message_too_long")),
+            // Passes validation and only then reports the missing session.
+            ("at the limit", at_limit.as_str(), None),
+        ] {
+            let err = dispatch(
+                &deps,
+                &ctx,
+                "sessions.message.send",
+                &message_params("s", message),
+            )
+            .await
+            .expect_err(label);
+            match want {
+                Some(want) => {
+                    assert_eq!(err.code, codes::INVALID_PARAMS, "{label}");
+                    assert_eq!(kind(&err), want, "{label}");
+                }
+                None => assert_eq!(kind(&err), "session_not_found", "{label}"),
+            }
+        }
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &serde_json::json!({ "session_id": "s", "message": "hi", "text": "x" }),
+        )
+        .await
+        .expect_err("unknown fields are rejected");
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn message_send_rate_limits_per_plugin_in_its_own_bucket() {
+        use crate::plugin::automation_policy::{
+            MAX_PLUGIN_MESSAGES_PER_HOUR, MAX_PLUGIN_TURNS_PER_HOUR,
+        };
+        let (deps, _dir) = test_deps(Vec::new());
+        for _ in 0..MAX_PLUGIN_MESSAGES_PER_HOUR {
+            deps.policy.admit_message("cron").expect("under the rate");
+        }
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &message_params("s", "hi"),
+        )
+        .await
+        .expect_err("bucket exhausted");
+        assert_eq!(err.code, codes::RATE_LIMITED);
+        assert_eq!(kind(&err), "rate_limited");
+        const { assert!(MAX_PLUGIN_MESSAGES_PER_HOUR > MAX_PLUGIN_TURNS_PER_HOUR) };
+        deps.policy
+            .admit_turn("cron")
+            .expect("messages do not drain the turn bucket");
+    }
+
+    #[tokio::test]
+    async fn message_send_reports_missing_and_shelved_sessions_with_stable_kinds() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        type Shelve = (&'static str, fn(&mut Instance));
+        let shelves: [Shelve; 2] = [
+            ("session_archived", Instance::archive),
+            ("session_trashed", Instance::trash),
+        ];
+        let mut prior = Vec::new();
+        for (want, shelve) in shelves {
+            for structured in [false, true] {
+                let mut inst = Instance::new("shelved", "/tmp/aoe-msg-project");
+                inst.id = format!("{want}-{structured}");
+                if structured {
+                    inst.view = crate::session::View::Structured;
+                    inst.agent_name = Some("aoe-no-such-agent-msg".to_string());
+                }
+                shelve(&mut inst);
+                prior.push(inst);
+            }
+        }
+        let (deps, state, _dir) = test_deps_with_state(prior.clone());
+        let ctx = ctx_with(&["session.message"]);
+        for inst in &prior {
+            let want = if inst.is_archived() {
+                "session_archived"
+            } else {
+                "session_trashed"
+            };
+            let err = dispatch(
+                &deps,
+                &ctx,
+                "sessions.message.send",
+                &message_params(&inst.id, "ping"),
+            )
+            .await
+            .expect_err("a shelved session is never woken");
+            assert_eq!(kind(&err), want, "{}", inst.id);
+            assert_eq!(err.code, codes::FAILED_PRECONDITION, "{}", inst.id);
+            let instances = state.instances.read().await;
+            let after = instances.iter().find(|i| i.id == inst.id).unwrap();
+            assert_eq!(after.archived_at, inst.archived_at, "{}", inst.id);
+            assert_eq!(after.trashed_at, inst.trashed_at, "{}", inst.id);
+            assert_eq!(after.last_accessed_at, inst.last_accessed_at, "{}", inst.id);
+        }
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &message_params("sess-gone", "ping"),
+        )
+        .await
+        .expect_err("a missing session is an error");
+        assert_eq!(kind(&err), "session_not_found");
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn message_send_delivers_to_a_session_the_plugin_did_not_create() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, _state, _dir, cmds) = foreign_live_session("sess-msg-idle").await;
+        let out = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &message_params("sess-msg-idle", "PR #7 was merged"),
+        )
+        .await
+        .expect("any session is a valid target");
+        assert_eq!(
+            out,
+            serde_json::json!({ "disposition": "sent", "revived": false })
+        );
+        // The fake worker records on its own task, so wait for the observable result.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *cmds.lock().unwrap() != ["prompt"] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt must reach the worker, saw {:?}",
+                cmds.lock().unwrap()
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn message_send_queues_behind_a_busy_agent_instead_of_refusing() {
+        use crate::acp::state::Event;
+        use crate::acp::supervisor::BroadcastSink;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, state, _dir, _cmds) = foreign_live_session("sess-msg-busy").await;
+        let sink = crate::acp::supervisor::ChannelSink {
+            tx: state.acp_events_tx.clone(),
+            event_store: Arc::clone(&state.acp_event_store),
+            control_cache: Arc::clone(&state.acp_control_cache),
+        };
+        assert!(sink.publish_persisted(
+            "sess-msg-busy",
+            1,
+            &Event::UserPromptSent {
+                text: "the user's turn".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+            },
+        ));
+        let out = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &message_params("sess-msg-busy", "PR #7 was merged"),
+        )
+        .await
+        .expect("a busy agent queues the message");
+        assert_eq!(out["disposition"], "queued");
+        let queue = deps
+            .session_service
+            .queued_prompts_snapshot("sess-msg-busy")
+            .await;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text, "PR #7 was merged");
+        assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
+    }
+
+    #[tokio::test]
+    async fn message_send_marks_the_published_prompt_as_plugin_originated() {
+        use crate::acp::state::Event;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, state, _dir, _cmds) = foreign_live_session("sess-msg-origin").await;
+        dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &message_params("sess-msg-origin", "PR #7 was merged"),
+        )
+        .await
+        .expect("delivered");
+        let origin = state
+            .acp_event_store
+            .replay_from("sess-msg-origin", 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                Event::UserPromptSent { origin_plugin, .. } => Some(origin_plugin),
+                _ => None,
+            })
+            .expect("the prompt is persisted before it is forwarded");
+        assert_eq!(origin.as_deref(), Some("cron"));
+    }
+
+    #[tokio::test]
+    async fn message_send_wakes_a_parked_structured_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        type Park = (&'static str, fn(&mut Instance));
+        let parks: Vec<Park> = vec![
+            ("idle-dormant", |i| i.mark_idle_dormant()),
+            ("snoozed", |i| {
+                i.snoozed_until = Some(chrono::Utc::now() + chrono::Duration::hours(1))
+            }),
+            ("stopped, nothing to clear", |_| {}),
+        ];
+        for (label, park) in parks {
+            let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
+            parked.id = "sess-msg-parked".to_string();
+            parked.view = crate::session::View::Structured;
+            parked.agent_name = Some("aoe-no-such-agent-msg".to_string());
+            park(&mut parked);
+            let (deps, state, _dir) = test_deps_with_state(vec![parked]);
+            let result = dispatch(
+                &deps,
+                &ctx_with(&["session.message"]),
+                "sessions.message.send",
+                &message_params("sess-msg-parked", "wake up"),
+            )
+            .await;
+            // The fake agent cannot start, so the resume itself may fail; what matters is that
+            // the wake was attempted and not mistaken for a missing or busy session.
+            if let Err(err) = &result {
+                assert!(
+                    ["worker_not_ready", "internal"].contains(&kind(err).as_str())
+                        || err.code == codes::INTERNAL_ERROR,
+                    "{label}: {err:?}"
+                );
+            }
+            let instances = state.instances.read().await;
+            let inst = instances
+                .iter()
+                .find(|i| i.id == "sess-msg-parked")
+                .unwrap();
+            assert!(
+                !inst.is_idle_dormant() && !inst.is_snoozed(),
+                "{label}: the message clears the park"
+            );
+            assert!(inst.last_accessed_at.is_some(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn message_send_refuses_terminal_sessions_in_cityhall_mode() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut terminal = Instance::new("terminal", "/tmp/aoe-msg-project");
+        terminal.id = "sess-msg-terminal".to_string();
+        let (deps, _dir) = test_deps(vec![terminal]);
+        let cityhall = Arc::new(SessionRpcDeps {
+            session_service: deps.session_service.clone(),
+            policy: deps.policy.clone(),
+            profile: deps.profile.clone(),
+            cityhall_mode: true,
+            status_tx: deps.status_tx.clone(),
+        });
+        let err = dispatch(
+            &cityhall,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &message_params("sess-msg-terminal", "ping"),
+        )
+        .await
+        .expect_err("terminal input is closed in CityHall mode");
+        assert_eq!(kind(&err), "terminal_unavailable");
+        assert_eq!(err.code, codes::FAILED_PRECONDITION);
+    }
+
+    #[tokio::test]
+    async fn a_missed_deadline_does_not_cancel_the_delivery() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let err = within_deadline(std::time::Duration::from_millis(10), async move {
+            released.await.expect("released");
+            done.send(()).expect("test still waiting");
+            Ok(())
+        })
+        .await
+        .expect_err("the delivery is still blocked past the deadline");
+        assert_eq!(kind(&err), "delivery_timeout");
+        assert_eq!(err.code, codes::SERVICE_UNAVAILABLE);
+
+        release.send(()).expect("delivery task still alive");
+        tokio::time::timeout(std::time::Duration::from_secs(10), finished)
+            .await
+            .expect("the delivery must run to completion after the caller gave up")
+            .expect("delivery completed");
+    }
+
+    #[test]
+    fn terminal_send_errors_map_to_documented_kinds() {
+        let cases: Vec<(SendKeysError, &str)> = vec![
+            (SendKeysError::NotFound, "session_not_found"),
+            (SendKeysError::Gone, "session_not_found"),
+            (
+                SendKeysError::Blocked(crate::session::StartBlocked::Archived),
+                "session_archived",
+            ),
+            (
+                SendKeysError::Blocked(crate::session::StartBlocked::Trashed),
+                "session_trashed",
+            ),
+            (SendKeysError::NotRunning, "session_not_running"),
+            (
+                SendKeysError::Transient(Status::Starting),
+                "session_transient",
+            ),
+            (SendKeysError::ResumeFailed("sid-1".into()), "resume_failed"),
+        ];
+        for (err, want) in cases {
+            assert_eq!(kind(&map_terminal_error(err)), want);
+        }
+        let resume = map_terminal_error(SendKeysError::ResumeFailed("sid-1".into()));
+        assert_eq!(resume.data.unwrap()["resume_session_id"], "sid-1");
+    }
+
+    #[tokio::test]
+    async fn turn_send_maps_ownership_and_missing_session_without_leaking_locks() {
         let mut user_session = Instance::new("user-owned", "/tmp/aoe-2897-project");
         user_session.id = "sess-user".to_string();
         let mut other_session = Instance::new("other-owned", "/tmp/aoe-2897-project");
@@ -901,6 +1618,11 @@ mod tests {
             assert_eq!(err.code, expected_code, "{session}");
             assert_eq!(kind(&err), expected_kind, "{session}");
         }
+        assert_eq!(
+            deps.session_service.prompt_locks_len().await,
+            0,
+            "an id that was never admitted must not leave a lock-registry entry behind"
+        );
     }
 
     #[tokio::test]
@@ -940,6 +1662,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                None,
             )
             .await;
         drop(winner);
@@ -992,6 +1715,7 @@ mod tests {
             attachments: Vec::new(),
             prompt_id: None,
             synthesized: false,
+            origin_plugin: None,
         };
         for (label, events, expected) in [
             ("idle", vec![], crate::acp::dispatch::PromptDispatch::Sent),
@@ -1059,7 +1783,6 @@ mod tests {
         type Park = (&'static str, fn(&mut Instance));
         let parks: Vec<Park> = vec![
             ("idle-dormant", |i| i.mark_idle_dormant()),
-            ("archived", |i| i.archived_at = Some(chrono::Utc::now())),
             ("snoozed", |i| {
                 i.snoozed_until = Some(chrono::Utc::now() + chrono::Duration::hours(1))
             }),
@@ -1100,26 +1823,252 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_send_does_not_grow_the_lock_registry_for_nonexistent_sessions() {
-        let (deps, _dir) = test_deps(Vec::new());
-        let ctx = ctx_with(&["session.prompt"]);
+    async fn turn_send_denies_reviving_a_parked_session_at_the_concurrency_cap() {
+        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
+        let _home = crate::session::test_support::isolate_app_dir();
 
-        for i in 0..5 {
-            let err = dispatch(
+        // A successful wake clears snoozed/idle-dormant, so neither park kind can be treated as
+        // exempt: by the time a later resumability check would see the flag, it is gone. Idle
+        // and Stopped have no such flag to clear, but are just as capable of a dead worker.
+        type Park = (&'static str, fn(&mut Instance));
+        let parks: Vec<Park> = vec![
+            ("snoozed", |i| {
+                i.snoozed_until = Some(chrono::Utc::now() + chrono::Duration::hours(1))
+            }),
+            ("idle-dormant", |i| i.mark_idle_dormant()),
+            ("idle", |i| i.status = Status::Idle),
+            ("stopped", |i| i.status = Status::Stopped),
+        ];
+        for (label, park) in parks {
+            let mut prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS)
+                .map(|n| {
+                    let mut i = Instance::new("scheduled", "/tmp/aoe-4120-plugin");
+                    i.id = format!("sess-running-{n}");
+                    i.created_by_plugin = Some("cron".to_string());
+                    i.status = Status::Running;
+                    i
+                })
+                .collect();
+
+            let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
+            resting.id = "sess-resting".to_string();
+            resting.view = crate::session::View::Structured;
+            resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
+            resting.created_by_plugin = Some("cron".to_string());
+            park(&mut resting);
+            prior.push(resting);
+
+            let (deps, state, _dir) = test_deps_with_state(prior);
+            let ctx = ctx_with(&["session.prompt"]);
+
+            let err = match dispatch(
                 &deps,
                 &ctx,
                 "sessions.turn.send",
-                &serde_json::json!({ "session_id": format!("sess-gone-{i}"), "text": "hi" }),
+                &serde_json::json!({ "session_id": "sess-resting", "text": "wake up" }),
             )
             .await
-            .expect_err("must be refused");
-            assert_eq!(kind(&err), "session_not_found");
-        }
+            {
+                Err(e) => e,
+                Ok(_) => panic!("{label}: reviving into a full plugin quota must be denied"),
+            };
+            assert_eq!(err.code, codes::RATE_LIMITED, "{label}");
+            assert_eq!(kind(&err), "concurrency_limited", "{label}");
 
-        assert_eq!(
-            deps.session_service.prompt_locks_len().await,
-            0,
-            "an id that was never admitted must not leave a lock-registry entry behind"
+            let instances = state.instances.read().await;
+            let inst = instances.iter().find(|i| i.id == "sess-resting").unwrap();
+            let still_parked = match label {
+                "snoozed" => inst.is_snoozed(),
+                "idle-dormant" => inst.is_idle_dormant(),
+                "idle" => inst.status == Status::Idle,
+                "stopped" => inst.status == Status::Stopped,
+                _ => unreachable!("unlisted park kind {label}"),
+            };
+            assert!(
+                still_parked,
+                "{label}: a denied revival must leave the park in place"
+            );
+        }
+    }
+
+    /// #4116: a prompt never wakes an archived or trashed target. It neither consumes nor is
+    /// denied by the cap, leaves no pending mark, and leaves the row untouched.
+    #[tokio::test]
+    async fn turn_send_refuses_a_shelved_target_without_touching_the_cap() {
+        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let shelves: [(fn(&mut Instance), &str); 2] = [
+            (Instance::archive, "session_archived"),
+            (Instance::trash, "session_trashed"),
+        ];
+        for (shelve, want) in shelves {
+            let mut prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS)
+                .map(|n| {
+                    let mut i = Instance::new("scheduled", "/tmp/aoe-4120-plugin");
+                    i.id = format!("sess-running-{n}");
+                    i.created_by_plugin = Some("cron".to_string());
+                    i.status = Status::Running;
+                    i
+                })
+                .collect();
+
+            let mut shelved = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
+            shelved.id = "sess-shelved".to_string();
+            shelved.view = crate::session::View::Structured;
+            shelved.agent_name = Some("aoe-no-such-agent-4120".to_string());
+            shelved.created_by_plugin = Some("cron".to_string());
+            shelve(&mut shelved);
+            prior.push(shelved.clone());
+
+            let (deps, state, _dir) = test_deps_with_state(prior);
+            let err = dispatch(
+                &deps,
+                &ctx_with(&["session.prompt"]),
+                "sessions.turn.send",
+                &serde_json::json!({ "session_id": "sess-shelved", "text": "wake up" }),
+            )
+            .await
+            .expect_err("a shelved session must not be woken");
+            assert_eq!(kind(&err), want);
+            let instances = state.instances.read().await;
+            let inst = instances.iter().find(|i| i.id == "sess-shelved").unwrap();
+            assert!(!inst.plugin_revival_pending, "{want}");
+            assert_eq!(inst.archived_at, shelved.archived_at, "{want}");
+            assert_eq!(inst.trashed_at, shelved.trashed_at, "{want}");
+            assert_eq!(inst.last_accessed_at, shelved.last_accessed_at, "{want}");
+            assert!(!state.acp_supervisor.is_running("sess-shelved").await);
+        }
+    }
+
+    /// #4116: a peer that archived the stored row after the cap reservation still releases the
+    /// pending mark, so the refused revival does not hold a slot.
+    #[tokio::test]
+    async fn turn_send_releases_the_pending_mark_when_the_stored_row_was_archived() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut resting = Instance::new("parked-owned", "/tmp/aoe-4116-plugin");
+        resting.id = "sess-resting".to_string();
+        resting.source_profile = "default".to_string();
+        resting.view = crate::session::View::Structured;
+        resting.created_by_plugin = Some("cron".to_string());
+        resting.status = Status::Idle;
+        let mut peer = resting.clone();
+        peer.archive();
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![peer];
+                Ok(())
+            })
+            .unwrap();
+        let (deps, state, _dir) = test_deps_with_state(vec![resting]);
+
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.prompt"]),
+            "sessions.turn.send",
+            &serde_json::json!({ "session_id": "sess-resting", "text": "wake up" }),
+        )
+        .await
+        .expect_err("a row archived on disk must not be woken");
+        assert_eq!(kind(&err), "session_archived");
+        let instances = state.instances.read().await;
+        assert!(!instances[0].plugin_revival_pending);
+    }
+
+    /// The atomic property the pending mark exists for: a sibling revival already admitted
+    /// (marked pending under the write lock, but not yet reflected in `status` since nothing
+    /// in this synchronous test drives a real ACP event) must still fill the cap for a second,
+    /// independent `sessions.turn.send` call, exactly as if it were already `Running`.
+    #[tokio::test]
+    async fn turn_send_denies_reviving_a_session_while_a_sibling_is_still_pending() {
+        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
+        let _home = crate::session::test_support::isolate_app_dir();
+
+        let mut prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS - 1)
+            .map(|n| {
+                let mut i = Instance::new("scheduled", "/tmp/aoe-4120-plugin");
+                i.id = format!("sess-running-{n}");
+                i.created_by_plugin = Some("cron".to_string());
+                i.status = Status::Running;
+                i
+            })
+            .collect();
+
+        let mut already_pending = Instance::new("already-reviving", "/tmp/aoe-4120-plugin");
+        already_pending.id = "sess-already-pending".to_string();
+        already_pending.created_by_plugin = Some("cron".to_string());
+        already_pending.status = Status::Idle;
+        already_pending.plugin_revival_pending = true;
+        prior.push(already_pending);
+
+        let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
+        resting.id = "sess-resting".to_string();
+        resting.view = crate::session::View::Structured;
+        resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
+        resting.created_by_plugin = Some("cron".to_string());
+        resting.status = Status::Idle;
+        prior.push(resting);
+
+        let (deps, state, _dir) = test_deps_with_state(prior);
+        let ctx = ctx_with(&["session.prompt"]);
+
+        let err = match dispatch(
+            &deps,
+            &ctx,
+            "sessions.turn.send",
+            &serde_json::json!({ "session_id": "sess-resting", "text": "wake up" }),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("a pending-but-not-yet-counted sibling must still fill the cap"),
+        };
+        assert_eq!(err.code, codes::RATE_LIMITED);
+        assert_eq!(kind(&err), "concurrency_limited");
+
+        let instances = state.instances.read().await;
+        let resting = instances.iter().find(|i| i.id == "sess-resting").unwrap();
+        assert!(
+            !resting.plugin_revival_pending,
+            "a denied revival must not mark itself pending"
         );
+    }
+
+    /// A revival that never reaches `Running` (its worker never comes up, its agent doesn't
+    /// exist, ...) must not hold its slot forever: with no background timer to release it,
+    /// only the explicit clear on `send_turn`'s own failure stands between this and a leak.
+    #[tokio::test]
+    async fn turn_send_clears_the_pending_mark_when_the_revival_itself_fails() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
+        resting.id = "sess-resting".to_string();
+        resting.view = crate::session::View::Structured;
+        resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
+        resting.created_by_plugin = Some("cron".to_string());
+        resting.status = Status::Idle;
+        let (deps, state, _dir) = test_deps_with_state(vec![resting]);
+        let ctx = ctx_with(&["session.prompt"]);
+
+        let result = dispatch(
+            &deps,
+            &ctx,
+            "sessions.turn.send",
+            &serde_json::json!({ "session_id": "sess-resting", "text": "wake up" }),
+        )
+        .await;
+
+        let instances = state.instances.read().await;
+        let inst = instances.iter().find(|i| i.id == "sess-resting").unwrap();
+        match result {
+            Err(_) => assert!(
+                !inst.plugin_revival_pending,
+                "a failed revival must not hold its slot forever"
+            ),
+            Ok(_) => assert!(
+                inst.plugin_revival_pending,
+                "a successful revival stays pending until a real status lands"
+            ),
+        }
     }
 }

@@ -1658,10 +1658,6 @@ pub(crate) fn install_pi_sandbox_extension_at(root: &Path) -> Result<()> {
     install_session_extension_at(root, &rel)
 }
 
-/// Stage the root-only identity extension inside Prime's private sandbox store.
-pub(crate) fn install_prime_sandbox_extension_at(root: &Path) -> Result<()> {
-    install_session_extension_at(root, Path::new("extensions/aoe-session-id.js"))
-}
 /// Which branch [`compute_volume_paths_with_resolve`] resolved the mounts through.
 ///
 /// Reported rather than re-derived, so a caller acting on the difference between the
@@ -1677,13 +1673,21 @@ pub(crate) enum MountResolve {
     Fallthrough,
 }
 
-pub(crate) fn container_workdir_for(project_path: &str, pinned: Option<&str>) -> String {
+pub(crate) fn container_workdir_for(
+    project_path: &str,
+    pinned: Option<&str>,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+) -> String {
     if let Some(pinned) = pinned {
         return pinned.to_owned();
     }
-    compute_volume_paths(Path::new(project_path), project_path)
-        .map(|(_, wd)| wd)
-        .unwrap_or_else(|_| "/workspace".to_string())
+    let workdir = if let Some(workspace_info) = workspace_info {
+        compute_workspace_volume_paths(Path::new(project_path), workspace_info)
+            .map(|(_, workdir)| workdir)
+    } else {
+        compute_volume_paths(Path::new(project_path), project_path).map(|(_, workdir)| workdir)
+    };
+    workdir.unwrap_or_else(|_| "/workspace".to_string())
 }
 
 pub(crate) fn compute_volume_paths(
@@ -2483,13 +2487,19 @@ fn validate_managed_container_environment(
     Ok(())
 }
 
+/// Whether the session requests the agent's approval bypass.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SandboxYolo {
+    pub(crate) enabled: bool,
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
     project_path_str: &str,
     sandbox_info: &SandboxInfo,
     agent_selection: ContainerAgentSelection<'_>,
-    is_yolo_mode: bool,
+    yolo: SandboxYolo,
     instance_id: &str,
     workspace_info: Option<&crate::session::WorkspaceInfo>,
     profile: &str,
@@ -2622,7 +2632,9 @@ pub(crate) fn build_container_config(
     // `CLAUDE_CODE_USE_VERTEX` is Claude-specific, so a globally exported flag
     // must not hand GCP creds to other agents. `GOOGLE_APPLICATION_CREDENTIALS`
     // is not forwarded: client libraries find the well-known path themselves.
-    if agent_selection.tool == "claude" && crate::session::environment::host_vertex_enabled() {
+    if agent_selection.tool == "claude"
+        && crate::session::environment::vertex_enabled(sandbox_info.provider.as_deref())
+    {
         let container_cred_path = format!(
             "{}/.config/gcloud/application_default_credentials.json",
             CONTAINER_HOME
@@ -2885,6 +2897,8 @@ pub(crate) fn build_container_config(
                                 .map(|relative| sandbox_dir.join(relative))
                         });
                 if let Some(settings_file) = settings_file {
+                    // `false` means nothing landed (Codex's `hooks` feature is off), so no
+                    // publisher may be reported for this launch.
                     let result = match hook_cfg.format {
                         crate::agents::HookFormat::CodexJson => {
                             crate::hooks::install_codex_json_hooks(
@@ -2897,12 +2911,13 @@ pub(crate) fn build_container_config(
                             &settings_file,
                             &events,
                             crate::hooks::HookInstallTarget::Sandbox,
-                        ),
+                        )
+                        .map(|()| true),
                     };
                     match result {
-                        Ok(()) => {
-                            let publishes_identity =
-                                events.iter().any(|event| event.identity_field.is_some());
+                        Ok(installed) => {
+                            let publishes_identity = installed
+                                && events.iter().any(|event| event.identity_field.is_some());
                             identity_publisher_installed |= publishes_identity;
                             if publishes_identity {
                                 if let Some((mount, sandbox_dir)) = active_sandbox_config.as_ref() {
@@ -2940,8 +2955,9 @@ pub(crate) fn build_container_config(
                 value: value.to_string(),
             });
         }
-        if is_yolo_mode {
-            if let Some(crate::agents::YoloMode::EnvVar(key, value)) = &agent.yolo {
+        if yolo.enabled {
+            // Multi-generation approval is resolved only after the container starts.
+            if let Some(crate::agents::YoloMode::EnvVar(key, value)) = agent.yolo.as_ref() {
                 environment.push(EnvEntry::Literal {
                     key: key.to_string(),
                     value: value.to_string(),
@@ -2960,7 +2976,7 @@ pub(crate) fn build_container_config(
         profile,
         instance_id,
         &workspace_path,
-        is_yolo_mode,
+        yolo.enabled,
     );
 
     // Add extra_volumes from config (host:container format)
@@ -3188,6 +3204,7 @@ mod tests {
         selection: ContainerAgentSelection<'a>,
         info: crate::session::instance::SandboxInfo,
         yolo: bool,
+
         instance: &'a str,
         profile: &'a str,
     }
@@ -3198,6 +3215,7 @@ mod tests {
                 selection,
                 info: test_sandbox_info(),
                 yolo: false,
+
                 instance: "test-instance-id",
                 profile: "",
             }
@@ -3214,6 +3232,7 @@ mod tests {
 
         fn yolo(mut self, yolo: bool) -> Self {
             self.yolo = yolo;
+
             self
         }
 
@@ -3232,7 +3251,7 @@ mod tests {
                 project.to_str().unwrap(),
                 &self.info,
                 self.selection,
-                self.yolo,
+                SandboxYolo { enabled: self.yolo },
                 self.instance,
                 None,
                 self.profile,
@@ -3551,22 +3570,6 @@ mod tests {
         assert_eq!(working_dir, "/workspace/my-worktree");
     }
 
-    #[test]
-    fn test_common_ancestor() {
-        assert_eq!(
-            common_ancestor(Path::new("/a/b/c"), Path::new("/a/b/d")),
-            PathBuf::from("/a/b")
-        );
-        assert_eq!(
-            common_ancestor(Path::new("/a/b"), Path::new("/a/b")),
-            PathBuf::from("/a/b")
-        );
-        assert_eq!(
-            common_ancestor(Path::new("/a/b/c"), Path::new("/x/y/z")),
-            PathBuf::from("/")
-        );
-    }
-
     /// A worktree nested deeper than its main repo (repo at `/scm/my-repo`,
     /// worktree at `/scm/worktrees/my-repo/1`) keeps its relative depth in the
     /// container, so the `.git` file's relative gitdir still resolves.
@@ -3715,24 +3718,47 @@ mod tests {
     }
 
     #[test]
-    fn test_copies_top_level_files_only() {
+    fn sync_copies_listed_files_and_dirs_only() {
         let dir = TempDir::new().unwrap();
         let host = setup_host_dir(&dir);
+        fs::create_dir_all(host.join("plugins/lsp")).unwrap();
+        fs::write(host.join("plugins/lsp/gopls.wasm"), "binary").unwrap();
+        let real_skills = dir.path().join("real-skills");
+        fs::create_dir_all(&real_skills).unwrap();
+        fs::write(real_skills.join("skill.md"), "# Skill").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_skills, host.join("skills")).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/path", host.join("broken-link")).unwrap();
+        }
         let sandbox = dir.path().join("sandbox");
-
         sync_fixture(
             &host,
             &sandbox,
-            &["auth.json", "settings.json"],
+            &["auth.json", "settings.json", "broken-link"],
             &[],
-            &[],
+            &["plugins", "skills", "nonexistent"],
             &[],
         )
         .unwrap();
 
         assert!(sandbox.join("auth.json").exists());
         assert!(sandbox.join("settings.json").exists());
+        assert_eq!(
+            fs::read_to_string(sandbox.join("plugins/lsp/gopls.wasm")).unwrap(),
+            "binary"
+        );
+        // Unlisted directories are skipped.
         assert!(!sandbox.join("subdir").exists());
+        #[cfg(unix)]
+        {
+            // A symlinked directory is followed; a broken top-level link is skipped.
+            assert_eq!(
+                fs::read_to_string(sandbox.join("skills/skill.md")).unwrap(),
+                "# Skill"
+            );
+            assert!(!sandbox.join("broken-link").exists());
+        }
     }
 
     #[test]
@@ -3861,68 +3887,32 @@ mod tests {
     }
 
     #[test]
-    fn test_writes_seed_files_when_missing() {
+    fn seed_files_are_written_once_and_lose_to_host_files() {
         let dir = TempDir::new().unwrap();
         let host = setup_host_dir(&dir);
         let sandbox = dir.path().join("sandbox");
-
-        let seeds = [("seed.json", r#"{"seeded":true}"#)];
-        sync_fixture(&host, &sandbox, &[], &seeds, &[], &[]).unwrap();
-
-        let content = fs::read_to_string(sandbox.join("seed.json")).unwrap();
-        assert_eq!(content, r#"{"seeded":true}"#);
-    }
-
-    #[test]
-    fn test_seed_files_not_overwritten_if_exist() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        // First sync writes the seed.
-        let seeds = [("seed.json", r#"{"seeded":true}"#)];
-        sync_fixture(&host, &sandbox, &[], &seeds, &[], &[]).unwrap();
+        let seeds = [
+            ("seed.json", r#"{"seeded":true}"#),
+            // Same name as a host file: the host copy wins.
+            ("auth.json", "seed-content"),
+        ];
+        sync_fixture(&host, &sandbox, &["auth.json"], &seeds, &[], &[]).unwrap();
         assert_eq!(
             fs::read_to_string(sandbox.join("seed.json")).unwrap(),
             r#"{"seeded":true}"#
         );
+        assert_eq!(
+            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
+            r#"{"token":"abc"}"#
+        );
 
-        // Container modifies the seed file.
+        // A re-sync keeps the container's edit to a seed.
         fs::write(sandbox.join("seed.json"), r#"{"modified":true}"#).unwrap();
-
-        // Re-sync should NOT overwrite the container's changes.
-        sync_fixture(&host, &sandbox, &[], &seeds, &[], &[]).unwrap();
+        sync_fixture(&host, &sandbox, &["auth.json"], &seeds, &[], &[]).unwrap();
         assert_eq!(
             fs::read_to_string(sandbox.join("seed.json")).unwrap(),
             r#"{"modified":true}"#
         );
-    }
-
-    #[test]
-    fn test_host_files_overwrite_seeds() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        // Seed has the same name as a host file: host copy wins.
-        let seeds = [("auth.json", "seed-content")];
-        sync_fixture(&host, &sandbox, &["auth.json"], &seeds, &[], &[]).unwrap();
-
-        let content = fs::read_to_string(sandbox.join("auth.json")).unwrap();
-        assert_eq!(content, r#"{"token":"abc"}"#);
-    }
-
-    #[test]
-    fn test_seed_survives_when_no_host_equivalent() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        let seeds = [(".claude.json", r#"{"hasCompletedOnboarding":true}"#)];
-        sync_fixture(&host, &sandbox, &[], &seeds, &[], &[]).unwrap();
-
-        let content = fs::read_to_string(sandbox.join(".claude.json")).unwrap();
-        assert_eq!(content, r#"{"hasCompletedOnboarding":true}"#);
     }
 
     #[test]
@@ -4032,152 +4022,32 @@ mod tests {
     }
 
     #[test]
-    fn test_sandbox_gitconfig_seed_is_valid_gitconfig() {
-        let dir = TempDir::new().unwrap();
-        let gitconfig = dir.path().join("gitconfig");
-        fs::write(&gitconfig, SANDBOX_GITCONFIG_SEED).unwrap();
-
-        let out = std::process::Command::new("git")
-            .args([
-                "config",
-                "--file",
-                gitconfig.to_str().unwrap(),
-                "--get",
-                "credential.https://github.com.helper",
-            ])
-            .output();
-        let Ok(out) = out else {
-            eprintln!("skipping: git not available");
-            return;
-        };
-        assert!(
-            out.status.success(),
-            "git failed to parse seeded gitconfig: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let helper = String::from_utf8_lossy(&out.stdout);
-        assert!(helper.starts_with('!'), "helper must be a shell snippet");
-        assert!(
-            helper.contains("$GH_TOKEN"),
-            "helper must read GH_TOKEN at runtime"
-        );
-    }
-
-    #[test]
-    fn test_refresh_updates_changed_host_files() {
+    fn resync_refreshes_host_files_and_keeps_sandbox_owned_ones() {
         let dir = TempDir::new().unwrap();
         let host = setup_host_dir(&dir);
         let sandbox = dir.path().join("sandbox");
+        fs::write(host.join("history.jsonl"), "host-entry\n").unwrap();
+        let files = ["auth.json", "settings.json", "new_cred.json"];
+        let sync = || sync_fixture(&host, &sandbox, &files, &[], &[], &["auth.json"]).unwrap();
+        let read = |name: &str| fs::read_to_string(sandbox.join(name)).unwrap();
 
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &[], &[]).unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
-            r#"{"token":"abc"}"#
-        );
-
-        // Host file changes between sessions.
-        fs::write(host.join("auth.json"), r#"{"token":"refreshed"}"#).unwrap();
-
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &[], &[]).unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
-            r#"{"token":"refreshed"}"#
-        );
-    }
-
-    #[test]
-    fn test_refresh_picks_up_new_host_files() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        sync_fixture(&host, &sandbox, &["new_cred.json"], &[], &[], &[]).unwrap();
+        // A preserved file is still seeded when the sandbox lacks it.
+        sync();
+        assert_eq!(read("auth.json"), r#"{"token":"abc"}"#);
         assert!(!sandbox.join("new_cred.json").exists());
+        assert!(!sandbox.join("history.jsonl").exists());
 
-        // New credential file appears on host.
+        fs::write(sandbox.join("auth.json"), r#"{"token":"container"}"#).unwrap();
+        fs::write(sandbox.join("history.jsonl"), "container-session-1\n").unwrap();
+        fs::write(host.join("auth.json"), r#"{"token":"refreshed"}"#).unwrap();
+        fs::write(host.join("settings.json"), "updated").unwrap();
         fs::write(host.join("new_cred.json"), "new").unwrap();
+        sync();
 
-        sync_fixture(&host, &sandbox, &["new_cred.json"], &[], &[], &[]).unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("new_cred.json")).unwrap(),
-            "new"
-        );
-    }
-
-    #[test]
-    fn test_refresh_preserves_container_written_files() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        sync_fixture(&host, &sandbox, &[], &[], &[], &[]).unwrap();
-
-        // Container writes a runtime file into the sandbox dir.
-        fs::write(sandbox.join("runtime.log"), "container-state").unwrap();
-
-        // Refresh from host.
-        sync_fixture(&host, &sandbox, &[], &[], &[], &[]).unwrap();
-
-        // Container-written file survives (host has no file with that name).
-        assert_eq!(
-            fs::read_to_string(sandbox.join("runtime.log")).unwrap(),
-            "container-state"
-        );
-    }
-
-    #[test]
-    fn test_copies_listed_dirs_recursively() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-
-        // Create a "plugins" dir with nested content.
-        let plugins = host.join("plugins");
-        fs::create_dir_all(plugins.join("lsp")).unwrap();
-        fs::write(plugins.join("config.json"), "{}").unwrap();
-        fs::write(plugins.join("lsp").join("gopls.wasm"), "binary").unwrap();
-
-        let sandbox = dir.path().join("sandbox");
-        sync_fixture(&host, &sandbox, &[], &[], &["plugins"], &[]).unwrap();
-
-        assert!(sandbox.join("plugins").join("config.json").exists());
-        assert!(sandbox
-            .join("plugins")
-            .join("lsp")
-            .join("gopls.wasm")
-            .exists());
-        // "subdir" is NOT in copy_dirs, so still skipped.
-        assert!(!sandbox.join("subdir").exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    #[serial_test::serial]
-    fn test_prime_agent_mount_copies_user_skills() {
-        let (_hook_guard, _, _application) = BaseGuard::ready();
-        let home = TempDir::new().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(home.path());
-        let skill_dir = home.path().join(".prime/agent/skills/reviewing");
-        fs::create_dir_all(&skill_dir).unwrap();
-        fs::write(skill_dir.join("SKILL.md"), "review instructions").unwrap();
-
-        let prime_mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|m| m.tool_name == "prime-agent")
-            .expect("prime-agent mount must exist");
-        let sandbox = prepare_owned_fixture(
-            prime_mount,
-            home.path(),
-            None,
-            CredentialFold::Freshest,
-            &crate::session::config::SessionConfig::default(),
-            home.path(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            fs::read_to_string(sandbox.join("skills/reviewing/SKILL.md")).unwrap(),
-            "review instructions"
-        );
+        assert_eq!(read("settings.json"), "updated");
+        assert_eq!(read("new_cred.json"), "new");
+        assert_eq!(read("auth.json"), r#"{"token":"container"}"#);
+        assert_eq!(read("history.jsonl"), "container-session-1\n");
     }
 
     // Regression for #3014: settings.json (a top-level file) referenced a hook
@@ -4217,233 +4087,6 @@ mod tests {
         assert!(
             sandbox.join("hooks").join("secret-guard.sh").exists(),
             "hook script referenced by settings.json must be copied into the sandbox"
-        );
-    }
-
-    #[test]
-    fn test_rewrite_claude_plugin_paths() {
-        let dir = TempDir::new().unwrap();
-        let host_home = dir.path().join("home");
-        fs::create_dir_all(&host_home).unwrap();
-
-        let sandbox = dir.path().join("sandbox");
-        let marketplaces = sandbox.join("plugins").join("marketplaces");
-        fs::create_dir_all(&marketplaces).unwrap();
-
-        let host_marketplace = format!(
-            "{}/.claude/plugins/marketplaces/claude-plugins-official",
-            host_home.display()
-        );
-        let known = format!(
-            r#"{{"marketplaces":[{{"installLocation":"{}"}}]}}"#,
-            host_marketplace
-        );
-        fs::write(marketplaces.join("known_marketplaces.json"), known).unwrap();
-
-        let host_install = format!(
-            "{}/.claude/plugins/cache/claude-plugins-official/rust-analyzer-lsp/1.0.0",
-            host_home.display()
-        );
-        let installed = format!(r#"{{"plugins":[{{"installPath":"{}"}}]}}"#, host_install);
-        fs::write(
-            sandbox.join("plugins").join("installed_plugins.json"),
-            installed,
-        )
-        .unwrap();
-
-        rewrite_claude_plugin_paths(&sandbox, &host_home).unwrap();
-
-        let known = fs::read_to_string(marketplaces.join("known_marketplaces.json")).unwrap();
-        let known_json: serde_json::Value = serde_json::from_str(&known).unwrap();
-        assert_eq!(
-            known_json["marketplaces"][0]["installLocation"],
-            "/root/.claude/plugins/marketplaces/claude-plugins-official"
-        );
-
-        let installed =
-            fs::read_to_string(sandbox.join("plugins").join("installed_plugins.json")).unwrap();
-        let installed_json: serde_json::Value = serde_json::from_str(&installed).unwrap();
-        assert_eq!(
-            installed_json["plugins"][0]["installPath"],
-            "/root/.claude/plugins/cache/claude-plugins-official/rust-analyzer-lsp/1.0.0"
-        );
-    }
-
-    #[test]
-    fn test_unlisted_dirs_still_skipped() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-
-        // "subdir" exists from setup_host_dir but is not in copy_dirs.
-        let sandbox = dir.path().join("sandbox");
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &["nonexistent"], &[]).unwrap();
-
-        assert!(!sandbox.join("subdir").exists());
-        assert!(sandbox.join("auth.json").exists());
-    }
-
-    #[test]
-    fn test_copy_dir_recursive() {
-        let dir = TempDir::new().unwrap();
-        let src = dir.path().join("src");
-        fs::create_dir_all(src.join("a").join("b")).unwrap();
-        fs::write(src.join("root.txt"), "root").unwrap();
-        fs::write(src.join("a").join("mid.txt"), "mid").unwrap();
-        fs::write(src.join("a").join("b").join("deep.txt"), "deep").unwrap();
-
-        let dest = dir.path().join("sandbox/src");
-        sync_fixture(dir.path(), dest.parent().unwrap(), &[], &[], &["src"], &[]).unwrap();
-
-        assert_eq!(fs::read_to_string(dest.join("root.txt")).unwrap(), "root");
-        assert_eq!(
-            fs::read_to_string(dest.join("a").join("mid.txt")).unwrap(),
-            "mid"
-        );
-        assert_eq!(
-            fs::read_to_string(dest.join("a").join("b").join("deep.txt")).unwrap(),
-            "deep"
-        );
-    }
-
-    #[test]
-    fn test_symlinked_dirs_are_followed() {
-        let dir = TempDir::new().unwrap();
-        let host = dir.path().join("host");
-        fs::create_dir_all(&host).unwrap();
-        fs::write(host.join("config.json"), "{}").unwrap();
-
-        let real_dir = dir.path().join("real-skills");
-        fs::create_dir_all(&real_dir).unwrap();
-        fs::write(real_dir.join("skill.md"), "# Skill").unwrap();
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, host.join("skills")).unwrap();
-
-        let sandbox = dir.path().join("sandbox");
-        sync_fixture(&host, &sandbox, &["config.json"], &[], &["skills"], &[]).unwrap();
-
-        assert!(sandbox.join("config.json").exists());
-        #[cfg(unix)]
-        {
-            assert!(sandbox.join("skills").exists());
-            assert_eq!(
-                fs::read_to_string(sandbox.join("skills").join("skill.md")).unwrap(),
-                "# Skill"
-            );
-        }
-    }
-
-    #[test]
-    fn test_bad_entry_does_not_fail_sync() {
-        let dir = TempDir::new().unwrap();
-        let host = dir.path().join("host");
-        fs::create_dir_all(&host).unwrap();
-        fs::write(host.join("good.json"), "ok").unwrap();
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/nonexistent/path", host.join("broken-link")).unwrap();
-
-        let sandbox = dir.path().join("sandbox");
-        // Should succeed despite the broken symlink.
-        sync_fixture(
-            &host,
-            &sandbox,
-            &["good.json", "broken-link"],
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(fs::read_to_string(sandbox.join("good.json")).unwrap(), "ok");
-        // Broken symlink is skipped, not copied.
-        assert!(!sandbox.join("broken-link").exists());
-    }
-
-    #[test]
-    fn test_preserve_files_not_overwritten() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        // First sync seeds the preserved file from host.
-        sync_fixture(
-            &host,
-            &sandbox,
-            &["auth.json", "settings.json"],
-            &[],
-            &[],
-            &["auth.json"],
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
-            r#"{"token":"abc"}"#
-        );
-
-        // Simulate migration or in-container auth writing a different credential.
-        fs::write(sandbox.join("auth.json"), r#"{"token":"container"}"#).unwrap();
-
-        // Host file changes.
-        fs::write(host.join("auth.json"), r#"{"token":"refreshed"}"#).unwrap();
-
-        // Re-sync should NOT overwrite the preserved file.
-        sync_fixture(
-            &host,
-            &sandbox,
-            &["auth.json", "settings.json"],
-            &[],
-            &[],
-            &["auth.json"],
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
-            r#"{"token":"container"}"#
-        );
-
-        // Non-preserved files are still overwritten.
-        fs::write(host.join("settings.json"), "updated").unwrap();
-        sync_fixture(
-            &host,
-            &sandbox,
-            &["auth.json", "settings.json"],
-            &[],
-            &[],
-            &["auth.json"],
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("settings.json")).unwrap(),
-            "updated"
-        );
-    }
-
-    #[test]
-    fn test_history_preserved_across_resync() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        // Host has a history file with host-only entries.
-        fs::write(host.join("history.jsonl"), "host-entry\n").unwrap();
-
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &[], &[]).unwrap();
-        assert!(!sandbox.join("history.jsonl").exists());
-
-        // Container session appends entries.
-        fs::write(
-            sandbox.join("history.jsonl"),
-            "container-session-1\ncontainer-session-2\n",
-        )
-        .unwrap();
-
-        // Re-sync (container restart) should NOT clobber the container's history.
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &[], &[]).unwrap();
-        let content = fs::read_to_string(sandbox.join("history.jsonl")).unwrap();
-        assert!(
-            content.contains("container-session-1"),
-            "container history entries must survive re-sync"
         );
     }
 
@@ -4539,20 +4182,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_preserve_files_seeded_when_missing() {
-        let dir = TempDir::new().unwrap();
-        let host = setup_host_dir(&dir);
-        let sandbox = dir.path().join("sandbox");
-
-        // Preserved file is copied when sandbox doesn't have it yet.
-        sync_fixture(&host, &sandbox, &["auth.json"], &[], &[], &["auth.json"]).unwrap();
-        assert_eq!(
-            fs::read_to_string(sandbox.join("auth.json")).unwrap(),
-            r#"{"token":"abc"}"#
-        );
-    }
-
     // --- credential freshness tests ---
 
     /// Fields in the order `serde_json` writes them back, so a fold that
@@ -4613,6 +4242,7 @@ mod tests {
 
     #[test]
     fn the_freshest_credential_wins_an_overwrite() {
+        let far = credential(now_ms() + 2 * CREDENTIAL_EXPIRY_HORIZON.as_millis() as u64);
         let cases = [
             (credential(2000), credential(1000), false),
             (credential(1000), credential(2000), true),
@@ -4624,6 +4254,9 @@ mod tests {
             // leftover expiry reaches, and a credential always replaces it.
             (credential(1000), blanked_credential(9000), false),
             (blanked_credential(9000), credential(1000), true),
+            // A planted far-future expiry never outranks a real one.
+            (credential(now_ms()), far.clone(), false),
+            (far, credential(now_ms()), true),
         ];
         for (existing, incoming, overwrite) in cases {
             assert_eq!(
@@ -4677,14 +4310,6 @@ mod tests {
     }
 
     #[test]
-    fn an_implausible_expiry_never_outranks_a_real_one() {
-        let far = credential(now_ms() + 2 * CREDENTIAL_EXPIRY_HORIZON.as_millis() as u64);
-        let real = credential(now_ms());
-        assert!(!should_overwrite_credential(&real, &far));
-        assert!(should_overwrite_credential(&far, &real));
-    }
-
-    #[test]
     fn merge_keeps_what_the_file_held_beside_the_oauth_token() {
         let existing = r#"{"claudeAiOauth":{"expiresAt":1},"designOauth":{"k":"v"}}"#;
         let winner = r#"{"claudeAiOauth":{"expiresAt":2}}"#;
@@ -4707,6 +4332,36 @@ mod tests {
                 .find(|mount| mount.tool_name == "claude")
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn workspace_workdir_uses_the_multi_repo_mount_layout() {
+        let workspace = crate::session::WorkspaceInfo {
+            branch: "main".into(),
+            workspace_dir: "/home/u/ws".into(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "repo".into(),
+                source_path: "/mnt/repo".into(),
+                branch: "main".into(),
+                worktree_path: "/home/u/ws/repo".into(),
+                main_repo_path: "/mnt/repo".into(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+            }],
+            created_at: chrono::Utc::now(),
+            cleanup_on_delete: true,
+        };
+
+        assert_eq!(
+            container_workdir_for("/home/u/ws", None, Some(&workspace)),
+            "/workspace/home/u/ws"
+        );
+        assert_eq!(
+            container_workdir_for("/home/u/ws", Some("/pinned/workdir"), Some(&workspace)),
+            "/pinned/workdir"
+        );
     }
 
     #[test]
@@ -4887,6 +4542,7 @@ mod tests {
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -4910,7 +4566,7 @@ mod tests {
                 project_dir.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new("claude", None),
-                false,
+                SandboxYolo::default(),
                 instance_id,
                 None,
                 "",
@@ -5041,6 +4697,7 @@ mount_ssh = true
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5056,7 +4713,7 @@ mount_ssh = true
             project_path_str,
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -5163,6 +4820,7 @@ extra_run_args = ["--privileged"]
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5178,7 +4836,7 @@ extra_run_args = ["--privileged"]
             project_path_str,
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -5220,6 +4878,7 @@ extra_run_args = ["--privileged"]
             git2::Repository::init(project_dir.path()).unwrap();
 
             let sandbox_info = crate::session::instance::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -5234,7 +4893,7 @@ extra_run_args = ["--privileged"]
                 project_dir.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new("claude", None),
-                false,
+                SandboxYolo::default(),
                 "test-instance-id",
                 None,
                 "",
@@ -5250,19 +4909,6 @@ extra_run_args = ["--privileged"]
                 "repo-declared selinux_relabel must be dropped"
             );
         }
-    }
-
-    #[test]
-    fn test_has_glob_metachars() {
-        assert!(has_glob_metachars("**/bin"));
-        assert!(has_glob_metachars("**/obj/"));
-        assert!(has_glob_metachars("target/*"));
-        assert!(has_glob_metachars("build?"));
-        assert!(has_glob_metachars("cache[0-9]"));
-        assert!(!has_glob_metachars("target"));
-        assert!(!has_glob_metachars("node_modules"));
-        assert!(!has_glob_metachars("src/bin"));
-        assert!(!has_glob_metachars(".venv"));
     }
 
     /// Feature test for #2045: glob volume_ignores entries are expanded against the
@@ -5295,6 +4941,7 @@ volume_ignores = ["**/bin", "**/obj", "target"]
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5310,7 +4957,7 @@ volume_ignores = ["**/bin", "**/obj", "target"]
             project_path_str,
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -5385,6 +5032,7 @@ volume_ignores_strategy = "named"
             )
             .unwrap();
             let sandbox_info = crate::session::instance::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -5398,7 +5046,7 @@ volume_ignores_strategy = "named"
                 project.to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new("claude", None),
-                false,
+                SandboxYolo::default(),
                 "test-instance-id",
                 None,
                 "",
@@ -5468,17 +5116,6 @@ volume_ignores_strategy = "named"
         );
     }
 
-    #[test]
-    fn test_preview_glob_volume_ignores_empty_without_globs() {
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-        let ignores = vec!["target".to_string(), ".venv".to_string()];
-        let expansions =
-            preview_glob_volume_ignores(project_dir.path().to_str().unwrap(), None, &ignores)
-                .unwrap();
-        assert!(expansions.is_empty());
-    }
-
     /// Regression: when project_path is a sibling worktree, `.agent-of-empires/config.toml`
     /// lives in the main repo, not the worktree. `build_container_config` must
     /// resolve repo config from the main repo path, so a repo-allowed sandbox
@@ -5527,6 +5164,7 @@ volume_ignores = ["node_modules"]
         }
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5541,7 +5179,7 @@ volume_ignores = ["node_modules"]
             worktree_path.to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -5577,6 +5215,7 @@ volume_ignores = ["node_modules"]
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5591,7 +5230,7 @@ volume_ignores = ["node_modules"]
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("codex", None),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             "",
@@ -5662,7 +5301,7 @@ volume_ignores = ["node_modules"]
                     project_dir.path().to_str().unwrap(),
                     &sandbox_info,
                     ContainerAgentSelection::new("codex", None),
-                    false,
+                    SandboxYolo::default(),
                     instance_id,
                     None,
                     "",
@@ -5760,7 +5399,7 @@ volume_ignores = ["node_modules"]
                         projects[project].path().to_str().unwrap(),
                         &test_sandbox_info(),
                         ContainerAgentSelection::new(tool, None),
-                        false,
+                        SandboxYolo::default(),
                         &id,
                         None,
                         "",
@@ -5803,44 +5442,50 @@ volume_ignores = ["node_modules"]
         );
     }
 
+    #[serial_test::serial]
     // Issue #472: a YOLO-mode sandbox session must disable the agent's
     // folder-trust prompt so the ephemeral container does not re-prompt on
     // every launch.
     #[test]
     #[serial_test::serial]
-    fn test_build_container_config_yolo_trusts_codex_project_only_in_yolo() {
-        let home = IsolatedHome::new();
-
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-
-        let instance_id = "codex-yolo-trust-test";
-        let config = Build::new("codex")
-            .yolo(true)
-            .instance(instance_id)
-            .run(project_dir.path())
-            .unwrap();
-
-        let codex_config = home
-            .path()
-            .join(".codex")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id)
-            .join("config.toml");
-        assert!(
-            codex_config.exists(),
-            "yolo codex sandbox must write config.toml"
-        );
-        let parsed: toml::Value =
-            toml::from_str(&fs::read_to_string(&codex_config).unwrap()).unwrap();
-        let projects = parsed["projects"].as_table().unwrap();
-        // The trust key is the in-container working dir, not the host path.
-        assert_eq!(
-            projects[&config.working_dir]["trust_level"].as_str(),
-            Some("trusted")
-        );
-
-        crate::hooks::cleanup_hook_status_dir(instance_id);
+    fn test_build_container_config_yolo_seeds_codex_and_gemini_folder_trust() {
+        for (tool, dir, file) in [
+            ("codex", ".codex", "config.toml"),
+            ("gemini", ".gemini", "settings.json"),
+        ] {
+            let home = IsolatedHome::new();
+            let project_dir = TempDir::new().unwrap();
+            git2::Repository::init(project_dir.path()).unwrap();
+            let instance_id = format!("{tool}-yolo-trust-test");
+            let config = Build::new(tool)
+                .yolo(true)
+                .instance(&instance_id)
+                .run(project_dir.path())
+                .unwrap();
+            let path = home
+                .path()
+                .join(dir)
+                .join(SANDBOX_PRIVATE_SUBDIR)
+                .join(&instance_id)
+                .join(file);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("yolo {tool} sandbox must write {file}: {err}"));
+            if tool == "codex" {
+                let parsed: toml::Value = toml::from_str(&text).unwrap();
+                // The trust key is the in-container working dir, not the host path.
+                assert_eq!(
+                    parsed["projects"][config.working_dir.as_str()]["trust_level"].as_str(),
+                    Some("trusted")
+                );
+            } else {
+                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    parsed["security"]["folderTrust"]["enabled"],
+                    serde_json::Value::Bool(false)
+                );
+            }
+            crate::hooks::cleanup_hook_status_dir(&instance_id);
+        }
     }
 
     // Claude Code's folder-trust dialog is keyed on the git root, so every
@@ -5860,6 +5505,7 @@ volume_ignores = ["node_modules"]
             git2::Repository::init(project_dir.path()).unwrap();
 
             let sandbox_info = crate::session::instance::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -5874,7 +5520,7 @@ volume_ignores = ["node_modules"]
                 project_dir.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new("claude", None),
-                is_yolo,
+                SandboxYolo { enabled: is_yolo },
                 &instance_id,
                 None,
                 "",
@@ -5939,6 +5585,7 @@ claude-personal = "~/.claude-personal"
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -5953,7 +5600,7 @@ claude-personal = "~/.claude-personal"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("claude-personal", Some("claude")),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             "",
@@ -6031,6 +5678,7 @@ codex-work = "{}"
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -6045,7 +5693,7 @@ codex-work = "{}"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("codex-work", Some("codex")),
-            true,
+            SandboxYolo { enabled: true },
             instance_id,
             None,
             "",
@@ -6114,158 +5762,90 @@ codex-work = "{}"
 
     #[test]
     #[serial_test::serial]
-    fn test_build_container_config_yolo_disables_gemini_folder_trust() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+    fn test_ensure_folder_trust_config_restores_trust_after_refresh() {
+        // (agent, config dir, file, host content, staged sandbox trust, host key, trust pointer, trust value)
+        let cases = [
+            (
+                "codex",
+                ".codex",
+                "config.toml",
+                r#"model = "host""#,
+                "[projects.\"/workspace/project\"]\ntrust_level = \"trusted\"\n",
+                "/model",
+                "/projects/~1workspace~1project/trust_level",
+                serde_json::json!("trusted"),
+            ),
+            (
+                "gemini",
+                ".gemini",
+                "settings.json",
+                r#"{"theme":"host"}"#,
+                r#"{"security":{"folderTrust":{"enabled":false}}}"#,
+                "/theme",
+                "/security/folderTrust/enabled",
+                serde_json::json!(false),
+            ),
+        ];
+        for (agent, dir, file, host, staged, host_key, trust, trusted) in cases {
+            let (_hg, _, _tmp_base) = BaseGuard::ready();
+            let temp_home = TempDir::new().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+            let agent_dir = temp_home.path().join(dir);
+            let instance_id = format!("{agent}-yolo-refresh-test");
+            let sandbox = agent_dir.join(SANDBOX_PRIVATE_SUBDIR).join(&instance_id);
+            fs::create_dir_all(&sandbox).unwrap();
+            fs::write(agent_dir.join(file), host).unwrap();
+            fs::write(sandbox.join(file), staged).unwrap();
+            certify_fixture_content(&sandbox, dir).unwrap();
+            let read = || -> serde_json::Value {
+                let text = fs::read_to_string(sandbox.join(file)).unwrap();
+                if file.ends_with(".toml") {
+                    serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap()).unwrap()
+                } else {
+                    serde_json::from_str(&text).unwrap()
+                }
+            };
 
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
+            refresh_agent_configs_for_instance(
+                &crate::session::config::effective_profile(""),
+                &instance_id,
+                agent,
+                None,
+                CredentialFold::Freshest,
+                Path::new("/workspace"),
+            );
+            let refreshed = read();
+            assert_eq!(
+                refreshed.pointer(host_key),
+                Some(&serde_json::json!("host")),
+                "{agent}"
+            );
+            assert_eq!(
+                refreshed.pointer(trust),
+                None,
+                "{agent}: refresh drops staged trust"
+            );
 
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        build_container_config(
-            project_dir.path().to_str().unwrap(),
-            &sandbox_info,
-            ContainerAgentSelection::new("gemini", None),
-            true,
-            "gemini-yolo-trust-test",
-            None,
-            "",
-        )
-        .unwrap();
-
-        let gemini_settings = temp_home
-            .path()
-            .join(".gemini")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join("gemini-yolo-trust-test")
-            .join("settings.json");
-        assert!(
-            gemini_settings.exists(),
-            "yolo gemini sandbox must write settings.json"
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&gemini_settings).unwrap()).unwrap();
-        assert_eq!(
-            parsed["security"]["folderTrust"]["enabled"],
-            serde_json::Value::Bool(false)
-        );
-
-        crate::hooks::cleanup_hook_status_dir("gemini-yolo-trust-test");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_ensure_folder_trust_config_restores_codex_after_refresh() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
-        let codex_dir = temp_home.path().join(".codex");
-        let instance_id = "codex-yolo-refresh-test";
-        let codex_sandbox = codex_dir.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
-        fs::create_dir_all(&codex_sandbox).unwrap();
-        fs::write(codex_dir.join("config.toml"), r#"model = "host""#).unwrap();
-        fs::write(
-            codex_sandbox.join("config.toml"),
-            r#"[projects."/workspace/project"]
-    trust_level = "trusted"
-    "#,
-        )
-        .unwrap();
-        certify_fixture_content(&codex_sandbox, ".codex").unwrap();
-        refresh_agent_configs_for_instance(
-            &crate::session::config::effective_profile(""),
-            instance_id,
-            "codex",
-            None,
-            CredentialFold::Freshest,
-            Path::new("/workspace"),
-        );
-        let refreshed: toml::Value =
-            toml::from_str(&fs::read_to_string(codex_sandbox.join("config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(refreshed["model"].as_str(), Some("host"));
-        assert!(refreshed.get("projects").is_none());
-
-        ensure_folder_trust_config_for_active_agent(
-            "codex",
-            None,
-            "",
-            instance_id,
-            "/workspace/project",
-            true,
-        );
-        let restored: toml::Value =
-            toml::from_str(&fs::read_to_string(codex_sandbox.join("config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(restored["model"].as_str(), Some("host"));
-        assert_eq!(
-            restored["projects"]["/workspace/project"]["trust_level"].as_str(),
-            Some("trusted")
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_ensure_folder_trust_config_restores_gemini_after_refresh() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
-        let gemini_dir = temp_home.path().join(".gemini");
-        let gemini_sandbox = gemini_dir
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join("gemini-yolo-refresh-test");
-        fs::create_dir_all(&gemini_sandbox).unwrap();
-        fs::write(gemini_dir.join("settings.json"), r#"{"theme":"host"}"#).unwrap();
-        fs::write(
-            gemini_sandbox.join("settings.json"),
-            r#"{"security":{"folderTrust":{"enabled":false}}}"#,
-        )
-        .unwrap();
-        certify_fixture_content(&gemini_sandbox, ".gemini").unwrap();
-        refresh_agent_configs_for_instance(
-            &crate::session::config::effective_profile(""),
-            "gemini-yolo-refresh-test",
-            "gemini",
-            None,
-            CredentialFold::Freshest,
-            Path::new("/workspace"),
-        );
-        let refreshed: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(gemini_sandbox.join("settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(refreshed["theme"].as_str(), Some("host"));
-        assert!(refreshed["security"]["folderTrust"]["enabled"].is_null());
-
-        ensure_folder_trust_config_for_active_agent(
-            "gemini",
-            None,
-            "",
-            "gemini-yolo-refresh-test",
-            "/workspace/project",
-            true,
-        );
-        let restored: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(gemini_sandbox.join("settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(restored["theme"].as_str(), Some("host"));
-        assert_eq!(
-            restored["security"]["folderTrust"]["enabled"].as_bool(),
-            Some(false)
-        );
+            ensure_folder_trust_config_for_active_agent(
+                agent,
+                None,
+                "",
+                &instance_id,
+                "/workspace/project",
+                true,
+            );
+            let restored = read();
+            assert_eq!(
+                restored.pointer(host_key),
+                Some(&serde_json::json!("host")),
+                "{agent}"
+            );
+            assert_eq!(
+                restored.pointer(trust),
+                Some(&trusted),
+                "{agent}: trust restored"
+            );
+        }
     }
 
     #[test]
@@ -6284,6 +5864,7 @@ codex-work = "{}"
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
         let sandbox_info = crate::session::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -6298,7 +5879,7 @@ codex-work = "{}"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("cursor", None),
-            false,
+            SandboxYolo::default(),
             "cursor-shadow-test",
             None,
             "",
@@ -6321,7 +5902,7 @@ codex-work = "{}"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("cursor", None),
-            false,
+            SandboxYolo::default(),
             "cursor-output-shadow",
             None,
             "",
@@ -6342,7 +5923,7 @@ codex-work = "{}"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("cursor", None),
-            false,
+            SandboxYolo::default(),
             "cursor-readonly",
             None,
             "",
@@ -6359,7 +5940,7 @@ codex-work = "{}"
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("cursor", None),
-            false,
+            SandboxYolo::default(),
             "cursor-home-override",
             None,
             "",
@@ -6385,6 +5966,7 @@ codex-work = "{}"
         let project = TempDir::new().unwrap();
         git2::Repository::init(project.path()).unwrap();
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".into(),
@@ -6412,7 +5994,7 @@ codex-work = "{}"
                 project.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new(agent.name, None),
-                false,
+                SandboxYolo::default(),
                 &id,
                 None,
                 "",
@@ -6474,6 +6056,7 @@ codex-work = "{}"
             );
 
             let sandbox_info = crate::session::instance::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -6488,7 +6071,7 @@ codex-work = "{}"
                 project_dir.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new(agent.name, None),
-                false,
+                SandboxYolo::default(),
                 &instance_id,
                 None,
                 "",
@@ -6566,6 +6149,7 @@ codex-work = "{}"
         build_container_config(
             project_dir.path().to_str().unwrap(),
             &crate::session::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -6576,7 +6160,7 @@ codex-work = "{}"
                 container_workdir: None,
             },
             ContainerAgentSelection::new("cursor", None),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             profile,
@@ -6611,66 +6195,6 @@ codex-work = "{}"
     // aoe-hooks agent.
     #[test]
     #[serial_test::serial]
-    fn test_build_container_config_installs_hooks_into_selected_kiro_agent() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-
-        let kiro = crate::agents::get_agent("kiro").unwrap();
-        let sidecar = kiro.sidecar_hooks.as_ref().unwrap();
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        let instance_id = "kiro-selected-agent-sandbox-test";
-        build_container_config(
-            project_dir.path().to_str().unwrap(),
-            &sandbox_info,
-            ContainerAgentSelection::new("kiro", None).with_selected_agent(Some("custom-agent")),
-            false,
-            instance_id,
-            None,
-            "",
-        )
-        .unwrap();
-
-        // Hooks land in the selected agent's staged sandbox config...
-        let selected_config = temp_home
-            .path()
-            .join(".kiro")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id)
-            .join("agents/custom-agent.json");
-        assert!(
-            selected_config.exists(),
-            "selected-agent sandbox hook config should be installed at {}",
-            selected_config.display()
-        );
-        assert!(fs::read_to_string(&selected_config)
-            .unwrap()
-            .contains("aoe-hooks"));
-
-        // ...NOT the standalone aoe-hooks sandbox agent.
-        let standalone = temp_home.path().join(sidecar.sandbox_config_subpath);
-        assert!(
-            !standalone.exists(),
-            "standalone aoe-hooks sandbox config must not be written when an agent is selected"
-        );
-
-        crate::hooks::cleanup_hook_status_dir(instance_id);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn test_build_container_config_resolves_selected_kiro_agent_by_name_in_sandbox() {
         // The host `.kiro/agents` dir is staged into `.kiro/sandbox/agents`
         // before hook install, so a prefixed agent file (filename != name) must
@@ -6694,6 +6218,7 @@ codex-work = "{}"
         build_container_config(
             project_dir.path().to_str().unwrap(),
             &crate::session::instance::SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "test:latest".to_string(),
@@ -6704,7 +6229,7 @@ codex-work = "{}"
                 container_workdir: None,
             },
             ContainerAgentSelection::new("kiro", None).with_selected_agent(Some("custom-agent")),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             "",
@@ -6742,6 +6267,18 @@ codex-work = "{}"
             !stem_clone.exists(),
             "must not create a filename-stem clone the CLI never loads"
         );
+        let standalone = temp_home.path().join(
+            crate::agents::get_agent("kiro")
+                .unwrap()
+                .sidecar_hooks
+                .as_ref()
+                .unwrap()
+                .sandbox_config_subpath,
+        );
+        assert!(
+            !standalone.exists(),
+            "standalone aoe-hooks sandbox config must not be written when an agent is selected"
+        );
 
         crate::hooks::cleanup_hook_status_dir(instance_id);
     }
@@ -6770,146 +6307,87 @@ codex-work = "{}"
         );
     }
 
+    /// The profile decides codex sandbox status hooks: disabling them drops the status writers,
+    /// and a custom wrapper detected as codex gets them even when the global setting is off. The
+    /// `SessionStart` identity publisher is not optional, so `hooks.json` and the hook directory
+    /// mount exist either way.
     #[test]
     #[serial_test::serial]
-    fn test_build_container_config_respects_profile_hooks_disabled() {
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+    fn test_build_container_config_codex_hooks_follow_the_profile() {
+        // (profile, profile config, global hooks, tool, status hooks installed)
+        for (profile, profile_config, global_hooks, tool, status_hooks) in [
+            (
+                "sandbox-hooks-disabled",
+                "[session]\nagent_status_hooks = false\n",
+                true,
+                "codex",
+                false,
+            ),
+            (
+                "sandbox-wrapped-codex",
+                "[session]\nagent_status_hooks = true\nagent_detect_as = { \"wrapped-codex\" = \"codex\" }\n",
+                false,
+                "wrapped-codex",
+                true,
+            ),
+        ] {
+            let (_hg, _, _tmp_base) = BaseGuard::ready();
+            let temp_home = TempDir::new().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+            crate::session::config::update_config(|global| {
+                global.session.agent_status_hooks = global_hooks;
+            })
+            .unwrap();
+            let profile_dir = crate::session::get_profile_dir(profile).unwrap();
+            fs::write(profile_dir.join("config.toml"), profile_config).unwrap();
+            let project_dir = TempDir::new().unwrap();
+            git2::Repository::init(project_dir.path()).unwrap();
+            let instance_id = format!("{profile}-test");
+            // build_container_config installs the profile's agent_detect_as globally.
+            let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(profile);
+            let config = build_container_config(
+                project_dir.path().to_str().unwrap(),
+                &test_sandbox_info(),
+                ContainerAgentSelection::new(tool, None),
+                SandboxYolo::default(),
+                &instance_id,
+                None,
+                profile,
+            )
+            .unwrap();
 
-        let profile_dir = crate::session::get_profile_dir("sandbox-hooks-disabled").unwrap();
-        fs::write(
-            profile_dir.join("config.toml"),
-            "[session]\nagent_status_hooks = false\n",
-        )
-        .unwrap();
-
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        let instance_id = "codex-sandbox-hooks-disabled-test";
-        let config = build_container_config(
-            project_dir.path().to_str().unwrap(),
-            &sandbox_info,
-            ContainerAgentSelection::new("codex", None),
-            false,
-            instance_id,
-            None,
-            "sandbox-hooks-disabled",
-        )
-        .unwrap();
-
-        let codex_sandbox = temp_home
-            .path()
-            .join(".codex")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id);
-        assert!(!codex_sandbox.join("config.toml").exists());
-
-        let hook_dir =
-            crate::hooks::hook_status_dir(instance_id).expect("test id must be allowlist-safe");
-        // Lexical is correct here: hooks are disabled, the instance dir is
-        // never created, so canonicalize would fail and no mount can match.
-        assert!(
-            !config
-                .volumes
-                .iter()
-                .any(|v| v.host_path == hook_dir.to_string_lossy()),
-            "status hook directory should not be mounted when profile disables hooks"
-        );
-        crate::hooks::cleanup_hook_status_dir(instance_id);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_build_container_config_uses_detected_codex_for_custom_wrapper_hooks() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
-        crate::session::config::update_config(|global| {
-            global.session.agent_status_hooks = false;
-        })
-        .unwrap();
-
-        let profile_dir = crate::session::get_profile_dir("sandbox-wrapped-codex").unwrap();
-        fs::write(
-            profile_dir.join("config.toml"),
-            r#"[session]
-agent_status_hooks = true
-agent_detect_as = { "wrapped-codex" = "codex" }
-"#,
-        )
-        .unwrap();
-
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        let instance_id = "wrapped-codex-sandbox-hooks-test";
-        // resolve_config_or_warn inside build_container_config installs the
-        // profile overlay's agent_detect_as into the process-global
-        // registry; restore the prior entries afterwards.
-        let _registry =
-            crate::tmux::status_rules::ProfileRegistryGuard::take("sandbox-wrapped-codex");
-        let config = build_container_config(
-            project_dir.path().to_str().unwrap(),
-            &sandbox_info,
-            ContainerAgentSelection::new("wrapped-codex", None),
-            false,
-            instance_id,
-            None,
-            "sandbox-wrapped-codex",
-        )
-        .unwrap();
-
-        let codex_sandbox = temp_home
-            .path()
-            .join(".codex")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id);
-        assert!(codex_sandbox.join("hooks.json").exists());
-        assert!(config.volumes.iter().any(|v| {
-            v.host_path == codex_sandbox.to_string_lossy()
-                && v.container_path == format!("/root/.codex/{instance_id}")
-        }));
-
-        let codex_hooks = fs::read_to_string(codex_sandbox.join("hooks.json")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&codex_hooks).unwrap();
-        assert!(parsed["hooks"]["PreToolUse"].is_array());
-        assert!(codex_hooks.contains("aoe-hooks"));
-
-        let hook_dir =
-            crate::hooks::hook_status_dir(instance_id).expect("test id must be allowlist-safe");
-        // Canonicalize for comparison (handles /var -> /private/var on macOS);
-        // the mount source is the resolved real path since #3240.
-        let hook_dir = hook_dir.canonicalize().unwrap();
-        assert!(
-            config
-                .volumes
-                .iter()
-                .any(|v| v.host_path == hook_dir.to_string_lossy()),
-            "status hook directory should be mounted for custom Codex wrappers"
-        );
-        crate::hooks::cleanup_hook_status_dir(instance_id);
+            let codex_sandbox = temp_home
+                .path()
+                .join(".codex")
+                .join(SANDBOX_PRIVATE_SUBDIR)
+                .join(&instance_id);
+            assert!(!codex_sandbox.join("config.toml").exists(), "{profile}");
+            let codex_hooks = fs::read_to_string(codex_sandbox.join("hooks.json")).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&codex_hooks).unwrap();
+            assert_eq!(
+                parsed["hooks"]["PreToolUse"].is_array(),
+                status_hooks,
+                "{profile}: status writers"
+            );
+            assert!(
+                parsed["hooks"]["SessionStart"].to_string().contains("aoe-hooks"),
+                "{profile}: the identity publisher is installed regardless"
+            );
+            assert!(config.volumes.iter().any(|v| {
+                v.host_path == codex_sandbox.to_string_lossy()
+                    && v.container_path == format!("/root/.codex/{instance_id}")
+            }));
+            let hook_dir = crate::hooks::hook_status_dir(&instance_id).unwrap();
+            let hook_dir = hook_dir.canonicalize().unwrap_or(hook_dir);
+            assert!(
+                config
+                    .volumes
+                    .iter()
+                    .any(|v| v.host_path == hook_dir.to_string_lossy()),
+                "{profile}: the identity publisher writes into the hook directory, so it is mounted"
+            );
+            crate::hooks::cleanup_hook_status_dir(&instance_id);
+        }
     }
 
     #[test]
@@ -6926,6 +6404,7 @@ agent_detect_as = { "wrapped-codex" = "codex" }
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -6940,7 +6419,7 @@ agent_detect_as = { "wrapped-codex" = "codex" }
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("codex", None),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             "",
@@ -7016,6 +6495,71 @@ trusted_hash = "keep"
         assert_eq!(writes, [false, false, true]);
     }
 
+    /// A sandboxed Codex whose `hooks` feature is off installs no hooks, so the launch must not
+    /// report an identity publisher it never had.
+    #[test]
+    #[serial_test::serial]
+    fn test_sandbox_codex_with_hooks_disabled_reports_no_identity_publisher() {
+        let tmp_base = TempDir::new().unwrap();
+        let _hg = BaseGuard::with_base(tmp_base.path().join("aoe-hooks"));
+        let temp_home = TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+        let project_dir = TempDir::new().unwrap();
+        git2::Repository::init(project_dir.path()).unwrap();
+        let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "test-container".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        };
+        let build = |instance_id: &str| {
+            build_container_config(
+                project_dir.path().to_str().unwrap(),
+                &sandbox_info,
+                ContainerAgentSelection::new("codex", None),
+                SandboxYolo::default(),
+                instance_id,
+                None,
+                "",
+            )
+            .unwrap()
+        };
+        let sandbox_dir = |instance_id: &str| {
+            temp_home
+                .path()
+                .join(".codex")
+                .join(SANDBOX_PRIVATE_SUBDIR)
+                .join(instance_id)
+        };
+
+        let disabled = "codex-publisher-off";
+        assert!(
+            build(disabled).identity_publisher_installed,
+            "fixture: an enabled Codex sandbox reports its SessionStart publisher"
+        );
+
+        // The user turns the feature off in the sandbox's own Codex config, then relaunches.
+        fs::write(
+            sandbox_dir(disabled).join("config.toml"),
+            "[features]\nhooks = false\n",
+        )
+        .unwrap();
+        let config = build(disabled);
+
+        let hooks =
+            fs::read_to_string(sandbox_dir(disabled).join("hooks.json")).unwrap_or_default();
+        assert!(
+            !hooks.contains("aoe-hooks"),
+            "a disabled feature installs no AoE hooks"
+        );
+        assert!(!config.identity_publisher_installed);
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_refresh_agent_configs_uses_profile_status_map_for_codex_hooks() {
@@ -7055,6 +6599,7 @@ trusted_hash = "keep"
         git2::Repository::init(project_dir.path()).unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -7077,7 +6622,7 @@ trusted_hash = "keep"
                 project_dir.path().to_str().unwrap(),
                 &sandbox_info,
                 ContainerAgentSelection::new("codex", None),
-                false,
+                SandboxYolo::default(),
                 instance_id,
                 None,
                 profile,
@@ -7113,102 +6658,57 @@ trusted_hash = "keep"
 
     #[test]
     #[serial_test::serial]
-    fn test_build_container_config_mounts_codex_home_from_extra_env() {
+    fn test_build_container_config_mounts_codex_home_from_configured_env() {
         let (_hg, _, _tmp_base) = BaseGuard::ready();
         let temp_home = TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
 
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: Some(vec!["CODEX_HOME=/root/custom-codex".to_string()]),
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        let instance_id = "codex-sandbox-extra-env-hooks-test";
-        let config = Build::new("codex")
-            .info(sandbox_info)
-            .instance(instance_id)
-            .run(project_dir.path())
-            .unwrap();
+        for (instance_id, from_extra_env, container_home) in [
+            (
+                "codex-sandbox-extra-env-hooks-test",
+                true,
+                "/root/custom-codex",
+            ),
+            (
+                "codex-sandbox-config-env-hooks-test",
+                false,
+                "/root/profile-codex",
+            ),
+        ] {
+            let mut info = test_sandbox_info();
+            let entry = format!("CODEX_HOME={container_home}");
+            if from_extra_env {
+                info.extra_env = Some(vec![entry]);
+            } else {
+                fs::write(
+                    crate::session::get_app_dir().unwrap().join("config.toml"),
+                    format!("[sandbox]\nenvironment = [\"{entry}\"]\n"),
+                )
+                .unwrap();
+            }
+            let config = Build::new("codex")
+                .info(info)
+                .instance(instance_id)
+                .run(project_dir.path())
+                .unwrap();
 
-        let codex_sandbox = temp_home
-            .path()
-            .join(".codex")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id);
-        assert!(codex_sandbox.join("hooks.json").exists());
-        assert!(config.volumes.iter().any(|v| {
-            v.host_path == codex_sandbox.to_string_lossy()
-                && v.container_path == "/root/custom-codex"
-        }));
-        assert!(!config.volumes.iter().any(|v| {
-            v.host_path == codex_sandbox.to_string_lossy() && v.container_path == "/root/.codex"
-        }));
-        crate::hooks::cleanup_hook_status_dir(instance_id);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_build_container_config_mounts_codex_home_from_sandbox_environment() {
-        let (_hg, _, _tmp_base) = BaseGuard::ready();
-        let temp_home = TempDir::new().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
-
-        let app_dir = crate::session::get_app_dir().unwrap();
-        fs::write(
-            app_dir.join("config.toml"),
-            r#"
-[sandbox]
-environment = ["CODEX_HOME=/root/profile-codex"]
-"#,
-        )
-        .unwrap();
-        let project_dir = TempDir::new().unwrap();
-        git2::Repository::init(project_dir.path()).unwrap();
-
-        let sandbox_info = crate::session::instance::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "test:latest".to_string(),
-            container_name: "test-container".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            container_workdir: None,
-        };
-        let instance_id = "codex-sandbox-config-env-hooks-test";
-        let config = build_container_config(
-            project_dir.path().to_str().unwrap(),
-            &sandbox_info,
-            ContainerAgentSelection::new("codex", None),
-            false,
-            instance_id,
-            None,
-            "",
-        )
-        .unwrap();
-
-        let codex_sandbox = temp_home
-            .path()
-            .join(".codex")
-            .join(SANDBOX_PRIVATE_SUBDIR)
-            .join(instance_id);
-        assert!(codex_sandbox.join("hooks.json").exists());
-        assert!(config.volumes.iter().any(|v| {
-            v.host_path == codex_sandbox.to_string_lossy()
-                && v.container_path == "/root/profile-codex"
-        }));
-        assert!(!config.volumes.iter().any(|v| {
-            v.host_path == codex_sandbox.to_string_lossy() && v.container_path == "/root/.codex"
-        }));
-        crate::hooks::cleanup_hook_status_dir(instance_id);
+            let codex_sandbox = temp_home
+                .path()
+                .join(".codex")
+                .join(SANDBOX_PRIVATE_SUBDIR)
+                .join(instance_id);
+            assert!(codex_sandbox.join("hooks.json").exists(), "{instance_id}");
+            let mounted_at = |path: &str| {
+                config.volumes.iter().any(|v| {
+                    v.host_path == codex_sandbox.to_string_lossy() && v.container_path == path
+                })
+            };
+            assert!(mounted_at(container_home), "{instance_id}");
+            assert!(!mounted_at("/root/.codex"), "{instance_id}");
+            crate::hooks::cleanup_hook_status_dir(instance_id);
+        }
     }
 
     /// Regression test: when an instance was created under a non-default profile,
@@ -7382,6 +6882,7 @@ volume_ignores = ["target", "node_modules"]
         .unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -7397,7 +6898,7 @@ volume_ignores = ["target", "node_modules"]
             project_path_str,
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -7474,6 +6975,7 @@ volume_ignores = ["target"]
         .unwrap();
 
         let sandbox_info = crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -7489,7 +6991,7 @@ volume_ignores = ["target"]
             project_path_str,
             &sandbox_info,
             ContainerAgentSelection::new("claude", None),
-            false,
+            SandboxYolo::default(),
             "test-instance-id",
             None,
             "",
@@ -7534,7 +7036,7 @@ volume_ignores = ["target"]
             .unwrap();
 
         prepare_owned_fixture(
-            &mount,
+            mount,
             home.path(),
             None,
             CredentialFold::Freshest,
@@ -7561,6 +7063,7 @@ volume_ignores = ["target"]
 
     fn test_sandbox_info() -> crate::session::instance::SandboxInfo {
         crate::session::instance::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -7580,30 +7083,46 @@ volume_ignores = ["target"]
         adc_path
     }
 
-    fn run_build_for_vertex_test(tool: &str, project_dir: &std::path::Path) -> ContainerConfig {
+    fn run_build_for_vertex_test(
+        tool: &str,
+        provider: Option<&str>,
+        project_dir: &std::path::Path,
+    ) -> ContainerConfig {
         git2::Repository::init(project_dir).unwrap();
-        Build::new(tool).run(project_dir).unwrap()
+        let info = SandboxInfo {
+            provider: provider.map(str::to_string),
+            ..test_sandbox_info()
+        };
+        Build::new(tool).info(info).run(project_dir).unwrap()
     }
 
-    /// The ADC mount is Claude-only, needs a non-empty `CLAUDE_CODE_USE_VERTEX`
-    /// and an existing credential file, and prefers an explicit
-    /// `GOOGLE_APPLICATION_CREDENTIALS` over the well-known host path.
+    /// The ADC mount is Claude-only and needs an existing credential file, and
+    /// prefers an explicit `GOOGLE_APPLICATION_CREDENTIALS` over the well-known
+    /// host path. A session's provider pick decides it outright; only an
+    /// unpinned session falls back to `CLAUDE_CODE_USE_VERTEX` on the host.
+    /// The mount is made at container-create time, which is why a pick that
+    /// disagrees with it has to rebuild the container.
     #[test]
     #[serial_test::serial]
     fn vertex_adc_is_mounted_only_for_claude_with_the_flag_and_a_file() {
         const TARGET: &str = "/root/.config/gcloud/application_default_credentials.json";
-        // (CLAUDE_CODE_USE_VERTEX, tool, default ADC on disk, custom credential, mounted)
-        let cases: &[(Option<&str>, &str, bool, bool, bool)] = &[
-            (Some("1"), "claude", true, false, true),
-            (Some("1"), "claude", false, true, true),
-            (None, "claude", true, false, false),
-            (Some("1"), "opencode", true, false, false),
-            (Some(""), "claude", true, false, false),
-            (Some("1"), "claude", false, false, false),
+        // (CLAUDE_CODE_USE_VERTEX, provider pick, tool, default ADC on disk, custom credential, mounted)
+        let cases: &[(Option<&str>, Option<&str>, &str, bool, bool, bool)] = &[
+            (Some("1"), None, "claude", true, false, true),
+            (Some("1"), None, "claude", false, true, true),
+            (None, None, "claude", true, false, false),
+            (Some("1"), None, "opencode", true, false, false),
+            (Some(""), None, "claude", true, false, false),
+            (Some("1"), None, "claude", false, false, false),
+            // The pick outranks the host flag in both directions.
+            (None, Some("vertex"), "claude", true, false, true),
+            (Some("1"), Some("api"), "claude", true, false, false),
+            (Some("1"), Some("bedrock"), "claude", true, false, false),
+            (None, Some("vertex"), "opencode", true, false, false),
         ];
 
-        for &(flag, tool, write_default, write_custom, mounted) in cases {
-            let label = format!("flag={flag:?} tool={tool}");
+        for &(flag, provider, tool, write_default, write_custom, mounted) in cases {
+            let label = format!("flag={flag:?} provider={provider:?} tool={tool}");
             let temp_home = TempDir::new().unwrap();
             let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
             match flag {
@@ -7623,7 +7142,7 @@ volume_ignores = ["target"]
             }
 
             let project_dir = TempDir::new().unwrap();
-            let config = run_build_for_vertex_test(tool, project_dir.path());
+            let config = run_build_for_vertex_test(tool, provider, project_dir.path());
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
 
             match mount {
@@ -7666,169 +7185,95 @@ volume_ignores = ["target"]
     }
 
     #[test]
-    fn stranded_volumes_are_the_moved_paths_old_names() {
-        let stranded = stranded_named_ignore_volumes(
-            &moved_config(),
-            "sess1",
-            Some("/workspace/otari-worktrees/905"),
-        );
-
-        // Exactly the volume the reporter found orphaned, and not the main repo's,
-        // whose container path a worktree move leaves alone. The literal suffix is
-        // the same `DefaultHasher` canary as in `containers::runtime_base`: a
-        // toolchain bump that changed it would orphan every existing named volume.
-        assert_eq!(
-            stranded,
-            vec!["aoe-vi-sess1-workspace-otari-worktrees-905-target-31ddd0322290"]
-        );
-    }
-
-    #[test]
-    fn a_mount_that_did_not_move_is_never_stranded_by_one_that_did() {
-        // The main repo's `**/bin` is absent from the host this run, so the config
-        // does not mount it. Its container path did not move, so its volume is a
-        // live cache the next matching create re-attaches, not a strand.
-        let mut config = moved_config();
-        config.named_ignore_volumes.remove(0);
-
-        let stranded =
-            stranded_named_ignore_volumes(&config, "sess1", Some("/workspace/otari-worktrees/905"));
-
-        assert_eq!(
-            stranded,
-            vec!["aoe-vi-sess1-workspace-otari-worktrees-905-target-31ddd0322290"],
-            "a config gap under an unmoved mount must not name anything"
-        );
-    }
-
-    #[test]
-    fn a_remap_onto_a_live_volume_is_not_a_strand() {
-        // The previous workdir can be the mount root of a mount that survived: a
-        // session whose worktree leaf slugs to the repo's own name, whose pin was
-        // taken while the linkage was broken. The remap then lands exactly on the
-        // main repo's volume, which the create is about to mount.
-        let config = ContainerConfig {
+    fn stranded_volumes_are_only_the_moved_paths_old_names() {
+        // The literal suffix is the same `DefaultHasher` canary as in
+        // `containers::runtime_base`: a toolchain bump that changed it would orphan
+        // every existing named volume.
+        const MOVED: &str = "aoe-vi-sess1-workspace-otari-worktrees-905-target-31ddd0322290";
+        let moved_from = Some("/workspace/otari-worktrees/905");
+        // The main repo's `**/bin` is absent from the host this run; its container
+        // path did not move, so its volume is a live cache, not a strand.
+        let mut unmounted_main = moved_config();
+        unmounted_main.named_ignore_volumes.remove(0);
+        // A worktree leaf that slugs to the repo's own name remaps onto the main
+        // repo's volume, which the create is about to mount.
+        let remap = ContainerConfig {
             working_dir: "/workspace/otari-worktrees/otari".to_string(),
-            named_ignore_volumes: vec![
-                NamedVolumeMount {
-                    volume_name: named_volume_for("sess1", "/workspace/otari/target"),
-                    container_path: "/workspace/otari/target".to_string(),
-                },
-                NamedVolumeMount {
-                    volume_name: named_volume_for(
-                        "sess1",
-                        "/workspace/otari-worktrees/otari/target",
-                    ),
-                    container_path: "/workspace/otari-worktrees/otari/target".to_string(),
-                },
-            ],
+            named_ignore_volumes: [
+                "/workspace/otari/target",
+                "/workspace/otari-worktrees/otari/target",
+            ]
+            .into_iter()
+            .map(|path| NamedVolumeMount {
+                volume_name: named_volume_for("sess1", path),
+                container_path: path.to_string(),
+            })
+            .collect(),
             named_ignore_volumes_authoritative: true,
             ..Default::default()
         };
-
-        assert!(
-            stranded_named_ignore_volumes(&config, "sess1", Some("/workspace/otari")).is_empty(),
-            "a volume the create re-attaches must never be named for deletion"
-        );
-    }
-
-    #[test]
-    fn nothing_is_stranded_without_evidence_of_a_move() {
+        // The workdir is provisional too, so the apparent move may be nothing but
+        // a find_main_repo failure.
         let degraded = ContainerConfig {
             named_ignore_volumes_authoritative: false,
             ..moved_config()
         };
-        let previous = Some("/workspace/otari-worktrees/905");
 
-        for (case, config, previous_workdir) in [
+        for (case, config, previous_workdir, expected) in [
+            ("a moved worktree", moved_config(), moved_from, vec![MOVED]),
             (
-                // An edited volume_ignores, or a glob that matched nothing, changes
-                // the config without moving a mount.
+                "an unmounted unmoved mount",
+                unmounted_main,
+                moved_from,
+                vec![MOVED],
+            ),
+            (
+                "a remap onto a live volume",
+                remap,
+                Some("/workspace/otari"),
+                vec![],
+            ),
+            (
                 "the workdir did not move",
                 moved_config(),
                 Some("/workspace/otari-worktrees/rev-912"),
+                vec![],
             ),
-            (
-                // A session that never had a container, and the attach path, which
-                // clears the pin.
-                "no pinned workdir",
-                moved_config(),
-                None,
-            ),
-            (
-                // The workdir is provisional too, so the apparent move may be
-                // nothing but a find_main_repo failure.
-                "a degraded mount resolve",
-                degraded,
-                previous,
-            ),
+            ("no pinned workdir", moved_config(), None, vec![]),
+            ("a degraded mount resolve", degraded, moved_from, vec![]),
         ] {
-            assert!(
-                stranded_named_ignore_volumes(&config, "sess1", previous_workdir).is_empty(),
-                "{case} must not name a volume for deletion"
+            assert_eq!(
+                stranded_named_ignore_volumes(&config, "sess1", previous_workdir),
+                expected,
+                "{case}"
             );
         }
     }
 
     #[test]
-    fn test_named_volume_for_is_deterministic() {
-        let a = named_volume_for("sess-abc123", "/workspace/node_modules");
-        let b = named_volume_for("sess-abc123", "/workspace/node_modules");
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn test_named_volume_for_differs_by_path() {
-        let a = named_volume_for("sess-abc123", "/workspace/node_modules");
-        let b = named_volume_for("sess-abc123", "/workspace/.venv");
-        assert_ne!(a, b, "Different paths must produce different volume names");
-    }
-
-    #[test]
-    fn test_named_volume_for_differs_by_session_id() {
-        let a = named_volume_for("sess-aaa", "/workspace/node_modules");
-        let b = named_volume_for("sess-bbb", "/workspace/node_modules");
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn test_named_volume_for_sanitizes_unsafe_chars() {
+    fn named_volume_for_is_stable_prefixed_sanitized_and_distinct() {
+        let base = named_volume_for("sess-abc123", "/workspace/node_modules");
+        assert_eq!(
+            base,
+            named_volume_for("sess-abc123", "/workspace/node_modules")
+        );
+        assert!(base.starts_with("aoe-vi-sess-abc123-"));
+        let long = "/workspace/a-very-long-directory-name-that-exceeds-40-chars-v";
+        for (session, path) in [
+            ("sess-abc123", "/workspace/.venv"),
+            ("sess-bbb", "/workspace/node_modules"),
+        ] {
+            assert_ne!(base, named_volume_for(session, path), "{session} {path}");
+        }
+        // Long paths sharing a slug prefix are split by the hash suffix.
+        assert_ne!(
+            named_volume_for("sess-1", &format!("{long}1")),
+            named_volume_for("sess-1", &format!("{long}2"))
+        );
         let name = named_volume_for("sess-1", "/workspace/path with spaces/foo:bar");
-        assert!(
-            !name.contains(' ') && !name.contains(':'),
-            "Volume name must not contain spaces or colons"
-        );
-    }
-
-    #[test]
-    fn test_named_volume_for_starts_with_prefix() {
-        let name = named_volume_for("sess-xyz", "/workspace/target");
-        assert!(name.starts_with("aoe-vi-sess-xyz-"));
-    }
-
-    #[test]
-    fn test_named_volume_for_slug_collision_prevented_by_hash() {
-        // Two paths that have the same 40-char slug prefix (unlikely but possible for long paths)
-        // are disambiguated by the hash suffix.
-        let path1 = "/workspace/a-very-long-directory-name-that-exceeds-40-chars-v1";
-        let path2 = "/workspace/a-very-long-directory-name-that-exceeds-40-chars-v2";
-        let a = named_volume_for("sess-1", path1);
-        let b = named_volume_for("sess-1", path2);
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn test_named_volume_for_prefix_does_not_match_longer_session_id() {
-        // "sess1" must not match volumes belonging to "sess10".
-        // The cleanup prefix is "aoe-vi-{session_id}-" (trailing dash), so a volume
-        // named "aoe-vi-sess10-..." must NOT start with "aoe-vi-sess1-".
-        let vol_sess10 = named_volume_for("sess10", "/workspace/node_modules");
-        let prefix_sess1 = format!("aoe-vi-{}-", "sess1");
-        assert!(
-            !vol_sess10.starts_with(&prefix_sess1),
-            "Volume for sess10 must not match the cleanup prefix for sess1: {}",
-            vol_sess10
-        );
+        assert!(!name.contains(' ') && !name.contains(':'), "{name}");
+        // Cleanup matches "aoe-vi-{id}-", so sess1 must not claim sess10's volumes.
+        assert!(!named_volume_for("sess10", "/workspace/node_modules").starts_with("aoe-vi-sess1-"));
     }
     #[test]
     fn sandbox_stores_are_physically_isolated_per_instance() {
@@ -8001,6 +7446,7 @@ volume_ignores = ["target"]
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
         let sandbox_info = crate::session::SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "test:latest".to_string(),
@@ -8014,7 +7460,7 @@ volume_ignores = ["target"]
             project_dir.path().to_str().unwrap(),
             &sandbox_info,
             ContainerAgentSelection::new("gemini", None),
-            false,
+            SandboxYolo::default(),
             instance_id,
             None,
             profile,

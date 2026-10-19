@@ -557,6 +557,58 @@ mod tests {
     }
 
     #[test]
+    fn only_the_launching_store_is_inventoried() {
+        for (owner, hardlink) in [
+            ("own", false),
+            ("own", true),
+            ("sibling", false),
+            ("sibling", true),
+            ("retired", false),
+            ("retired", true),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let host = temporary.path().join("host");
+            let stores = host.join(super::super::SANDBOX_PRIVATE_SUBDIR);
+            let retired = temporary
+                .path()
+                .join(crate::migrations::v033_isolate_sandbox_content::RECOVERY)
+                .join("transaction/0/original");
+            for store in [stores.join("own"), stores.join("sibling"), retired.clone()] {
+                fs::create_dir_all(store.join("session-env/live")).unwrap();
+            }
+            let selected = fs::canonicalize(&host).unwrap().join("settings.json");
+            fs::write(&selected, b"AUTHORED_CONFIG").unwrap();
+            let foreign = stores.join("sibling/state.json");
+            fs::write(&foreign, b"OTHER_INSTANCE_STATE").unwrap();
+            let holder = match owner {
+                "retired" => retired.clone(),
+                store => stores.join(store),
+            };
+            if hardlink {
+                fs::hard_link(&selected, holder.join("linked")).unwrap();
+            } else {
+                symlink(&selected, holder.join("alias")).unwrap();
+            }
+            let mut boundary = NativeStateBoundary::for_source(&host, &stores.join("own")).unwrap();
+            boundary.add_storage_root(&host).unwrap();
+            let mut guard = ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
+            let foreign = fs::canonicalize(foreign).unwrap();
+            assert!(!guard
+                .record_file(&foreign, &File::open(&foreign).unwrap())
+                .unwrap());
+            let published = guard
+                .record_file(&selected, &File::open(&selected).unwrap())
+                .unwrap();
+            assert_eq!(published, owner != "own", "{owner} hardlink={hardlink}");
+            // A running sibling rewrites its own links and directories.
+            fs::remove_dir(stores.join("sibling/session-env/live")).unwrap();
+            fs::remove_file(stores.join("sibling/alias")).ok();
+            symlink("state.json", stores.join("sibling/alias")).unwrap();
+            guard.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn validation_rechecks_new_state_subdirectories() {
         for (origin, conflict) in [
             (StateOrigin::Native, true),
@@ -673,55 +725,38 @@ mod tests {
     }
 
     #[test]
-    fn a_looped_native_path_fails_validation_once_it_resolves() {
-        for swap in [false, true] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&active).unwrap();
-            let native = source.join("projects");
-            symlink("projects", &native).unwrap();
-            let candidate = source.join("config.json");
-            fs::write(&candidate, b"{}").unwrap();
-            let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            boundary.add_path(native.clone());
-            let mut guard = ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
-            assert!(guard
-                .record_file(&candidate, &File::open(&candidate).unwrap())
-                .unwrap());
-            if swap {
-                fs::remove_file(&native).unwrap();
-                symlink("config.json", &native).unwrap();
+    fn a_looped_native_path_or_ancestor_fails_validation_once_it_resolves() {
+        for (layout, looped, watched) in [
+            ("path", "projects", "projects"),
+            ("ancestor", "agent", "agent/sessions"),
+        ] {
+            for swap in [false, true] {
+                let temporary = tempfile::tempdir().unwrap();
+                let source = temporary.path().join("source");
+                let active = temporary.path().join("active");
+                fs::create_dir(&source).unwrap();
+                fs::create_dir(&active).unwrap();
+                let looped = source.join(looped);
+                symlink(looped.file_name().unwrap(), &looped).unwrap();
+                let candidate = source.join("config.json");
+                fs::write(&candidate, b"{}").unwrap();
+                let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
+                boundary.add_path(source.join(watched));
+                let mut guard = ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
+                assert!(guard
+                    .record_file(&candidate, &File::open(&candidate).unwrap())
+                    .unwrap());
+                if swap {
+                    fs::remove_file(&looped).unwrap();
+                    if layout == "path" {
+                        symlink("config.json", &looped).unwrap();
+                    } else {
+                        fs::create_dir(&looped).unwrap();
+                        symlink("../config.json", looped.join("sessions")).unwrap();
+                    }
+                }
+                assert_eq!(guard.validate().is_err(), swap, "{layout} swap={swap}");
             }
-            assert_eq!(guard.validate().is_err(), swap, "swap={swap}");
-        }
-    }
-
-    #[test]
-    fn a_native_path_below_a_looped_ancestor_fails_validation_once_it_resolves() {
-        for swap in [false, true] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&active).unwrap();
-            let ancestor = source.join("agent");
-            symlink("agent", &ancestor).unwrap();
-            let candidate = source.join("config.json");
-            fs::write(&candidate, b"{}").unwrap();
-            let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            boundary.add_path(ancestor.join("sessions"));
-            let mut guard = ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
-            assert!(guard
-                .record_file(&candidate, &File::open(&candidate).unwrap())
-                .unwrap());
-            if swap {
-                fs::remove_file(&ancestor).unwrap();
-                fs::create_dir(&ancestor).unwrap();
-                symlink("../config.json", ancestor.join("sessions")).unwrap();
-            }
-            assert_eq!(guard.validate().is_err(), swap, "swap={swap}");
         }
     }
 

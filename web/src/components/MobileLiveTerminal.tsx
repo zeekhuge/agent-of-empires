@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import type { AnsiSegment } from "../lib/ansi";
-import { LineParseCache, wrapLine } from "../lib/liveTermLines";
-import { cursorLineIndex, pointerPaneCell } from "../lib/liveMouse";
+import { LineParseCache, lineText, textWidth, wrapLine } from "../lib/liveTermLines";
+import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
 import { useSelectionHold } from "../hooks/useSelectionHold";
-import { FrameTimingProbe, mountedBlocks } from "./live-terminal/pacing";
+import {
+  anchoredScrollTop,
+  FrameTimingProbe,
+  mountedBlocks,
+  scrollAnchor,
+  type RowLayout,
+} from "./live-terminal/pacing";
 import { FORWARD_TOUCH_GAIN, useForwardInput } from "./live-terminal/useForwardInput";
 import { Row } from "./live-terminal/TermRow";
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
 import { StrokeIcon } from "./icons";
 
 // Renders a tmux pane from streamed `capture-pane` frames (src/server/live_ws.rs) as DOM text in a natively
@@ -30,6 +37,9 @@ const FLICK_MAX_VELOCITY = 1.5;
 /** A lift this long (ms) after the last move does not coast. */
 const FLICK_MAX_PAUSE_MS = 80;
 const FLICK_VELOCITY_WINDOW_MS = 100;
+/** A forward-mode touch that stays within this travel (px) and time (ms) is a click, not a swipe. */
+const TAP_SLOP_PX = 8;
+const TAP_MAX_MS = 350;
 
 // `?livedebug=1` shows the geometry and wire stats the view is working from.
 const LIVE_DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
@@ -52,8 +62,7 @@ export interface MobileLiveTerminalProps {
   returnToLive: (rows: number) => void;
   /** Returns whether the pane will receive the data. */
   sendData: (data: string) => boolean;
-  /** Shared IME word run; `sendData` clears it. */
-  typedWordRef: React.RefObject<string>;
+  sendPaste: (text: string, submit: boolean) => boolean;
   /** Uploads a pasted image and resolves to a path the pane can read, or null. */
   uploadPastedImage: (file: File) => Promise<string | null>;
   forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
@@ -75,6 +84,15 @@ export interface MobileLiveTerminalProps {
   bottomAlign: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
+}
+
+/** Heights behind the iOS standalone bottom band: the app root should reach `screen` in portrait. */
+function viewportDebugLine(): string {
+  const html = document.documentElement;
+  const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
+  const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
+  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
 /** A frame's rows; `lines` is authoritative when present, and `content` ends with a newline that is not a row. */
@@ -105,7 +123,7 @@ export function MobileLiveTerminal({
   enterReading,
   returnToLive,
   sendData: sendDataRaw,
-  typedWordRef,
+  sendPaste,
   uploadPastedImage,
   forwardWheel,
   forwardButton,
@@ -117,7 +135,8 @@ export function MobileLiveTerminal({
   keyboardOpen,
 }: MobileLiveTerminalProps) {
   const { settings, update } = useWebSettings();
-  const fontKey = useIsCoarsePointer() ? "mobileFontSize" : "desktopFontSize";
+  const coarse = useIsCoarsePointer();
+  const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
   const configuredFontSize = settings[fontKey];
   // Quotes are stripped so a stray `"` cannot produce an ignored font-family.
   const termFontFamily = (settings.terminalFontFamily ?? "").trim().replace(/"/g, "");
@@ -174,27 +193,33 @@ export function MobileLiveTerminal({
   const lines = useMemo(() => (frame ? parseCache.lines(frame.lines ?? frame.content) : []), [frame, parseCache]);
   // Columns rendered at; wrapping keeps a frame readable when another client widened the window.
   const [renderCols, setRenderCols] = useState(0);
-  const [wrapCache] = useState(() => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][] }>());
+  const [wrapCache] = useState(
+    () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
+  );
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];
     const lineStartRow: number[] = new Array(lines.length);
+    const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       let wrapped = wrapCache.get(line);
       if (!wrapped || wrapped.cols !== cols) {
-        wrapped = { cols, rows: wrapLine(line, cols) };
+        // Plain text, so the anchor matches a line whichever producer encoded its style.
+        wrapped = { cols, rows: wrapLine(line, cols), key: lineText(line).trimEnd() };
         wrapCache.set(line, wrapped);
       }
       lineStartRow[i] = rows.length;
+      keys[i] = wrapped.key;
       wrapped.rows.forEach((row, wrap) => {
         rows.push(row);
         source.push({ line: i, wrap });
       });
     }
-    return { rows, lineStartRow, source };
-  }, [lines, renderCols, wrapCache]);
+    const screenStart = Math.max(0, lines.length - (frame?.rows ?? 0));
+    return { keys, rows, lineStartRow, source, screenStart };
+  }, [lines, frame?.rows, renderCols, wrapCache]);
   const screenRows = frame?.rows ?? 0;
   const spacerLines = Math.max(0, (frame?.history ?? 0) - Math.max(0, lines.length - screenRows));
   // A full-screen mouse app's scrollback is not capturable: no spacer, no native scroll, wheels go to the app.
@@ -210,7 +235,7 @@ export function MobileLiveTerminal({
   const forwardGestures = forwardMode && !selectionHeld;
   const touchForwardYRef = useRef<number | null>(null);
   // WebKit may synthesize a click after a custom forward-mode drag; a moved touch must not raise the keyboard.
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const suppressTouchClickRef = useRef(false);
   useEffect(() => {
     rowsRef.current = screenRows || rowsRef.current;
@@ -330,16 +355,25 @@ export function MobileLiveTerminal({
       if (!el || charW <= 0 || lineH <= 0) return { col: 1, row: 1 };
       const r = el.getBoundingClientRect();
       const gridTop = el.querySelector<HTMLElement>("[data-live-content]")?.getBoundingClientRect().top ?? r.top;
+      // An unsplit frame sends no width, and the pane may be wider than the wrapped render, so columns go unclamped.
       const pane0 = frame?.pane0 ?? {
-        cols: renderCols > 0 ? renderCols : 1,
+        cols: Number.POSITIVE_INFINITY,
         rows: Math.max(1, screenRows || rowsRef.current),
       };
-      const compositeCol = Math.floor((clientX - r.left) / charW) + 1;
+      const visualCol = Math.floor((clientX - r.left) / charW) + 1;
       const visualRow = Math.floor((clientY - gridTop) / lineH) - effectiveSpacerLines;
-      const screenTopVisual = visual.lineStartRow[Math.max(0, lines.length - screenRows)] ?? 0;
-      return pointerPaneCell(compositeCol, visualRow - screenTopVisual, pane0);
+      const rowWidth = (i: number) => visual.rows[i]!.reduce((n, s) => n + textWidth(s.text), 0);
+      const screenTopLine = Math.max(0, lines.length - screenRows);
+      const { compositeRow, compositeCol } = unwrapPointer(
+        visualRow,
+        visualCol,
+        visual.source,
+        rowWidth,
+        screenTopLine,
+      );
+      return pointerPaneCell(compositeCol, compositeRow, pane0);
     },
-    [charW, lineH, renderCols, screenRows, effectiveSpacerLines, lines.length, visual, frame?.pane0],
+    [charW, lineH, screenRows, effectiveSpacerLines, lines.length, visual, frame?.pane0],
   );
   // Touch wheels report at pane 0's middle row: position-aware apps ignore wheels over their input box.
   const inputPaneMiddleRow = useCallback(
@@ -395,7 +429,9 @@ export function MobileLiveTerminal({
   const trackForwardDrag = (touch: { clientX: number; clientY: number }) => {
     const dy = touch.clientY - touchForwardYRef.current!;
     const start = touchStartRef.current;
-    if (start && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 8) suppressTouchClickRef.current = true;
+    if (start && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > TAP_SLOP_PX) {
+      suppressTouchClickRef.current = true;
+    }
     touchForwardYRef.current = touch.clientY;
     pushFlickSample(flickSamplesRef.current, { x: touch.clientX, y: touch.clientY, t: performance.now() });
     // Finger down reveals older content, a wheel up, hence the negation.
@@ -418,7 +454,7 @@ export function MobileLiveTerminal({
       return;
     }
     if (e.touches.length !== 1) return;
-    touchStartRef.current = { x: a.clientX, y: a.clientY };
+    touchStartRef.current = { x: a.clientX, y: a.clientY, t: performance.now() };
     suppressTouchClickRef.current = false;
     if (forwardModeRef.current) {
       touchForwardYRef.current = a.clientY;
@@ -454,9 +490,27 @@ export function MobileLiveTerminal({
   };
   const onTouchEnd = (e: React.TouchEvent) => {
     if (e.touches.length === 0) {
-      if (forwardModeRef.current && touchForwardYRef.current != null) {
+      const finalTouch = e.changedTouches[0];
+      const start = touchStartRef.current;
+      // A link keeps its native tap.
+      const tap =
+        finalTouch &&
+        start &&
+        forwardModeRef.current &&
+        touchForwardYRef.current != null &&
+        !suppressTouchClickRef.current &&
+        Math.hypot(finalTouch.clientX - start.x, finalTouch.clientY - start.y) <= TAP_SLOP_PX &&
+        performance.now() - start.t < TAP_MAX_MS &&
+        !(e.target as Element | null)?.closest?.("a[href]")
+          ? finalTouch
+          : null;
+      if (tap) {
+        // Cancelling touchend stops the compatibility mouse events and click that would raise the keyboard.
+        e.preventDefault();
+        suppressTouchClickRef.current = true;
+        forward.forwardTap(tap.clientX, tap.clientY);
+      } else if (forwardModeRef.current && touchForwardYRef.current != null) {
         // A quick iOS swipe can coalesce every move into touchend.
-        const finalTouch = e.changedTouches[0];
         if (finalTouch && finalTouch.clientY !== touchForwardYRef.current) trackForwardDrag(finalTouch);
         const samples = flickSamplesRef.current;
         const first = samples[0];
@@ -563,21 +617,50 @@ export function MobileLiveTerminal({
     if (LIVE_DEBUG && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
   }, [streamFrame, frameTiming]);
 
+  // Loaded lines wrap to more rows than the spacer rows they replace, and trimming the oldest scrollback removes
+  // rows, so either would move a detached reader's text; restore the line they were reading.
+  const anchorLayoutRef = useRef<{ spacer: number; layout: RowLayout; lineH: number; top: number } | null>(null);
+  const onScrollerScroll = useCallback(() => {
+    if (anchorLayoutRef.current && scrollerRef.current) anchorLayoutRef.current.top = scrollerRef.current.scrollTop;
+    onScroll();
+  }, [onScroll]);
   useLayoutEffect(() => {
     if (live.top != null) cursorAnchorRef.current = live.top;
     pinIfWasAtBottom();
+    const el = scrollerRef.current;
+    const prev = anchorLayoutRef.current;
+    if (el && prev && liveDetachedRef.current && !forwardMode && prev.lineH === lineH) {
+      // Shrunken content has already clamped scrollTop to the bottom; the last known position predates that.
+      const clamped = el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+      const from = clamped ? Math.max(el.scrollTop, prev.top) : el.scrollTop;
+      const anchor = scrollAnchor(from, el.clientHeight, prev.spacer, prev.layout, lineH);
+      const top = anchor && anchoredScrollTop(anchor, effectiveSpacerLines, visual, lineH);
+      if (top != null && Math.abs(top - el.scrollTop) >= 1) el.scrollTop = top;
+    }
+    anchorLayoutRef.current = { spacer: effectiveSpacerLines, layout: visual, lineH, top: el?.scrollTop ?? 0 };
     // Match the virtualization window to the pinned position before paint.
     syncView();
     // `renderRowCount` changes the content height at the live edge, which must re-pin.
-  }, [lines, spacerLines, lineH, live, renderRowCount, cursorAnchorRef, pinIfWasAtBottom, syncView]);
+  }, [
+    visual,
+    effectiveSpacerLines,
+    forwardMode,
+    lineH,
+    live,
+    renderRowCount,
+    cursorAnchorRef,
+    liveDetachedRef,
+    pinIfWasAtBottom,
+    syncView,
+  ]);
 
   const input = useTerminalInput({
     active,
     inputRef,
-    typedWordRef,
     ctrlActiveRef,
     clearCtrl,
     sendData,
+    sendPaste,
     uploadPastedImage,
   });
 
@@ -591,7 +674,7 @@ export function MobileLiveTerminal({
     <div className="absolute inset-0" data-live-terminal>
       <div
         ref={scrollerRef}
-        onScroll={onScroll}
+        onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
         onPointerDown={forward.onPointerDown}
@@ -625,7 +708,7 @@ export function MobileLiveTerminal({
             // Declarative, because React's touch listeners are passive and cannot stop the page pan.
             touchAction: forwardGestures ? "none" : undefined,
             // No -webkit-overflow-scrolling: Safari rasterizes that layer at 1x. Browser scroll anchoring is off
-            // because the spacer model already keeps the reader's place.
+            // because the layout effect re-anchors the reader by pane line.
             overflowAnchor: "none",
           } as CSSProperties
         }
@@ -682,16 +765,19 @@ export function MobileLiveTerminal({
             } resyncs=${liveStats?.resyncs ?? "-"} wire=${
               liveStats ? `${(liveStats.wireBytes / 1024).toFixed(1)}k` : "-"
             }`,
+            viewportDebugLine(),
           ].join("\n")}
         </div>
       )}
+      {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
+        // On touch the joystick stacks above the keyboard button, so this sits left of the keyboard button.
         <button
           type="button"
           onClick={jumpToLatest}
           aria-label="Back to live"
-          className="absolute right-3 bottom-16 z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]"
+          className={`absolute ${coarse ? "right-[60px] bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
         >
           <StrokeIcon size={16} strokeWidth="2" hidden>
             <polyline points="6 9 12 15 18 9" />
@@ -721,8 +807,7 @@ export function MobileLiveTerminal({
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
         onCompositionStart={() => input.onCompositionStart()}
-        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
-        onCompositionEnd={(e) => input.onCompositionEnd(e.nativeEvent)}
+        onCompositionEnd={() => input.onCompositionEnd()}
       />
     </div>
   );

@@ -32,7 +32,7 @@ use super::token::{
     load_or_generate_token, test_token_grace_override, test_token_lifetime_override,
     write_secret_file, TokenManager, DEFAULT_TOKEN_GRACE,
 };
-use crate::server::{api, callback, login, push, session_service, tunnel};
+use crate::server::{api, callback, login, plugin_status, push, session_service, tunnel};
 
 /// Build the owner-only `serve.url` contents for a remotely exposed daemon.
 pub(super) fn remote_serve_url_contents(
@@ -51,6 +51,33 @@ pub(super) fn remote_serve_url_contents(
     let remote_url = with_token(remote_base_url);
     let loopback_url = with_token(&format!("http://127.0.0.1:{local_port}"));
     format!("{remote_url}\nlocalhost\t{loopback_url}\n")
+}
+
+/// Sleep until the retention sweep started at `swept_at` is due again, waking
+/// at least every [`SWEEP_RECHECK`](crate::session::trash::SWEEP_RECHECK) to
+/// re-read `interval`: a shortened window comes from the TUI or a hand edit as
+/// often as from this daemon. False on shutdown.
+async fn wait_for_trash_sweep<F, Fut>(
+    swept_at: tokio::time::Instant,
+    mut interval: F,
+    shutdown: &CancellationToken,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Duration>,
+{
+    let mut due = swept_at + interval().await;
+    loop {
+        let recheck = tokio::time::Instant::now() + crate::session::trash::SWEEP_RECHECK;
+        tokio::select! {
+            _ = tokio::time::sleep_until(due.min(recheck)) => {}
+            _ = shutdown.cancelled() => return false,
+        }
+        due = swept_at + interval().await;
+        if tokio::time::Instant::now() >= due {
+            return true;
+        }
+    }
 }
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -173,6 +200,26 @@ fn check_auth_gate(
     )
 }
 
+/// systemd `Type=notify` readiness. No-op unless `NOTIFY_SOCKET` is set.
+#[cfg(unix)]
+fn notify_ready(status: &str) {
+    use sd_notify::NotifyState;
+    if let Err(e) = sd_notify::notify(&[NotifyState::Ready, NotifyState::Status(status)]) {
+        tracing::warn!(target: "serve.lifecycle", "sd_notify READY failed: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn notify_ready(_status: &str) {}
+
+#[cfg(unix)]
+fn notify_stopping() {
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+}
+
+#[cfg(not(unix))]
+fn notify_stopping() {}
+
 pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     let ServerConfig {
         profile,
@@ -192,6 +239,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         extra_allowed_origins,
     } = config;
 
+    // Before anything can create a session scope.
+    crate::process::systemd::mark_daemon();
     raise_fd_limit();
 
     // Single live `FileWatchService` per daemon.
@@ -331,6 +380,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         supervisor.hydrate_seqs(acp_event_store.all_session_seqs());
         supervisor
     };
+    let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
+    let status_tx = broadcast::channel(STATUS_CHANNEL_CAPACITY).0;
     // The Tier 1 plugin worker host.
     let instances = Arc::new(RwLock::new(instances));
     let instance_locks = Arc::new(RwLock::new(std::collections::HashMap::new()));
@@ -367,6 +418,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                         session_service: Arc::clone(&session_service),
                         policy: Arc::new(policy),
                         profile: profile.to_string(),
+                        cityhall_mode,
+                        status_tx: status_tx.clone(),
                     })),
                     Err(e) => {
                         tracing::warn!(
@@ -601,7 +654,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         profile: profile.to_string(),
         read_only,
-        cityhall_mode: std::env::var_os("AOE_CITYHALL_MODE").is_some(),
+        cityhall_mode,
         instances,
         session_service,
         token_manager: Arc::clone(&token_manager),
@@ -614,6 +667,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         smart_rename_attempted: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -636,7 +690,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         }),
         remote_owner_cache: RwLock::new(std::collections::HashMap::new()),
         changed_files_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
-        status_tx: broadcast::channel(STATUS_CHANNEL_CAPACITY).0,
+        status_tx,
         acp_events_tx: acp_events_tx.clone(),
         acp_event_store: acp_event_store.clone(),
         acp_control_cache: acp_control_cache.clone(),
@@ -654,6 +708,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
+        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown: CancellationToken::new(),
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
@@ -710,24 +765,26 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                 crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
                 // Same one-shot startup slot.
                 crate::server::api::reconcile_worktree_paths(&sweep_state).await;
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
-                            crate::server::api::purge_expired_trash(&sweep_state).await;
-                            // Q5.
-                            let store = sweep_state.acp_event_store.clone();
-                            let pruned = tokio::task::spawn_blocking(move || {
-                                store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
-                            })
+                    let swept_at = tokio::time::Instant::now();
+                    crate::server::api::purge_expired_trash(&sweep_state).await;
+                    // Q5.
+                    let store = sweep_state.acp_event_store.clone();
+                    let pruned = tokio::task::spawn_blocking(move || {
+                        store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
+                    })
+                    .await
+                    .unwrap_or(0);
+                    if pruned > 0 {
+                        tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
+                    }
+                    let interval = || async {
+                        tokio::task::spawn_blocking(crate::server::api::trash_sweep_interval)
                             .await
-                            .unwrap_or(0);
-                            if pruned > 0 {
-                                tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
-                            }
-                        }
-                        _ = shutdown.cancelled() => break,
+                            .unwrap_or(Duration::from_secs(60 * 60))
+                    };
+                    if !wait_for_trash_sweep(swept_at, interval, &shutdown).await {
+                        break;
                     }
                 }
             },
@@ -786,6 +843,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         },
     );
 
+    super::systemd_reconcile::spawn(state.clone());
+
     // File-watch wire-up.
     init_disk_watch_subscriptions(state.clone()).await;
     {
@@ -819,6 +878,9 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
 
     // Launch plugin workers for every active plugin that declares a runtime.
     if let Some(host) = state.plugin_host.clone() {
+        // Subscribe before any worker can register, or a transition published meanwhile has no
+        // forwarder to carry it.
+        plugin_status::spawn_forwarder(state.clone(), host.clone());
         host.start(&crate::plugin::registry()).await;
     }
 
@@ -897,6 +959,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!(target: "serve.shutdown", "received ctrl-c, shutting down");
         }
+        notify_stopping();
         let plugin_host = shutdown_state.plugin_host.clone();
         run_shutdown_sequence(
             &shutdown_state.shutdown,
@@ -910,6 +973,10 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         )
         .await;
     };
+
+    notify_ready(&format!("listening on {addr}"));
+    // Replaces the readiness text, and runs after it so the reconcile task's first push cannot be overwritten.
+    super::systemd_reconcile::push_status(&state).await;
 
     axum::serve(
         listener,
@@ -1023,10 +1090,64 @@ async fn remote_rotation_loop(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn notify_ready_sends_ready_and_status_to_notify_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::env::set_var("NOTIFY_SOCKET", &path);
+
+        notify_ready("listening on 127.0.0.1:1");
+
+        let mut buf = [0u8; 256];
+        let n = socket.recv(&mut buf).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf[..n]).unwrap(),
+            "READY=1\nSTATUS=listening on 127.0.0.1:1\n"
+        );
+    }
+
+    /// The sweep fires at its interval, not the next recheck, and a window
+    /// shortened mid-wait applies at the next recheck.
+    #[tokio::test(start_paused = true)]
+    async fn trash_sweep_wakes_at_the_interval_or_the_next_recheck() {
+        let secs = Duration::from_secs;
+        // (case, interval on each read, expected wait)
+        let cases: [(&str, &[u64], Duration); 3] = [
+            ("15-minute window", &[90], secs(90)),
+            ("shortened mid-wait", &[3600, 60], secs(60)),
+            ("shortened below elapsed", &[3600, 3600, 90], secs(120)),
+        ];
+        for (case, reads, expected) in cases {
+            let shutdown = CancellationToken::new();
+            let mut reads = reads.iter().copied().map(secs);
+            let mut last = secs(0);
+            let start = tokio::time::Instant::now();
+            let interval = || {
+                last = reads.next().unwrap_or(last);
+                std::future::ready(last)
+            };
+            assert!(
+                wait_for_trash_sweep(start, interval, &shutdown).await,
+                "{case}"
+            );
+            assert_eq!(start.elapsed(), expected, "{case}");
+        }
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let never = || std::future::ready(secs(3600));
+        assert!(!wait_for_trash_sweep(tokio::time::Instant::now(), never, &shutdown).await);
+    }
+
     // Every arm of the mode -> gate mapping, including the two that were never the reported
     // bug.
-    #[test]
-    fn check_auth_gate_requires_the_gate_each_mode_names() {
+    #[tokio::test]
+    async fn check_auth_gate_requires_the_gate_each_mode_names() {
         let cases = [
             (AuthMode::Token, true, false, true),
             (AuthMode::Token, true, true, true),
@@ -1044,23 +1165,7 @@ mod tests {
                 "mode={mode:?} token_gate={token_gate} wall={wall} gave {got:?}"
             );
         }
-    }
 
-    #[test]
-    fn remote_serve_url_contents_pairs_the_public_url_with_a_loopback_alternate() {
-        assert_eq!(
-            remote_serve_url_contents("https://aoe.example.test", 8080, Some("secret")),
-            "https://aoe.example.test/?token=secret\n\
-             localhost\thttp://127.0.0.1:8080/?token=secret\n"
-        );
-        assert_eq!(
-            remote_serve_url_contents("https://aoe.example.test/", 8080, None),
-            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_auth_mode_matches_about_precedence() {
         let token = TokenManager::new(Some("abc123".to_string()), Duration::from_secs(3600));
         let no_token = TokenManager::new(None, Duration::from_secs(3600));
         let passphrase = login::LoginManager::new(Some("hunter2"));
@@ -1076,6 +1181,19 @@ mod tests {
         );
         // Neither configured is the security-relevant fully-open mode.
         assert_eq!(resolve_auth_mode(&no_token, &no_passphrase).await, "none");
+    }
+
+    #[test]
+    fn remote_serve_url_contents_pairs_the_public_url_with_a_loopback_alternate() {
+        assert_eq!(
+            remote_serve_url_contents("https://aoe.example.test", 8080, Some("secret")),
+            "https://aoe.example.test/?token=secret\n\
+             localhost\thttp://127.0.0.1:8080/?token=secret\n"
+        );
+        assert_eq!(
+            remote_serve_url_contents("https://aoe.example.test/", 8080, None),
+            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
+        );
     }
 
     /// Post-rotation cleanup runs at the deadline `rotate()` set, the one `validate`

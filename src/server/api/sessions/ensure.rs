@@ -97,11 +97,17 @@ pub async fn ensure_session(
         );
     }
 
+    if let Err(blocked) = instance.ensure_startable() {
+        return crate::server::api::start_blocked_response(blocked);
+    }
+
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            let old_status = inst.status;
             inst.status = crate::session::Status::Starting;
             inst.last_error = None;
+            publish_status_change(&state.status_tx, inst, old_status);
         }
     }
 
@@ -130,7 +136,7 @@ pub async fn ensure_session(
         Ok(Ok((started, outcome))) => {
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                apply_post_restart_sync(inst, &sync_base, &started);
+                sync_live_after_restart(&state.status_tx, inst, &sync_base, &started);
             }
             let resume_outcome = match &outcome {
                 crate::session::StartOutcome::Resumed => "resumed",
@@ -165,14 +171,22 @@ pub async fn ensure_session(
         }
         Ok(Err(boxed)) => {
             let (started, e) = *boxed;
+            let blocked = e.downcast_ref::<crate::session::StartBlocked>().copied();
             let msg = e.to_string();
             tracing::warn!(target: "http.api.sessions", "ensure_session restart failed for {id}: {msg}");
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                if apply_post_restart_sync(inst, &sync_base, &started) {
+                if sync_live_after_restart(&state.status_tx, inst, &sync_base, &started)
+                    && blocked.is_none()
+                {
+                    let synced_status = inst.status;
                     inst.status = crate::session::Status::Error;
                     inst.last_error = Some(msg.clone());
+                    publish_status_change(&state.status_tx, inst, synced_status);
                 }
+            }
+            if let Some(blocked) = blocked {
+                return crate::server::api::start_blocked_response(blocked);
             }
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "restart_failed", msg)
         }
@@ -358,6 +372,12 @@ pub async fn ensure_container_terminal(
             Json(serde_json::json!({"status": "created"})),
         )
             .into_response(),
+        Ok(Err(e)) if e.downcast_ref::<crate::session::StartBlocked>().is_some() => {
+            crate::server::api::start_blocked_response(
+                *e.downcast_ref::<crate::session::StartBlocked>().unwrap(),
+            )
+        }
+        Ok(Err(e)) if e.downcast_ref::<crate::session::SessionGone>().is_some() => bare_not_found(),
         Ok(Err(e)) => {
             tracing::error!(target: "http.api.sessions", "Container terminal creation failed: {}", e);
             api_error(

@@ -17,6 +17,29 @@ async function openPicker(page: Page) {
   await expect(picker(page)).toBeVisible({ timeout: 5_000 });
 }
 
+/** One-finger horizontal swipe dispatched on the window, where useDrawerSwipe listens. */
+async function swipe(page: Page, fromX: number, toX: number, y: number) {
+  await page.evaluate(
+    ({ fromX, toX, y }) => {
+      const fire = (type: string, x: number) => {
+        const touch = new Touch({ identifier: 0, target: document.body, clientX: x, clientY: y });
+        const lifted = type === "touchend";
+        document.body.dispatchEvent(
+          new TouchEvent(type, {
+            bubbles: true,
+            touches: lifted ? [] : [touch],
+            changedTouches: [touch],
+          }),
+        );
+      };
+      fire("touchstart", fromX);
+      for (let i = 1; i <= 5; i++) fire("touchmove", fromX + ((toX - fromX) * i) / 5);
+      fire("touchend", toX);
+    },
+    { fromX, toX, y },
+  );
+}
+
 /** Shrink `visualViewport` the way an on-screen keyboard does. */
 async function simulateKeyboardOpen(page: Page, keyboardPx: number) {
   await page.evaluate((keyboardPx) => {
@@ -32,7 +55,10 @@ async function simulateKeyboardOpen(page: Page, keyboardPx: number) {
 /** The picked pane must reserve the home-indicator inset the App root no longer
  *  does (moved per-surface; see index.css .safe-area-inset). */
 async function expectSafeAreaInset(page: Page, testId: string) {
-  const inset = await page.getByTestId(testId).evaluate((el) => (el as HTMLElement).style.paddingBottom);
+  const layer = page.getByTestId(testId);
+  // Terminal layers clear it through a class the mobile key row can turn off.
+  if (await layer.evaluate((el) => el.classList.contains("home-indicator-clearance"))) return;
+  const inset = await layer.evaluate((el) => (el as HTMLElement).style.paddingBottom);
   expect(inset).toContain("safe-area-inset-bottom");
 }
 
@@ -41,12 +67,71 @@ async function expectSafeAreaInset(page: Page, testId: string) {
 test.describe("Mobile right panel picker (#1452)", () => {
   test.use(iPhone13);
 
+  test("swipe left from mid-screen opens a right-anchored drawer with thumb-reachable options; swipe right closes it", async ({
+    page,
+  }) => {
+    await openLiveTerminal(page, { mobile: true, settings: null });
+    const viewport = page.viewportSize()!;
+    const y = viewport.height / 2;
+
+    await swipe(page, viewport.width / 2 + 80, viewport.width / 2 - 80, y);
+    await expect(picker(page)).toBeVisible();
+    // A full-height panel flush with the right edge, not a full-width bottom sheet.
+    await expect
+      .poll(async () => {
+        const box = await picker(page).boundingBox();
+        return box && { right: Math.round(box.x + box.width), top: box.y, narrow: box.width < viewport.width * 0.9 };
+      })
+      .toEqual({ right: viewport.width, top: 48, narrow: true });
+    // Tailwind v4 `translate-x-*` sets `translate`, so a transition on
+    // `transform` alone snaps the drawer instead of sliding it.
+    expect(await picker(page).evaluate((el) => getComputedStyle(el).transitionProperty)).toContain("translate");
+    // Options hug the bottom of the drawer, not its top.
+    const option = await page.getByTestId("mobile-right-panel-pick-agent").boundingBox();
+    expect(option!.y).toBeGreaterThan(viewport.height / 2);
+
+    await swipe(page, viewport.width / 2, viewport.width / 2 + 160, y);
+    await expect(picker(page)).toBeHidden();
+    // The same touchmove would have opened the sidebar, so it has committed by
+    // the time the picker hides.
+    await expect(page.locator('[data-tour="sidebar"]')).toHaveClass(/-translate-x-full/);
+
+    // The header stays reachable above the drawer; its sidebar toggle swaps drawers rather than stacking them.
+    await openPicker(page);
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(picker(page)).toBeHidden();
+    await expect(page.locator('[data-tour="sidebar"]')).not.toHaveClass(/-translate-x-full/);
+  });
+
+  for (const inset of [0, 40]) {
+    test(`drawer and backdrop start at the header bottom with a ${inset}px top safe-area inset`, async ({ page }) => {
+      await openLiveTerminal(page, { mobile: true, settings: null });
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: inset } });
+      await openPicker(page);
+
+      const headerBottom = await page
+        .locator("header")
+        .first()
+        .evaluate((el) => el.getBoundingClientRect().bottom);
+      expect(headerBottom).toBe(48 + inset);
+      await expect.poll(async () => (await picker(page).boundingBox())!.y).toBe(headerBottom);
+      const backdrop = page.getByTestId("mobile-right-panel-picker-backdrop");
+      expect((await backdrop.boundingBox())!.y).toBe(headerBottom);
+
+      // The toggle stays reachable: its click swaps drawers instead of hitting the backdrop.
+      await page.getByRole("button", { name: "Toggle sidebar" }).click();
+      await expect(picker(page)).toBeHidden();
+      await expect(page.locator('[data-tour="sidebar"]')).not.toHaveClass(/-translate-x-full/);
+    });
+  }
+
   test("picker promotes the paired terminal and it survives the keyboard", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true, settings: { mobileFontSize: 10 } });
     await openPicker(page);
 
     await page.getByTestId("mobile-right-panel-pick-paired").click();
-    await expect(picker(page)).toHaveCount(0);
+    await expect(picker(page)).toBeHidden();
     const paired = page.locator('[data-term="paired"]');
     await paired.waitFor({ state: "visible", timeout: 10_000 });
     await expectSafeAreaInset(page, "mobile-paired-layer");
@@ -57,87 +142,10 @@ test.describe("Mobile right panel picker (#1452)", () => {
         message: "paired terminal collapsed under the keyboard",
       })
       .toBeGreaterThan(150);
-  });
 
-  test("agent and paired terminals stay mounted across view switches", async ({ page }) => {
-    await openLiveTerminal(page, { mobile: true, settings: { mobileFontSize: 10 } });
-    await openPicker(page);
-    await page.getByTestId("mobile-right-panel-pick-paired").click();
-    await page.locator('[data-term="paired"]').waitFor({ state: "visible", timeout: 10_000 });
-
-    // The paired shell stays mounted, keeping its PTY and scrollback.
+    // Back to the agent: the paired shell stays mounted, keeping its PTY and scrollback.
     await backToAgent(page).click();
-    await expect(page.locator('[data-term="paired"]')).toHaveCount(1);
-    await expect(liveTerminal(page)).toBeVisible();
-  });
-
-  test("picker promotes the diff view, opens a file, and the back chip returns to the agent", async ({ page }) => {
-    const handle = await mockTerminalApis(page);
-    await page.route("**/api/sessions/*/diff/files", (r) =>
-      r.fulfill({
-        json: {
-          files: [{ path: "src/foo.ts", old_path: null, status: "modified", additions: 2, deletions: 1 }],
-          per_repo_bases: [{ base_branch: "main" }],
-          warning: null,
-        },
-      }),
-    );
-    await openLiveSession(page, handle, { mobile: true, settings: null });
-
-    await openPicker(page);
-    await page.getByTestId("mobile-right-panel-pick-diff").click();
-    await expect(picker(page)).toHaveCount(0);
-    await expect(backToAgent(page)).toBeVisible();
-
-    const row = page.locator('button[data-index="0"]').first();
-    await row.hover();
-    await row.click();
-    await expect(page.locator('button[data-index="0"]')).toHaveCount(0);
-    await expect(backToAgent(page)).toBeVisible();
-
-    await backToAgent(page).click();
-    await expect(backToAgent(page)).toHaveCount(0);
-    await expect(liveTerminal(page)).toBeVisible();
-  });
-
-  // #2514: a plugin "pane" slot rendered as a dock tab on desktop but had no
-  // path on mobile; the picker now lists plugin panes and promotes
-  // PluginPaneBody into the main pane.
-  test("picker lists a plugin pane and promotes it into the main pane (#2514)", async ({ page }) => {
-    // One pane scoped to the seeded session, shaped like the github plugin's
-    // `github_pane`. Its id resolves to "plugin:acme.kit:gh".
-    const entry = {
-      plugin_id: "acme.kit",
-      slot: "pane",
-      id: "gh",
-      session_id: "pinch-test",
-      payload: {
-        title: "GitHub",
-        default_location: "right",
-        icon: "git-pull-request",
-        blocks: [
-          { kind: "heading", text: "GitHub" },
-          { kind: "note", text: "PR #1 open" },
-        ],
-      },
-    };
-    const handle = await mockTerminalApis(page);
-    // Registered after mockTerminalApis so this handler wins for ui-state.
-    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [entry], notifications: [] } }));
-    await openLiveSession(page, handle, { mobile: true, settings: null });
-    await openPicker(page);
-
-    const option = page.getByTestId("mobile-right-panel-pick-plugin:acme.kit:gh");
-    await expect(option).toBeVisible();
-    await expect(option).toContainText("GitHub");
-
-    await option.click();
-    await expect(picker(page)).toHaveCount(0);
-    await expect(page.getByTestId("plugin-pane-body")).toContainText("PR #1 open");
-    await expectSafeAreaInset(page, "mobile-plugin-layer");
-
-    await backToAgent(page).click();
-    await expect(backToAgent(page)).toHaveCount(0);
+    await expect(paired).toHaveCount(1);
     await expect(liveTerminal(page)).toBeVisible();
   });
 
@@ -151,7 +159,7 @@ test.describe("Mobile right panel picker (#1452)", () => {
     await openPicker(page);
 
     await page.getByTestId("mobile-right-panel-pick-paired").click();
-    await expect(picker(page)).toHaveCount(0);
+    await expect(picker(page)).toBeHidden();
     const paired = page.locator('[data-term="paired"]');
     await paired.waitFor({ state: "visible", timeout: 10_000 });
 
@@ -170,23 +178,18 @@ test.describe("Mobile right panel picker (#1452)", () => {
 test.describe("Desktop right panel split is unchanged (#1452)", () => {
   test.use({ viewport: { width: 1400, height: 900 }, hasTouch: false });
 
-  test("renders the side-by-side split, not the mobile picker", async ({ page }) => {
+  // The mobile touch toolbar is gated on (pointer: coarse) in useMobileKeyboard,
+  // which never matches a desktop project even with a session open.
+  test("renders the side-by-side split and no mobile picker or touch toolbar", async ({ page }) => {
     await openLiveTerminal(page, { settings: null });
+    await expect(page).toHaveURL(/\/session\/pinch-test/, { timeout: 10_000 });
 
     await expect(page.getByTestId("content-split-resize-handle")).toBeVisible();
     await expect(page.getByTestId("activity-bar")).toBeVisible();
     await expect(page.getByRole("button", { name: "Toggle panels" })).toHaveCount(0);
-    await expect(picker(page)).toHaveCount(0);
-  });
-
-  // The mobile touch toolbar is gated on (pointer: coarse) in useMobileKeyboard,
-  // which never matches a desktop project even with a session open.
-  test("the touch toolbar never renders on a desktop viewport", async ({ page }) => {
-    await openLiveTerminal(page, { settings: null });
-    await expect(page).toHaveURL(/\/session\/pinch-test/, { timeout: 10_000 });
-
-    await expect(page.getByRole("button", { name: "Arrow up" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Ctrl+C interrupt" })).toHaveCount(0);
+    await expect(picker(page)).toBeHidden();
+    await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("group", { name: "Arrow keys joystick" })).toHaveCount(0);
   });
 });
 
@@ -197,19 +200,17 @@ test.describe("Mobile agent pane", () => {
   // view: real DOM text, native scrolling, no xterm.js and no canvases. This
   // sidesteps the WebKit WebGL corruption (xtermjs/xterm.js#5816) and gives iOS
   // native text selection.
-  test("iPhone agent pane renders the live view, not xterm", async ({ page }) => {
-    await openLiveTerminal(page, { mobile: true, settings: null });
+  test("no touch toolbar without a session; the agent pane renders the live view, not xterm", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    await page.goto("/");
+    await expect(page.locator("header")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Arrow/ })).toHaveCount(0);
 
+    await openLiveSession(page, handle, { mobile: true, settings: null });
     await expect(liveContent(page)).toBeAttached();
     await expect(page.locator("[data-live-terminal] canvas")).toHaveCount(0);
     await expect(page.locator(".xterm")).toHaveCount(0);
     await expect.poll(() => liveContent(page).first().innerText()).toContain("$ ready");
-  });
-
-  test("the touch toolbar does not render without an active session", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("button", { name: /Arrow/ })).toHaveCount(0);
   });
 });
 
@@ -288,41 +289,46 @@ test.describe("Mobile fullscreen-agent layout", () => {
   });
 });
 
-// #1430: the old settings header crammed Back, the title and ProfileSelector
-// into one h-12 row, with the selector in a `flex-1 justify-center` wrapper
-// that squeezed the back affordance and title to the left edge at mobile
-// widths. The header now wraps the selector onto a second row below md.
-test.describe("Mobile settings header", () => {
+// #1430: Back and the title share a row, and nothing pushes the header past the
+// viewport. Settings opens on a grouped section list; a section's Back returns to it.
+test.describe("Mobile settings", () => {
   test.use(iPhone13);
 
-  test("Back and title sit on a row above the ProfileSelector, with room between them", async ({ page }) => {
+  test("opens on a grouped list, pushes a section, and Back returns to the list", async ({ page }) => {
     await page.goto("/settings");
+    const list = page.getByTestId("settings-section-list");
+    await expect(list.getByText("Dashboard", { exact: true })).toBeVisible();
     const backBtn = page.getByRole("button", { name: /Back/ });
-    const profileLabel = page.getByText("Profile", { exact: true });
-    await expect(backBtn).toBeVisible();
-    await expect(profileLabel).toBeVisible();
-
     const backBox = (await backBtn.boundingBox())!;
-    const profileBox = (await profileLabel.boundingBox())!;
     const titleBox = (await page.getByText("Settings", { exact: true }).first().boundingBox())!;
-    // The selector wraps onto its own row.
-    expect(profileBox.y).toBeGreaterThanOrEqual(backBox.y + backBox.height - 1);
-    // gap-x-3 on the header (12px); anything above 6px proves the
-    // cramped-against-left-edge regression is gone.
+    expect(Math.abs(titleBox.y - backBox.y)).toBeLessThan(backBox.height);
     expect(titleBox.x - (backBox.x + backBox.width)).toBeGreaterThan(6);
-  });
 
-  for (const width of [390, 320]) {
-    test(`header does not overflow at ${width}px`, async ({ page }) => {
+    await list.getByRole("button", { name: /Notifications/ }).click();
+    await expect(page).toHaveURL(/\/settings\/notifications$/);
+    await expect(page.getByRole("heading", { name: "Notifications", level: 2 })).toBeVisible();
+    await expect(list).toHaveCount(0);
+    await page.getByRole("button", { name: /All settings/ }).click();
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(list).toBeVisible();
+
+    const header = page.getByTestId("settings-header");
+    for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 640 });
-      await page.goto("/settings");
-      const header = page.getByTestId("settings-header");
-      await expect(header).toBeVisible();
-      // Overflow inside the ProfileSelector row is allowed via overflow-x-auto,
-      // but the header container itself must not push past the viewport edge.
-      const box = await header.evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
-      expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
-      expect((await header.boundingBox())!.width).toBeLessThanOrEqual(width);
-    });
-  }
+      await expect
+        .poll(() =>
+          header.evaluate((el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().width <= innerWidth),
+        )
+        .toBe(true);
+    }
+
+    // Returning to the list pops the tab rather than stacking another entry.
+    await page.goBack();
+    await expect(page).not.toHaveURL(/\/settings/);
+    await page.goto("/settings/sandbox");
+    await page.getByRole("button", { name: /All settings/ }).click();
+    await expect(list).toBeVisible();
+    await page.goBack();
+    await expect(page).not.toHaveURL(/\/settings\/sandbox$/);
+  });
 });

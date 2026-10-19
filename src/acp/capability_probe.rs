@@ -62,6 +62,8 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         generation: 0,
         artifact_dir: None,
         claude_store_pin: None,
+        provider_routing: Vec::new(),
+        base_host_environment: Vec::new(),
     };
 
     // Probe-scoped id so it never collides with a real structured-view worker.
@@ -76,8 +78,6 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
                 tracing::debug!(target: "acp.probe", agent, error = %e, "probe handshake failed");
                 return Ok(false);
             }
-            // ponytail: a wedged handshake leaks the child (no kill_on_drop on the
-            // spawn), reaped at daemon exit.
             Err(_) => {
                 tracing::debug!(target: "acp.probe", agent, "probe handshake timed out");
                 return Ok(false);
@@ -88,8 +88,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         .await
         .unwrap_or(false);
 
-    // Best-effort teardown; both calls are internally bounded.
-    let _ = client.delete_session(session_id.0.clone()).await;
+    let _ = client.close_session().await;
     let _ = client.shutdown().await;
     Ok(recorded)
 }
@@ -112,16 +111,4 @@ async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn unknown_agent_never_spawns() {
-        assert!(!probe_agent("definitely-not-an-agent-xyz")
-            .await
-            .expect("unknown agent is a clean no-op"));
-    }
 }

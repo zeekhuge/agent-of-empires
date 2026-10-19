@@ -266,10 +266,8 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return false;
     }
 
-    // Settings + profile mutations.
-    if path == "/api/settings" && method == Method::PATCH {
-        return true;
-    }
+    // Settings + profile mutations. Settings saves gate in the handler, which
+    // elevates the machine-wide leaves and only the profile leaves that need it.
     if path == "/api/default-profile" && method == Method::PATCH {
         return true;
     }
@@ -377,6 +375,60 @@ pub(crate) async fn handler_elevated(
     )
 }
 
+/// A plugin page frame load and the page tickets it carries.
+struct PageTicketClaim {
+    plugin_id: String,
+    page_id: String,
+    tickets: Vec<String>,
+}
+
+/// Set only for a GET of exactly `/api/plugins/{id}/pages/{page_id}`.
+fn page_ticket_claim(request: &Request) -> Option<PageTicketClaim> {
+    if request.method() != axum::http::Method::GET {
+        return None;
+    }
+    let rest = request.uri().path().strip_prefix("/api/plugins/")?;
+    let (plugin_id, rest) = rest.split_once('/')?;
+    let page_id = rest.strip_prefix("pages/")?;
+    if plugin_id.is_empty() || page_id.is_empty() || page_id.contains('/') {
+        return None;
+    }
+    Some(PageTicketClaim {
+        plugin_id: plugin_id.to_string(),
+        page_id: page_id.to_string(),
+        tickets: super::login::extract_page_tickets(request),
+    })
+}
+
+/// A bound session presents its binding. A frame load cannot, so on a plugin page route
+/// a ticket that session minted for that exact page stands in for it.
+async fn session_valid(
+    state: &AppState,
+    session_id: &str,
+    binding: Option<&[u8]>,
+    claim: Option<PageTicketClaim>,
+) -> bool {
+    if let Some(binding) = binding {
+        return state
+            .login_manager
+            .validate_session(session_id, binding)
+            .await;
+    }
+    let Some(claim) = claim else {
+        return false;
+    };
+    for ticket in &claim.tickets {
+        if state
+            .login_manager
+            .page_ticket_valid(ticket, session_id, &claim.plugin_id, &claim.page_id)
+            .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Passphrase login wall used when the token gate is disabled (`--auth=passphrase`).
 async fn run_passphrase_wall(
     state: &AppState,
@@ -399,9 +451,12 @@ async fn run_passphrase_wall(
     let session_id = super::login::extract_login_session(&request);
     let presented_binding = extract_device_binding(&request);
 
-    let has_valid_session = match (&session_id, &presented_binding) {
-        (Some(id), Some(binding)) => state.login_manager.validate_session(id, binding).await,
-        _ => false,
+    let has_valid_session = match &session_id {
+        Some(id) => {
+            let claim = page_ticket_claim(&request);
+            session_valid(state, id, presented_binding.as_deref(), claim).await
+        }
+        None => false,
     };
 
     if !has_valid_session {
@@ -563,13 +618,12 @@ pub async fn auth_middleware(
     } else {
         None
     };
-    let session_valid = if login_enabled {
-        match (&presented_session_id, &presented_binding) {
-            (Some(id), Some(b)) => state.login_manager.validate_session(id, b).await,
-            _ => false,
+    let session_valid = match &presented_session_id {
+        Some(id) => {
+            let claim = page_ticket_claim(&request);
+            session_valid(&state, id, presented_binding.as_deref(), claim).await
         }
-    } else {
-        false
+        None => false,
     };
 
     if session_valid {
@@ -880,10 +934,7 @@ mod tests {
             ip("192.168.1.100"),
             "a remote peer cannot forge its own origin"
         );
-    }
 
-    #[test]
-    fn is_local_trusted_recognizes_loopback() {
         for local in ["127.0.0.1", "::1"] {
             assert!(is_local_trusted(ip(local)), "{local}");
         }
@@ -974,21 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn build_cookie_carries_secure_only_over_tls() {
-        let insecure = build_cookie("mytoken", false, 14400);
-        for needle in [
-            "aoe_token=mytoken",
-            "HttpOnly",
-            "SameSite=Strict",
-            "Max-Age=14400",
-        ] {
-            assert!(insecure.contains(needle), "{insecure:?} lacks {needle}");
-        }
-        assert!(!insecure.contains("Secure"));
-        assert!(build_cookie("mytoken", true, 14400).contains("Secure"));
-    }
-
-    #[test]
     fn extract_tokens_prefers_the_cookie_and_ignores_other_schemes() {
         let cookie_and_bearer = build_request_with_headers(vec![
             ("cookie", "aoe_token=cookie_tok"),
@@ -1010,15 +1046,6 @@ mod tests {
 
         let basic = build_request_with_headers(vec![("authorization", "Basic dXNlcjpwYXNz")]);
         assert!(extract_tokens(&basic).is_empty());
-    }
-
-    #[test]
-    fn strip_ws_prefix_requires_the_dot_separator() {
-        assert_eq!(strip_ws_prefix("aoe-token.abc", "aoe-token"), Some("abc"));
-        assert_eq!(strip_ws_prefix("aoe-device.xyz", "aoe-device"), Some("xyz"));
-        // No leading dot -> not a prefixed value, just a coincidentally matching string.
-        assert_eq!(strip_ws_prefix("aoe-tokenabc", "aoe-token"), None);
-        assert_eq!(strip_ws_prefix("graphql-ws", "aoe-token"), None);
     }
 
     #[test]
@@ -1050,6 +1077,12 @@ mod tests {
             "not-base64-and-wrong-length",
         )]);
         assert!(extract_device_binding(&malformed).is_none());
+
+        assert_eq!(strip_ws_prefix("aoe-token.abc", "aoe-token"), Some("abc"));
+        assert_eq!(strip_ws_prefix("aoe-device.xyz", "aoe-device"), Some("xyz"));
+        // No leading dot -> not a prefixed value, just a coincidentally matching string.
+        assert_eq!(strip_ws_prefix("aoe-tokenabc", "aoe-token"), None);
+        assert_eq!(strip_ws_prefix("graphql-ws", "aoe-token"), None);
     }
 
     /// Regression test for the token-cookie clobber bug: the middleware appends its
@@ -1085,6 +1118,18 @@ mod tests {
             headers.get("x-aoe-token").and_then(|v| v.to_str().ok()),
             Some("tok123")
         );
+
+        let insecure = build_cookie("mytoken", false, 14400);
+        for needle in [
+            "aoe_token=mytoken",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=14400",
+        ] {
+            assert!(insecure.contains(needle), "{insecure:?} lacks {needle}");
+        }
+        assert!(!insecure.contains("Secure"));
+        assert!(build_cookie("mytoken", true, 14400).contains("Secure"));
     }
 
     /// The login-bootstrap allow-list, and the sliding-window refresh that tracks it.
@@ -1164,18 +1209,17 @@ mod tests {
         );
     }
 
-    /// The passphrase wall gates settings, profile management and device/login-session
-    /// management. `PATCH /api/profiles/{name}/settings` is body-gated inside
-    /// `update_profile_settings` instead, which re-issues the same 403 per leaf.
+    /// The passphrase wall gates profile management and device/login-session
+    /// management. Settings saves are body-gated in their handlers instead, which
+    /// re-issue the same 403 per leaf.
     #[test]
     fn requires_elevation_paths() {
         use axum::http::Method;
 
         let gated = [
-            (Method::PATCH, "/api/settings"),
-            // A trailing slash must not bypass the gate.
-            (Method::PATCH, "/api/settings/"),
             (Method::PATCH, "/api/default-profile"),
+            // A trailing slash must not bypass the gate.
+            (Method::PATCH, "/api/default-profile/"),
             (Method::POST, "/api/profiles"),
             (Method::PATCH, "/api/profiles/work/rename"),
             (Method::DELETE, "/api/profiles/work"),
@@ -1187,6 +1231,7 @@ mod tests {
         }
 
         let ungated = [
+            (Method::PATCH, "/api/settings"),
             (Method::PATCH, "/api/profiles/work/settings"),
             (Method::PATCH, "/api/profiles/work/settings/"),
             // Session traffic: attach, prompt, approve, spawn, delete.

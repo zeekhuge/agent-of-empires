@@ -11,10 +11,11 @@
 //! Every pre-existing row predates the `synthesized` flag, so it folds to
 //! `false` (the field only ever meant a create-time initial turn until now).
 
+use super::progress;
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::Path;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Migration entry point: fold `pending_initial_turn` under the app dir.
 pub fn run() -> Result<()> {
@@ -91,6 +92,13 @@ fn fold_pending_initial_turn(path: &Path) -> Result<()> {
     }
 
     if folded > 0 {
+        if let Err(error) = crate::session::backup_before_migration(path) {
+            warn!(%error, path = %path.display(), "v029: no migration backup for the fold");
+            progress::notice(format!(
+                "could not back up {} before folding pending_initial_turn",
+                path.display()
+            ));
+        }
         crate::session::atomic_write(path, serde_json::to_string_pretty(&value)?.as_bytes())?;
         info!(
             "v029: folded pending_initial_turn on {folded} session(s) in {}",
@@ -103,57 +111,34 @@ fn fold_pending_initial_turn(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migrations::test_cases::assert_rewrites;
 
     #[test]
     fn folds_text_and_attachments_into_one_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        fs::write(
-            &path,
-            r#"[
+        assert_rewrites(
+            "sessions.json",
+            fold_pending_initial_turn,
+            &[
+                (
+                    Some(
+                        r#"[
                 {"id":"a","pending_initial_turn":"run the nightly task","pending_initial_turn_attachments":[{"id":"att-1","kind":"image","mime_type":"image/png","name":"x.png","size":10}]},
                 {"id":"b","pending_initial_turn":"no attachments"},
                 {"id":"c"}
             ]"#,
-        )
-        .unwrap();
-
-        fold_pending_initial_turn(&path).unwrap();
-
-        let v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let arr = v.as_array().unwrap();
-        assert_eq!(
-            arr[0]["pending_initial_turn"]["text"],
-            "run the nightly task"
+                    ),
+                    Some(
+                        r#"[
+                {"id":"a","pending_initial_turn":{"text":"run the nightly task","synthesized":false,"attachments":[{"id":"att-1","kind":"image","mime_type":"image/png","name":"x.png","size":10}]}},
+                {"id":"b","pending_initial_turn":{"text":"no attachments","synthesized":false,"attachments":[]}},
+                {"id":"c"}
+            ]"#,
+                    ),
+                ),
+                (Some("not json"), Some("not json")),
+                (None, None),
+            ],
         );
-        assert_eq!(arr[0]["pending_initial_turn"]["synthesized"], false);
-        assert_eq!(
-            arr[0]["pending_initial_turn"]["attachments"][0]["id"],
-            "att-1"
-        );
-        assert!(arr[0].get("pending_initial_turn_attachments").is_none());
-        assert_eq!(arr[1]["pending_initial_turn"]["text"], "no attachments");
-        assert_eq!(
-            arr[1]["pending_initial_turn"]["attachments"],
-            serde_json::json!([])
-        );
-        assert!(arr[2].get("pending_initial_turn").is_none());
-    }
-
-    #[test]
-    fn missing_file_is_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        fold_pending_initial_turn(&dir.path().join("does-not-exist.json")).unwrap();
-    }
-
-    #[test]
-    fn unparseable_file_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        fs::write(&path, "not json").unwrap();
-        fold_pending_initial_turn(&path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
     }
 
     #[test]
@@ -180,5 +165,31 @@ mod tests {
                 p.display()
             );
         }
+    }
+
+    #[test]
+    fn folding_leaves_a_migration_backup_the_previous_release_can_read() {
+        // v1.16.1 typed this field as `Option<String>`.
+        #[derive(serde::Deserialize)]
+        struct Pre116 {
+            pending_initial_turn: Option<String>,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        fs::write(&path, r#"[{"id":"a","pending_initial_turn":"go"}]"#).unwrap();
+
+        fold_pending_initial_turn(&path).unwrap();
+        fold_pending_initial_turn(&path).unwrap();
+
+        let backups = crate::session::migration_backups(&path).unwrap();
+        assert_eq!(
+            backups.len(),
+            1,
+            "re-entry must not add another migration backup: {backups:?}"
+        );
+        let before: Vec<Pre116> =
+            serde_json::from_slice(&fs::read(&backups[0].1).unwrap()).unwrap();
+        assert_eq!(before[0].pending_initial_turn.as_deref(), Some("go"));
     }
 }

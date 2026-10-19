@@ -18,7 +18,9 @@ use crate::acp::event_store::EventStore;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
-pub(crate) use rate_limit::enqueue_rate_limit_continuation;
+pub(crate) use rate_limit::install_rate_limit_continuation;
+#[cfg(test)]
+pub(crate) use rate_limit::ContinuationOutcome;
 pub(crate) use resume::{command_override_for_spawn, trigger_resume_background, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
@@ -443,6 +445,21 @@ async fn readopt_orphan_runners(state: &Arc<AppState>, attempted: &mut HashSet<S
     }
 }
 
+struct OrphanCleanupClaim {
+    state: Arc<AppState>,
+    identity: (String, u32, u64),
+}
+
+impl Drop for OrphanCleanupClaim {
+    fn drop(&mut self) {
+        self.state
+            .acp_orphan_cleanups
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.identity);
+    }
+}
+
 /// Reaps registry entries whose session no longer exists.
 async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
     let Ok(records) = crate::process::worker_registry::list() else {
@@ -454,19 +471,30 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
         {
             continue;
         }
-        tracing::info!(
-            target: "acp.supervisor",
-            session = %record.session_id,
-            pid = record.pid,
-            "sweeping orphan worker (no matching session on disk)"
-        );
-        // Group kill with escalation, detached so one stubborn orphan cannot stall the sweep (#1921).
-        #[cfg(unix)]
-        tokio::spawn(crate::process::worker::reap_group_escalating(
-            record.pid,
-            Duration::from_secs(2),
-        ));
-        crate::process::worker_registry::delete(&record.session_id).ok();
+        let identity = (record.session_id.clone(), record.pid, record.generation);
+        if !state
+            .acp_orphan_cleanups
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(identity.clone())
+        {
+            continue;
+        }
+        let claim = Arc::new(OrphanCleanupClaim {
+            state: Arc::clone(state),
+            identity,
+        });
+        tracing::info!(target: "acp.supervisor", session = %record.session_id, pid = record.pid,
+            "orphan acp worker; settling owned native runtime");
+        tokio::spawn(async move {
+            let session_id = record.session_id.clone();
+            if let Err(error) =
+                crate::process::worker_registry::terminate_record_and_wait(record, claim).await
+            {
+                tracing::warn!(target: "acp.supervisor", session = %session_id, %error,
+                    "orphan native cleanup unproven; retaining registry route");
+            }
+        });
     }
 }
 
@@ -474,6 +502,126 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
 mod tests {
     use super::test_fixtures::{capacity_startup_errors, test_state, Tick};
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn orphan_claim_survives_cancellation_until_blocking_cleanup_finishes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_app, state, project) = test_state("live-session");
+            let log = project.path().join("cleanup-calls");
+            let program = project.path().join("unavailable-prime");
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\nprintf 'entered\n' >> {}\nexit 1\n",
+                    crate::session::environment::shell_escape(&log.to_string_lossy())
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let native =
+                crate::process::prime::PrimeRuntime::new(program, project.path().into(), None)
+                    .unwrap();
+            native.prepare().unwrap();
+            struct RuntimeDirectory(std::path::PathBuf);
+            impl Drop for RuntimeDirectory {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _directory = RuntimeDirectory(native.directory.clone());
+            let mut record = crate::process::worker_registry::WorkerRecord::new(
+                "orphan-prime".into(),
+                i32::MAX as u32,
+                crate::process::worker_registry::socket_path_for("orphan-prime").unwrap(),
+                "prime-agent".into(),
+                "prime-agent".into(),
+                project.path().into(),
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+            );
+            record.prime_runtime = Some(native);
+            crate::process::worker_registry::save(&record).unwrap();
+            let identity = (record.session_id.clone(), record.pid, record.generation);
+            state
+                .acp_orphan_cleanups
+                .lock()
+                .unwrap()
+                .insert(identity.clone());
+            let claim = Arc::new(OrphanCleanupClaim {
+                state: state.clone(),
+                identity: identity.clone(),
+            });
+            let weak = Arc::downgrade(&claim);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let task = tokio::spawn(crate::process::worker_registry::terminate_record_and_wait(
+                record.clone(),
+                claim,
+            ));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while weak.strong_count() != 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(state
+                .acp_orphan_cleanups
+                .lock()
+                .unwrap()
+                .contains(&identity));
+            for _ in 0..2 {
+                sweep_orphan_workers(&state, &HashSet::new()).await;
+            }
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while weak.strong_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(crate::process::worker_registry::load(&record.session_id)
+                .unwrap()
+                .is_some());
+            let duplicate = tokio::time::timeout(Duration::from_millis(100), async {
+                loop {
+                    if std::fs::read_to_string(&log).unwrap().lines().count() > 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                duplicate.is_err(),
+                "another tick ran native cleanup concurrently"
+            );
+            assert!(!state
+                .acp_orphan_cleanups
+                .lock()
+                .unwrap()
+                .contains(&identity));
+        });
+    }
 
     #[test]
     fn park_message_classifies_missing_project_path() {
@@ -485,6 +633,21 @@ mod tests {
         let msg = park_message(&std::env::temp_dir().to_string_lossy());
         assert!(!msg.contains("project path no longer exists"));
         assert!(msg.contains("Retry from the dashboard"));
+
+        use crate::acp::supervisor::SupervisorError;
+        use crate::server::api::structured_spawn_error_message;
+
+        let capacity = SupervisorError::CapacityFull {
+            current: 1,
+            limit: 1,
+        };
+        let msg = structured_spawn_error_message(&capacity, "claude-code");
+        assert!(msg.contains("capacity full") && msg.contains("max_concurrent_workers"));
+        assert!(!msg.contains("Failed to start structured view agent"));
+
+        let generic = SupervisorError::UnknownAgent("bogus".to_string());
+        assert!(structured_spawn_error_message(&generic, "bogus")
+            .contains("Failed to start structured view agent"));
     }
 
     #[test]
@@ -550,35 +713,25 @@ mod tests {
     }
 
     /// CapacityFull re-arms instead of pinning (a restart would hide a stuck
-    /// id), never parks, and publishes its banner once across ticks.
+    /// id), never parks, keeps prior crash history, and publishes its banner
+    /// once across ticks.
     #[tokio::test]
     #[serial_test::serial]
     async fn capacity_deferred_rearms_and_publishes_once() {
         let (_home, state, _project) = test_state("s-cap");
         state.acp_supervisor.test_insert_worker("occupant").await;
         let mut tick = Tick::default();
+        let now = Instant::now();
+        tick.respawn_history
+            .insert("s-cap".to_string(), vec![now, now]);
         for _ in 0..3 {
             tick.run(&state).await;
             assert!(!tick.attempted.contains("s-cap"));
             assert!(tick.capacity_deferred.contains("s-cap"));
             assert!(!tick.parked.contains("s-cap"));
         }
+        assert_eq!(tick.respawn_history.get("s-cap").map(Vec::len), Some(2));
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn capacity_deferred_pop_preserves_prior_crash_history() {
-        let (_home, state, _project) = test_state("s-hist");
-        state.acp_supervisor.test_insert_worker("occupant").await;
-        let now = Instant::now();
-        let mut tick = Tick::default();
-        tick.respawn_history
-            .insert("s-hist".to_string(), vec![now, now]);
-
-        tick.run(&state).await;
-
-        assert_eq!(tick.respawn_history.get("s-hist").map(Vec::len), Some(2));
     }
 
     /// The capacity marker clears both when a slot frees (the SpawnFinished
@@ -606,24 +759,6 @@ mod tests {
             );
             assert_eq!(capacity_startup_errors(&state, id), 1);
         }
-    }
-
-    #[test]
-    fn structured_spawn_error_message_prefers_capacity_display_over_generic() {
-        use crate::acp::supervisor::SupervisorError;
-        use crate::server::api::structured_spawn_error_message;
-
-        let capacity = SupervisorError::CapacityFull {
-            current: 1,
-            limit: 1,
-        };
-        let msg = structured_spawn_error_message(&capacity, "claude-code");
-        assert!(msg.contains("capacity full") && msg.contains("max_concurrent_workers"));
-        assert!(!msg.contains("Failed to start structured view agent"));
-
-        let generic = SupervisorError::UnknownAgent("bogus".to_string());
-        assert!(structured_spawn_error_message(&generic, "bogus")
-            .contains("Failed to start structured view agent"));
     }
 
     /// Wake-on-drain: a dormant session with a queue must be woken, or its

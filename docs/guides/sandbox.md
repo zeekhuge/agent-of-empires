@@ -29,7 +29,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. |
 | `default_image` | `aoe-sandbox:latest` | Image to run |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
 | `auto_cleanup` | `true` | Remove the container when the session is deleted |
@@ -158,7 +158,9 @@ The first start can therefore be slower; the TUI shows progress. `aoe migrate` m
 A sandbox still running during an upgrade remains pending: transcript capture
 pauses until it is stopped, isolated and launched again. If native configuration
 changes throughout isolation, that session remains pending; `aoe migrate`
-continues with other sessions and retries later.
+continues with other sessions and retries later. A running sandbox whose mounts
+AoE cannot prove clear of `.aoe-sandbox-recovery` holds back moving any original
+there, and `aoe migrate` names it; launches that retire no original proceed.
 
 ### Shared credentials
 

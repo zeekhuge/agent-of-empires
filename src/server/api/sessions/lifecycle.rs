@@ -256,10 +256,12 @@ pub async fn update_session_archive(
 
     let archived = body.archived;
     let persist_id = id.clone();
-    if persist_session_update(
+    // Locked so an archive cannot land while `aoe send` types into a live pane.
+    if persist_session_update_locked(
         profile,
         "archive update",
         state.file_watch.clone(),
+        id.clone(),
         move |instances| {
             if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
                 if archived {
@@ -288,11 +290,14 @@ pub async fn update_session_archive(
             );
             return crate::server::api::session_gone_after_persist();
         };
+        let old_status = inst.status;
         if archived {
             inst.archive();
         } else {
             inst.unarchive();
         }
+        // Archiving settles a Running, Waiting or Starting row to Idle.
+        publish_status_change(&state.status_tx, inst, old_status);
         let response =
             SessionResponse::from_instance(&*inst, crate::claude_settings::read_tui_fullscreen());
 
@@ -698,8 +703,9 @@ pub async fn restore_session(
 
 /// `POST /api/sessions/:id/smart-rename`. Manual "Auto-name now" for a
 /// structured session: clears the per-session attempted gate and regenerates the
-/// title from the first prompt, even over one already chosen. The rename runs
-/// detached and best-effort: a `202` means "re-run started", not "renamed".
+/// title from the first prompt, even over one already chosen. Waits for the
+/// rename: `200` once the title is saved, `409` when nothing could be applied,
+/// `502` with the agent's reason on failure, `504` past the rename deadline.
 pub async fn force_smart_rename(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -815,7 +821,8 @@ pub async fn force_smart_rename(
         attempted.remove(&id);
     }
 
-    tokio::spawn(crate::session::smart_rename::try_smart_rename(
+    use crate::session::smart_rename::SmartRenameError;
+    let Err(err) = crate::session::smart_rename::try_smart_rename(
         state.clone(),
         id.clone(),
         crate::session::smart_rename::SmartRenameInput {
@@ -824,8 +831,17 @@ pub async fn force_smart_rename(
         },
         // Manual action forces past the smart_rename-disabled gate (#3039).
         true,
-    ));
-    StatusCode::ACCEPTED.into_response()
+    )
+    .await
+    else {
+        return StatusCode::OK.into_response();
+    };
+    let (status, code) = match err {
+        SmartRenameError::Skipped(_) => (StatusCode::CONFLICT, "smart_rename_skipped"),
+        SmartRenameError::Failed(_) => (StatusCode::BAD_GATEWAY, "smart_rename_failed"),
+        SmartRenameError::TimedOut => (StatusCode::GATEWAY_TIMEOUT, "smart_rename_timeout"),
+    };
+    api_error(status, code, err.to_string())
 }
 
 /// On-demand "summarize the conversation so far" for a structured-view session.
@@ -1002,8 +1018,14 @@ pub async fn stop_session(
             return crate::server::api::session_gone_after_persist();
         };
         if is_structured {
+            let old_status = inst.status;
             inst.status = Status::Stopped;
             inst.mark_idle_dormant();
+            // A direct stop bypasses apply_status_intent, which normally releases this on
+            // reaching a terminal status; do the same here, on the live in-memory row (the
+            // disk-persisted copy above is a fresh load, so this field is always false there).
+            inst.plugin_revival_pending = false;
+            publish_status_change(&state.status_tx, inst, old_status);
         }
         inst.clone()
     };
@@ -1048,7 +1070,9 @@ pub async fn stop_session(
                         let mut instances = state.instances.write().await;
                         if let Some(live) = instances.iter_mut().find(|instance| instance.id == id)
                         {
+                            let old_status = live.status;
                             live.merge_post_start(&stopped);
+                            publish_status_change(&state.status_tx, live, old_status);
                         }
                     }
                     Ok(None) => {}
@@ -1102,6 +1126,9 @@ pub async fn start_session(
             return session_not_found();
         };
 
+        if let Err(blocked) = inst.ensure_startable() {
+            return crate::server::api::start_blocked_response(blocked);
+        }
         let structured = inst.is_structured();
         (
             inst.source_profile.clone(),
@@ -1111,8 +1138,18 @@ pub async fn start_session(
         )
     };
 
-    // Only a stopped session has anything to start; otherwise return current.
+    // Only a stopped session has anything to start; otherwise return current,
+    // unless a peer has since shelved or purged the stored row.
     if !is_stopped {
+        match crate::server::api::load_persisted_instance(&state, &profile, &id).await {
+            Ok(Some(stored)) => {
+                if let Err(blocked) = stored.ensure_startable() {
+                    return crate::server::api::start_blocked_response(blocked);
+                }
+            }
+            Ok(None) => return session_not_found(),
+            Err(resp) => return resp,
+        }
         let instances = state.instances.read().await;
         let response = match instances.iter().find(|i| i.id == id) {
             Some(inst) => {
@@ -1130,12 +1167,21 @@ pub async fn start_session(
         // reconciler's next tick respawns the worker against the preserved
         // transcript.
         let persist_id = id.clone();
+        // Unset when a peer purged the row; `Err` when it archived or trashed it since the
+        // memory check.
+        let stored = Arc::new(std::sync::OnceLock::new());
+        let stored_on_disk = Arc::clone(&stored);
         if persist_session_update(
             profile,
             "start session",
             state.file_watch.clone(),
             move |instances| {
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                    let startable = inst.ensure_startable();
+                    let _ = stored_on_disk.set(startable);
+                    if startable.is_err() {
+                        return;
+                    }
                     inst.idle_dormant_since = None;
                     inst.status = Status::Idle;
                     inst.last_error = None;
@@ -1147,14 +1193,22 @@ pub async fn start_session(
         {
             return persist_failed_response();
         }
+        match stored.get() {
+            None => return session_not_found(),
+            Some(Err(refusal)) => return crate::server::api::start_blocked_response(*refusal),
+            Some(Ok(())) => {}
+        }
         {
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                let old_status = inst.status;
                 inst.idle_dormant_since = None;
                 inst.status = Status::Idle;
                 inst.last_error = None;
+                publish_status_change(&state.status_tx, inst, old_status);
             }
         }
+        state.acp_supervisor.request_respawn(&id);
         let instances = state.instances.read().await;
         let response = match instances.iter().find(|i| i.id == id) {
             Some(inst) => {
@@ -1173,8 +1227,10 @@ pub async fn start_session(
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            let old_status = inst.status;
             inst.status = Status::Starting;
             inst.last_error = None;
+            publish_status_change(&state.status_tx, inst, old_status);
         }
     }
 
@@ -1207,7 +1263,7 @@ pub async fn start_session(
             let mut instances = state.instances.write().await;
             let response = match instances.iter_mut().find(|i| i.id == id) {
                 Some(inst) => {
-                    apply_post_restart_sync(inst, &sync_base, &started);
+                    sync_live_after_restart(&state.status_tx, inst, &sync_base, &started);
                     SessionResponse::from_instance(
                         inst,
                         crate::claude_settings::read_tui_fullscreen(),
@@ -1232,14 +1288,22 @@ pub async fn start_session(
         }
         Ok(Err(boxed)) => {
             let (started, e) = *boxed;
+            let blocked = e.downcast_ref::<crate::session::StartBlocked>().copied();
             let msg = e.to_string();
             tracing::warn!(target: "http.api.sessions", "start_session restart failed for {id}: {msg}");
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                if apply_post_restart_sync(inst, &sync_base, &started) {
+                if sync_live_after_restart(&state.status_tx, inst, &sync_base, &started)
+                    && blocked.is_none()
+                {
+                    let synced_status = inst.status;
                     inst.status = Status::Error;
                     inst.last_error = Some(msg.clone());
+                    publish_status_change(&state.status_tx, inst, synced_status);
                 }
+            }
+            if let Some(blocked) = blocked {
+                return crate::server::api::start_blocked_response(blocked);
             }
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "restart_failed", msg)
         }

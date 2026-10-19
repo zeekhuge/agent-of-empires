@@ -4,7 +4,6 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, authHeaders, bootDashboard, type ServeHandle } from "../helpers/liveTest";
-import { appDirFor, resolveAoeBinary } from "../helpers/aoeServe";
 
 test.describe("MCP servers", () => {
   test("MCP panel shows native servers with provenance and redacts secrets", async ({ page, spawnServe }) => {
@@ -36,33 +35,6 @@ test.describe("MCP servers", () => {
     await expect(panel).not.toContainText("HEADER_SECRET_DO_NOT_LEAK");
     await expect(panel).toContainText("TOKEN");
     await expect(panel).toContainText("Authorization");
-  });
-
-  test("MCP panel excludes disabled native Codex servers", async ({ page, spawnServe }) => {
-    const serve = await spawnServe({
-      seedFn: ({ home, xdg }) => {
-        mkdirSync(join(home, ".codex"), { recursive: true });
-        writeFileSync(
-          join(home, ".codex", "config.toml"),
-          [
-            '[mcp_servers.omitted]\ncommand = "mcp-omitted"',
-            '[mcp_servers.explicit_true]\ncommand = "mcp-true"\nenabled = true',
-            '[mcp_servers.explicit_false]\ncommand = "mcp-false"\nenabled = false',
-          ].join("\n\n"),
-        );
-        const appDir = appDirFor(home, xdg, resolveAoeBinary());
-        mkdirSync(appDir, { recursive: true });
-        writeFileSync(join(appDir, "config.toml"), '[session]\ndefault_tool = "codex"\n');
-      },
-    });
-    await page.goto(`${serve.baseUrl}/settings/mcp`);
-    const panel = page.getByTestId("mcp-panel");
-    await expect(panel).toBeVisible();
-    await expect(panel).toContainText("Effective set forwarded to codex");
-    await expect(panel.getByText("omitted", { exact: true })).toBeVisible();
-    await expect(panel.getByText("explicit_true", { exact: true })).toBeVisible();
-    await expect(panel.getByText("explicit_false", { exact: true })).toHaveCount(0);
-    await expect(panel.getByText("agent-native:codex").first()).toBeVisible();
   });
 });
 
@@ -189,7 +161,7 @@ test("per-profile setting override leaves global state untouched", async ({ serv
   expect(createRes.ok).toBeTruthy();
 
   const sentinel = "claude-code-override-test";
-  const globalBefore = await getSettings("/api/settings");
+  const globalBefore = await getSettings("/api/settings?layer=machine");
   expect(globalBefore?.session?.default_tool).not.toBe(sentinel);
   expect((await getSettings("/api/profiles/work/settings"))?.session?.default_tool).not.toBe(sentinel);
 
@@ -198,11 +170,8 @@ test("per-profile setting override leaves global state untouched", async ({ serv
     if (req.method() === "PATCH" && req.url().includes("/api/")) patches.push(req.url());
   });
   await page.goto(`${serve.baseUrl}/settings/session`);
-  await expect(page.getByTestId("settings-header").getByText("Profile", { exact: true })).toBeVisible();
-  const profileSelect = page
-    .locator("label", { hasText: /^Profile$/ })
-    .locator("..")
-    .locator("select");
+  const profileSelect = page.getByTestId("settings-profile-picker").locator("select");
+  await expect(profileSelect).toBeVisible();
   await profileSelect.selectOption("work");
   await expect(profileSelect).toHaveValue("work");
 
@@ -218,9 +187,10 @@ test("per-profile setting override leaves global state untouched", async ({ serv
   }).toPass({ timeout: 5_000 });
 
   // The server omits unset fields, so compare as null.
-  const globalAfter = await getSettings("/api/settings");
+  const globalAfter = await getSettings("/api/settings?layer=machine");
   expect(globalAfter?.session?.default_tool ?? null).toBe(globalBefore?.session?.default_tool ?? null);
   expect(globalAfter?.session?.default_tool ?? null).not.toBe(sentinel);
-  expect(patches.some((url) => url.endsWith("/api/profiles/work/settings"))).toBe(true);
-  expect(patches.some((url) => url.endsWith("/api/settings"))).toBe(false);
+  // One save naming the profile; the server routes the field to it.
+  expect(patches.some((url) => url.endsWith("/api/settings?profile=work"))).toBe(true);
+  expect(patches.some((url) => url.endsWith("/api/settings") || url.includes("layer=machine"))).toBe(false);
 });

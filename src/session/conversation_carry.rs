@@ -212,10 +212,10 @@ fn shared_account_roots_carry_the_selected_external_store() {
             agent: "claude".into(),
             stores: vec![source],
             configuration: vec![],
-            exported_default_store: false,
             cwd: project,
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
+            exported_default_store: None,
         }),
     });
     let swap = classify(&instance, &profile, "b");
@@ -232,11 +232,25 @@ fn shared_account_roots_carry_the_selected_external_store() {
     assert_eq!(
         instance
             .agent_session_binding
+            .as_ref()
             .unwrap()
             .execution
+            .as_ref()
             .unwrap()
             .stores,
         vec![destination.canonicalize().unwrap()],
+    );
+    assert_eq!(
+        instance
+            .agent_session_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .exported_default_store,
+        None,
+        "a carry must not decide store export; only an attested launch may",
     );
 }
 
@@ -303,10 +317,10 @@ fn carry_preserves_known_conversation_already_in_destination() {
             agent: "claude".into(),
             stores: vec![destination.clone()],
             configuration: vec![],
-            exported_default_store: false,
             cwd: project,
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
+            exported_default_store: None,
         }),
     });
     let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
@@ -363,10 +377,10 @@ fn carry_refuses_unproven_destination_before_writing() {
             agent: "claude".into(),
             stores: vec![source],
             configuration: vec![],
-            exported_default_store: false,
             cwd: project,
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
+            exported_default_store: None,
         }),
     });
     let mut violations = Vec::new();
@@ -388,6 +402,101 @@ fn carry_refuses_unproven_destination_before_writing() {
         violations.is_empty(),
         "unproven destinations accepted or written: {violations:?}"
     );
+}
+
+/// The marker records what a launch observed, not what the configuration
+/// derives. A same-store carry moves no transcript, so it must leave the
+/// marker exactly as it found it: an attested `Some(true)` survives, and a
+/// binding with no observation stays unobserved until the launch that follows
+/// stamps it.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn same_store_carry_leaves_the_route_marker_to_the_launch() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let stub = tempfile::tempdir().unwrap();
+    let _claude = crate::session::test_support::install_login_shell_path_command(
+        stub.path(),
+        "claude",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let home = dirs::home_dir().unwrap();
+    let app = crate::session::get_app_dir().unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    let store = home.join(".claude");
+    std::fs::create_dir_all(&store).unwrap();
+    // Both accounts declare a symlink to the built-in store, so the attested
+    // launch exports `CLAUDE_CONFIG_DIR` for a directory Claude opens anyway.
+    std::os::unix::fs::symlink(&store, home.join("claude-link")).unwrap();
+    std::fs::write(
+        app.join("config.toml"),
+        "[session.agent_detect_as]\na = \"claude\"\nb = \"claude\"\n\
+         [session.agent_config_dir]\na = \"~/claude-link\"\nb = \"~/claude-link\"\n",
+    )
+    .unwrap();
+    let profile = crate::session::config::effective_profile("");
+    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+    crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let binding = |exported_default_store: Option<bool>| crate::session::ConversationBinding {
+        session_id: sid.into(),
+        provenance: crate::session::ConversationProvenance::Asserted,
+        transcript_path: None,
+        execution: Some(crate::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec![store.clone()],
+            configuration: vec![],
+            cwd: project.clone(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store,
+        }),
+    };
+    let instance = |exported_default_store: Option<bool>| {
+        let mut instance = Instance::new("carry", project.to_str().unwrap());
+        instance.source_profile = profile.clone();
+        instance.tool = "a".into();
+        instance.command = "claude".into();
+        instance.detect_as = "claude".into();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(binding(exported_default_store));
+        instance
+    };
+    let marker = |instance: &Instance| {
+        instance
+            .agent_session_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap()
+            .exported_default_store
+    };
+    for start in [Some(true), Some(false), None] {
+        let mut instance = instance(start);
+        let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
+            panic!("a known conversation still requires a route decision");
+        };
+        assert_eq!(carry.source_root, carry.target_root);
+        instance.swap_account("b");
+
+        assert!(!carry.run_for(&mut instance).unwrap());
+
+        assert_eq!(
+            marker(&instance),
+            start,
+            "a carry must not write a marker no launch observed"
+        );
+        if start == Some(true) {
+            let pin = instance.selected_claude_store_pin().unwrap();
+            assert!(crate::session::capture::exports_claude_store(
+                &pin,
+                Some(&home)
+            ));
+        }
+    }
 }
 
 impl ConversationCarry {
@@ -475,6 +584,9 @@ impl ConversationCarry {
             let source_root = execution.stores[0].canonicalize()?;
             let target_root = destination.stores[0].clone();
             if source_root == target_root {
+                // Nothing moves, and the marker is not ours to write: the
+                // route is only observed by a launch, which stamps it from
+                // the store it really routed to.
                 continue;
             }
             std::fs::create_dir_all(&target_root)?;
@@ -880,6 +992,12 @@ mod tests {
             "second\n"
         );
         assert!(!target.join("projects/-work-repo/sid-b.jsonl").exists());
+
+        let empty = temp.path().join("claude-3");
+        std::fs::create_dir_all(&empty).unwrap();
+        let untouched = temp.path().join("claude-4");
+        carry(&empty, &untouched, &["sid-a"]).run();
+        assert!(!untouched.join("projects").exists(), "no transcript, no-op");
     }
 
     /// Set `path`'s mtime so the newer-wins comparison is deterministic rather
@@ -894,61 +1012,24 @@ mod tests {
             .unwrap();
     }
 
+    /// Newer wins: a fresher destination is kept, and a swap back to an account
+    /// holding a pre-swap snapshot resumes the work done on the other account.
     #[test]
-    fn run_leaves_a_transcript_the_target_account_has_more_recently() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("claude-1");
-        let target = temp.path().join("claude-2");
-        let from = seed_transcript(&source, "-work-repo", "sid-a", "incoming\n");
-        let to = seed_transcript(&target, "-work-repo", "sid-a", "already here\n");
-        set_age(&from, 3600);
-        set_age(&to, 60);
-
-        carry(&source, &target, &["sid-a"]).run();
-
-        assert_eq!(
-            std::fs::read_to_string(&to).unwrap(),
-            "already here\n",
-            "the destination was written after the source, so it is not stale"
-        );
-    }
-
-    /// A swap back to an account that already holds an earlier copy of the
-    /// conversation must resume everything that happened in between, not the
-    /// snapshot it kept from before the first swap.
-    #[test]
-    fn run_replaces_a_stale_copy_left_by_an_earlier_swap() {
+    fn run_keeps_the_newer_copy_in_either_direction() {
         let temp = tempfile::tempdir().unwrap();
         let account_a = temp.path().join("claude-1");
         let account_b = temp.path().join("claude-2");
         let on_a = seed_transcript(&account_a, "-work-repo", "sid-a", "first\n");
+        let on_b = seed_transcript(&account_b, "-work-repo", "sid-a", "already here\n");
         set_age(&on_a, 3600);
-
-        // A -> B, then the agent keeps working on B.
-        carry(&account_a, &account_b, &["sid-a"]).run();
-        let on_b = account_b.join("projects/-work-repo/sid-a.jsonl");
-        std::fs::write(&on_b, "first\nsecond\n").unwrap();
         set_age(&on_b, 60);
 
-        // B -> A: A still holds its pre-swap copy.
+        carry(&account_a, &account_b, &["sid-a"]).run();
+        assert_eq!(std::fs::read_to_string(&on_b).unwrap(), "already here\n");
+
+        std::fs::write(&on_b, "first\nsecond\n").unwrap();
+        set_age(&on_b, 60);
         carry(&account_b, &account_a, &["sid-a"]).run();
-
-        assert_eq!(
-            std::fs::read_to_string(&on_a).unwrap(),
-            "first\nsecond\n",
-            "swapping back must resume the work done on the other account"
-        );
-    }
-
-    #[test]
-    fn run_is_a_no_op_when_the_source_account_has_no_transcript() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("claude-1");
-        let target = temp.path().join("claude-2");
-        std::fs::create_dir_all(&source).unwrap();
-
-        carry(&source, &target, &["sid-a"]).run();
-
-        assert!(!target.join("projects").exists());
+        assert_eq!(std::fs::read_to_string(&on_a).unwrap(), "first\nsecond\n");
     }
 }

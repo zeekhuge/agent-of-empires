@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::elicitations::ElicitationAnswer;
-use super::state::{DiffComment, DiffPreview, Event, ToolCall, ToolOutputBlock};
+use super::state::{notice_id, DiffComment, DiffPreview, Event, ToolCall, ToolOutputBlock};
 use crate::daemon::PromptAttachmentRef;
 
 /// One renderable row of the transcript.
@@ -29,6 +29,9 @@ pub struct TranscriptRow {
     /// Attachment metadata on a `user_prompt` row; bytes are fetched lazily.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachmentRef>,
+    /// Plugin that sent a `user_prompt` row; absent when the user typed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_plugin: Option<String>,
     /// Structured payload on a `user_diff_comments` row; `text` holds the markdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_comments: Option<DiffCommentsPayload>,
@@ -54,9 +57,14 @@ pub enum TranscriptRowKind {
     ContextReset,
     SessionCleared,
     Compacted,
+    /// The agent's retained summary; `text` holds its markdown.
+    CompactionSummary,
     Summary,
     /// An error or lifecycle notice the user needs in the timeline.
     Notice,
+    /// An agent session advisory. Unlike `Notice`, every surface keeps it in
+    /// the timeline, since its banner is capped and retired by the next turn.
+    Advisory,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +85,18 @@ pub enum TranscriptDelta {
     },
     /// A row was removed (an AskUserQuestion card superseded by its form).
     Remove(String),
+}
+
+/// The row carries no severity field, so the text spells it out.
+fn session_notice_text(severity: &str, title: &str, description: &Option<String>) -> String {
+    match description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        Some(description) => format!("{severity}: {title}: {description}"),
+        None => format!("{severity}: {title}"),
+    }
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -141,6 +161,7 @@ impl TranscriptModel {
                 attachments,
                 prompt_id,
                 synthesized,
+                origin_plugin,
             } => {
                 self.begin_turn();
                 // A rate-limit resume continuation replays a prompt the user
@@ -156,6 +177,7 @@ impl TranscriptModel {
                     };
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
                     row.attachments = attachments.clone();
+                    row.origin_plugin = origin_plugin.clone();
                     vec![self.append(row)]
                 }
             }
@@ -287,12 +309,31 @@ impl TranscriptModel {
                 TranscriptRowKind::SessionCleared,
                 "Conversation cleared, the model no longer remembers earlier turns.".to_string(),
             )],
-            Event::ConversationCompacted => vec![self.push(
-                format!("compacted-{seq}"),
-                TranscriptRowKind::Compacted,
-                "Conversation compacted; earlier turns above are summarised in the model's context."
-                    .to_string(),
-            )],
+            Event::ConversationCompacted => {
+                self.turn_has_output = true;
+                vec![self.push(
+                    format!("compacted-{seq}"),
+                    TranscriptRowKind::Compacted,
+                    "Conversation compacted; earlier turns above are summarised in the model's \
+                     context."
+                        .to_string(),
+                )]
+            }
+            Event::ConversationCompactionSummary {
+                compaction_id,
+                text,
+            } => {
+                // Kept even when empty (clients hide it), so a later summary
+                // lands beside its divider.
+                let id = format!("compaction-summary-{compaction_id}");
+                match self.rows.iter().position(|r| r.id == id) {
+                    Some(i) => {
+                        self.rows[i].text = text.clone();
+                        vec![patch(&self.rows[i])]
+                    }
+                    None => vec![self.push(id, TranscriptRowKind::CompactionSummary, text.clone())],
+                }
+            }
             Event::SessionContextReset { reason } => {
                 let has_prior_prompt = self.rows.iter().any(|r| {
                     matches!(
@@ -325,6 +366,23 @@ impl TranscriptModel {
                 seq,
                 format!("mode switch to \"{mode_id}\" failed: {reason}"),
             )],
+            Event::SessionNotice {
+                severity,
+                title,
+                description,
+                key,
+            } => {
+                self.turn_has_output = true;
+                let id = notice_id(key.as_deref(), seq);
+                let text = session_notice_text(severity, title, description);
+                match self.rows.iter().position(|r| r.id == id) {
+                    Some(i) => {
+                        self.rows[i].text = text;
+                        vec![patch(&self.rows[i])]
+                    }
+                    None => vec![self.push(id, TranscriptRowKind::Advisory, text)],
+                }
+            }
             Event::RateLimitAutoResumed { resets_at, manual } => {
                 let how = if *manual { "resumed" } else { "auto-resumed" };
                 vec![self.notice(seq, format!("{how} at {resets_at} after rate-limit park"))]
@@ -579,6 +637,7 @@ impl TranscriptRow {
             tool: None,
             output: Vec::new(),
             attachments: Vec::new(),
+            origin_plugin: None,
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
@@ -777,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_and_divider_rows_render_per_event() {
+    fn notice_divider_and_control_events_render_per_event() {
         let resets_at = at(1_767_225_600);
         let switched = Event::AgentSwitched {
             from: "claude".into(),
@@ -812,6 +871,28 @@ mod tests {
                 "mode switch to \"bypassPermissions\" failed: denied".to_string(),
             ),
             (
+                Event::SessionNotice {
+                    severity: "warning".into(),
+                    title: "Model fallback".into(),
+                    description: Some("Switched to Sonnet.".into()),
+                    key: None,
+                },
+                "notice-1",
+                TranscriptRowKind::Advisory,
+                "warning: Model fallback: Switched to Sonnet.".to_string(),
+            ),
+            (
+                Event::SessionNotice {
+                    severity: "info".into(),
+                    title: "Task stopped by user".into(),
+                    description: None,
+                    key: None,
+                },
+                "notice-1",
+                TranscriptRowKind::Advisory,
+                "info: Task stopped by user".to_string(),
+            ),
+            (
                 Event::RateLimitAutoResumed {
                     resets_at,
                     manual: false,
@@ -844,6 +925,15 @@ mod tests {
                     .to_string(),
             ),
             (
+                Event::ConversationCompactionSummary {
+                    compaction_id: "c-1".into(),
+                    text: "1. Primary request".into(),
+                },
+                "compaction-summary-c-1",
+                TranscriptRowKind::CompactionSummary,
+                "1. Primary request".to_string(),
+            ),
+            (
                 Event::ConversationSummary {
                     text: "did the thing".into(),
                     summarized_until_seq: 0,
@@ -864,6 +954,51 @@ mod tests {
             let got = row(&m, id);
             assert_eq!((got.kind, got.text.as_str()), (kind, text.as_str()), "{id}");
         }
+
+        // Control-only events produce no rows.
+        let m = fold([
+            Event::PlanUpdated {
+                plan: crate::acp::state::Plan {
+                    plan_id: "p".into(),
+                    version: 1,
+                    steps: Vec::new(),
+                },
+            },
+            Event::ThinkingEnded,
+            Event::RawAgentUpdate {
+                payload: serde_json::json!({"x": 1}),
+            },
+            Event::TodoListUpdated { todos: Vec::new() },
+            Event::ConversationCompactionStarted,
+        ]);
+        assert!(m.rows().is_empty());
+        assert_eq!(m.last_seq(), 5);
+
+        // A context-reset divider needs a reason or a prior prompt.
+        let reset = |reason: &str| Event::SessionContextReset {
+            reason: reason.into(),
+        };
+        assert!(fold([reset("")]).rows().is_empty());
+        assert!(fold([reset("session/load failed: bad id")])
+            .rows()
+            .is_empty());
+
+        let isolated = fold([reset("Sandbox native history was isolated")]);
+        let last = isolated.rows().last().unwrap();
+        assert_eq!(last.kind, TranscriptRowKind::ContextReset);
+        assert!(last.text.contains("isolated"));
+
+        let m = fold([prompt("hi"), reset("session/load failed: bad id")]);
+        let last = m.rows().last().unwrap();
+        assert_eq!(
+            (last.kind, last.text.as_str()),
+            (
+                TranscriptRowKind::ContextReset,
+                "session/load failed: bad id"
+            )
+        );
+        let m = fold([prompt("hi"), reset("")]);
+        assert!(m.rows().last().unwrap().text.contains("context reset"));
     }
 
     #[test]
@@ -885,6 +1020,7 @@ mod tests {
             }],
             prompt_id: None,
             synthesized: false,
+            origin_plugin: None,
         };
         let mut m = TranscriptModel::new();
         let deltas = m.apply_event(3, &with_attachment);
@@ -906,6 +1042,7 @@ mod tests {
                     attachments: Vec::new(),
                     prompt_id: prompt_id.map(Into::into),
                     synthesized: false,
+                    origin_plugin: None,
                 },
             );
             assert_eq!(m.rows()[0].id, want, "prompt_id={prompt_id:?}");
@@ -925,30 +1062,8 @@ mod tests {
         );
         let payload = diff_row.diff_comments.as_ref().expect("payload");
         assert!(payload.is_multi_repo && payload.intro == "look");
-    }
 
-    /// A rate-limit resume continuation replays a prompt the user already saw
-    /// once, before the park (#3028, #4040): it must not appear twice, yet it
-    /// still opens a fresh turn so `empty_output` and divider suppression
-    /// behave like a real prompt.
-    #[test]
-    fn synthesized_prompt_renders_no_row_but_still_opens_the_turn() {
-        let ev = Event::UserPromptSent {
-            text: "run the nightly task".into(),
-            attachments: Vec::new(),
-            prompt_id: None,
-            synthesized: true,
-        };
-        let mut m = TranscriptModel::new();
-        let deltas = m.apply_event(1, &ev);
-        assert!(deltas.is_empty());
-        assert!(m.rows().is_empty());
-        assert!(m.turn_active);
-        assert!(!m.turn_has_output);
-    }
-
-    #[test]
-    fn message_chunks_share_a_group_until_another_event_breaks_it() {
+        // Message chunks share a group until another event breaks it.
         let m = fold([
             chunk("Hello"),
             chunk(", world"),
@@ -964,10 +1079,38 @@ mod tests {
         assert_eq!(msgs[0].text, "Hello");
         assert_eq!(msgs[0].group_id, msgs[1].group_id);
         assert_ne!(msgs[1].group_id, msgs[2].group_id);
+
+        // A synthesized resume prompt (#3028, #4040) renders no row but still
+        // opens the turn.
+        let ev = Event::UserPromptSent {
+            text: "run the nightly task".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: true,
+            origin_plugin: None,
+        };
+        let mut m = TranscriptModel::new();
+        let deltas = m.apply_event(1, &ev);
+        assert!(deltas.is_empty());
+        assert!(m.rows().is_empty());
+        assert!(m.turn_active);
+        assert!(!m.turn_has_output);
+
+        // A plugin-sent message keeps its sender on the row.
+        let ev = Event::UserPromptSent {
+            text: "PR #7 was merged".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: Some("cron".into()),
+        };
+        let mut m = TranscriptModel::new();
+        m.apply_event(1, &ev);
+        assert_eq!(m.rows()[0].origin_plugin.as_deref(), Some("cron"));
     }
 
     #[test]
-    fn tool_completion_rows_pick_their_text_and_stay_unique() {
+    fn tool_rows_pick_their_text_stay_unique_and_synthesize_late_starts() {
         let m = fold([
             started(tool("t-1", "Bash")),
             completed("t-1", false, "abc\ndef\n"),
@@ -1054,10 +1197,8 @@ mod tests {
             },
         );
         assert!(row(&m, "done-task-1").async_subagent);
-    }
 
-    #[test]
-    fn late_frames_synthesize_a_tool_start() {
+        // Late frames synthesize a tool start.
         let m = fold([completed("orphan-1", false, "done output")]);
         assert_eq!(
             kinds(&m),
@@ -1162,6 +1303,59 @@ mod tests {
             "diffs replace wholesale"
         );
         assert_eq!(tool_of(&m, "start-dup").name, "Edit a.rs");
+    }
+
+    /// ACP compaction updates are upserts by id: a late, cleared or restored
+    /// summary stays beside its divider, past any later turn.
+    #[test]
+    fn compaction_summary_row_is_keyed_by_compaction() {
+        let summary = |id: &str, text: &str| Event::ConversationCompactionSummary {
+            compaction_id: id.into(),
+            text: text.into(),
+        };
+        let mut m = fold([
+            Event::ConversationCompacted,
+            summary("a", ""),
+            summary("b", "other"),
+            Event::AgentMessageChunk {
+                text: "later turn".into(),
+            },
+        ]);
+        let ids = |m: &TranscriptModel| -> Vec<String> {
+            m.rows().iter().map(|r| r.id.clone()).collect()
+        };
+        let layout = ids(&m);
+        for (seq, text) in [(5, "late"), (6, ""), (7, "restored")] {
+            let deltas = m.apply_event(seq, &summary("a", text));
+            assert!(
+                matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, row }] if id == "compaction-summary-a" && row.text == text),
+                "{text:?}"
+            );
+            assert_eq!(ids(&m), layout, "{text:?}");
+        }
+        assert_eq!(layout[1], "compaction-summary-a");
+        assert_eq!(row(&m, "compaction-summary-b").text, "other");
+    }
+
+    #[test]
+    fn keyed_session_notice_is_replaced_in_place() {
+        let failed = |reason: &str| Event::SessionNotice {
+            severity: "error".into(),
+            title: "Compaction failed".into(),
+            description: Some(reason.into()),
+            key: Some("compaction-a".into()),
+        };
+        let mut m = fold([
+            failed("aborted"),
+            Event::AgentMessageChunk {
+                text: "later turn".into(),
+            },
+        ]);
+        let deltas = m.apply_event(3, &failed("out of tokens"));
+        assert!(
+            matches!(deltas.as_slice(), [TranscriptDelta::Patch { id, row }] if id == "notice-compaction-a" && row.text == "error: Compaction failed: out of tokens")
+        );
+        assert_eq!(m.rows()[0].id, "notice-compaction-a");
     }
 
     #[test]
@@ -1280,6 +1474,17 @@ mod tests {
             (vec![chunk("hi")], false),
             (vec![Event::ThinkingStarted], false),
             (vec![runtime_error], false),
+            // A typed `/compact` streams no text; its divider is the output.
+            (vec![Event::ConversationCompacted], false),
+            (
+                vec![Event::SessionNotice {
+                    severity: "error".into(),
+                    title: "Compaction failed".into(),
+                    description: None,
+                    key: None,
+                }],
+                false,
+            ),
         ];
         for (i, (mid, notice)) in cases.into_iter().enumerate() {
             let mut events = vec![prompt("/usage")];
@@ -1305,54 +1510,5 @@ mod tests {
             "a steered prompt keeps the turn's output"
         );
         assert_eq!(count(&m, TranscriptRowKind::UserPrompt), 2);
-    }
-
-    #[test]
-    fn context_reset_divider_needs_a_reason_or_a_prior_prompt() {
-        let reset = |reason: &str| Event::SessionContextReset {
-            reason: reason.into(),
-        };
-        assert!(fold([reset("")]).rows().is_empty());
-        assert!(fold([reset("session/load failed: bad id")])
-            .rows()
-            .is_empty());
-
-        let isolated = fold([reset("Sandbox native history was isolated")]);
-        let last = isolated.rows().last().unwrap();
-        assert_eq!(last.kind, TranscriptRowKind::ContextReset);
-        assert!(last.text.contains("isolated"));
-
-        let m = fold([prompt("hi"), reset("session/load failed: bad id")]);
-        let last = m.rows().last().unwrap();
-        assert_eq!(
-            (last.kind, last.text.as_str()),
-            (
-                TranscriptRowKind::ContextReset,
-                "session/load failed: bad id"
-            )
-        );
-        let m = fold([prompt("hi"), reset("")]);
-        assert!(m.rows().last().unwrap().text.contains("context reset"));
-    }
-
-    #[test]
-    fn control_only_events_produce_no_rows() {
-        let m = fold([
-            Event::PlanUpdated {
-                plan: crate::acp::state::Plan {
-                    plan_id: "p".into(),
-                    version: 1,
-                    steps: Vec::new(),
-                },
-            },
-            Event::ThinkingEnded,
-            Event::RawAgentUpdate {
-                payload: serde_json::json!({"x": 1}),
-            },
-            Event::TodoListUpdated { todos: Vec::new() },
-            Event::ConversationCompactionStarted,
-        ]);
-        assert!(m.rows().is_empty());
-        assert_eq!(m.last_seq(), 5);
     }
 }

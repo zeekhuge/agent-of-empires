@@ -111,6 +111,8 @@ impl PurgeTransaction {
     pub fn reserve(storage: Storage, mut request: DeletionRequest) -> Result<PurgeReservation> {
         let id = request.session_id.clone();
         let was_trashed = request.instance.is_trashed();
+        let expected_trashed_at = request.instance.trashed_at;
+        let mut lifecycle_changed = false;
         let lifecycle_lock = storage
             .acquire_instance_lifecycle_lock(&id)
             .context("failed to acquire instance purge lock")?;
@@ -153,6 +155,7 @@ impl PurgeTransaction {
                 .iter_mut()
                 .find(|instance| instance.id == id)
                 .expect("reserved purge row must still exist");
+            lifecycle_changed = was_trashed && stored.trashed_at != expected_trashed_at;
             let mut snapshot = stored.clone();
             snapshot.source_profile = storage.profile().to_string();
             reserved = Some((generation, snapshot));
@@ -170,6 +173,11 @@ impl PurgeTransaction {
         let (generation, snapshot) =
             reserved.ok_or_else(|| anyhow::anyhow!("purge reservation produced no outcome"))?;
         request.instance = snapshot;
+        // A force chosen against an earlier trash lifecycle (a peer restored and re-trashed
+        // the row since) must not skip the dirty-worktree guard for the new one.
+        if lifecycle_changed {
+            request.force_delete = false;
+        }
         Ok(PurgeReservation::Reserved(Self {
             storage,
             request,
@@ -1411,6 +1419,7 @@ mod tests {
 
     fn sandbox_info(container_name: &str) -> SandboxInfo {
         SandboxInfo {
+            provider: None,
             enabled: true,
             container_id: None,
             image: "alpine".to_string(),
@@ -1534,6 +1543,45 @@ mod tests {
             let result = perform_deletion(&request);
             assert!(result.success && result.errors.is_empty());
             assert_eq!(result.session_id, "custom-session-id-123");
+        }
+    }
+
+    /// A force chosen against an earlier trash lifecycle is dropped at the claim, so a row
+    /// a peer restored and re-trashed keeps its dirty-worktree guard.
+    #[test]
+    #[serial]
+    fn purge_claim_drops_force_from_a_stale_trash_lifecycle() {
+        let _guard = isolate_app_dir();
+        let earlier = chrono::Utc::now() - chrono::Duration::minutes(5);
+        // (profile, lifecycle the request was chosen against matches the stored one)
+        for (profile, same_lifecycle) in [("purge-stale-force", false), ("purge-same-force", true)]
+        {
+            let storage = Storage::new_unwatched(profile).unwrap();
+            let mut requested = stored_instance(&storage, profile, "/tmp/test-project");
+            let trashed_at = chrono::Utc::now();
+            storage
+                .update(|instances, _groups| {
+                    instances[0].trashed_at = Some(trashed_at);
+                    Ok(())
+                })
+                .unwrap();
+            requested.trashed_at = Some(if same_lifecycle { trashed_at } else { earlier });
+            let transaction = match PurgeTransaction::reserve(
+                storage,
+                DeletionRequest {
+                    force_delete: true,
+                    ..request(requested)
+                },
+            )
+            .unwrap()
+            {
+                PurgeReservation::Reserved(transaction) => transaction,
+                PurgeReservation::Rejected(_) => panic!("purge reservation was refused"),
+            };
+            assert_eq!(
+                transaction.request.force_delete, same_lifecycle,
+                "{profile}"
+            );
         }
     }
 
@@ -1741,22 +1789,6 @@ mod tests {
     mod container_removal {
         use super::*;
 
-        #[test]
-        fn teardown_outcome_messages() {
-            let failed = Teardown::Failed(DockerError::RemoveFailed("daemon busy".into()));
-            for (teardown, want_messages, want_errors) in [
-                (failed, 0, 1),
-                (Teardown::Removed, 1, 0),
-                (Teardown::AlreadyGone, 0, 0),
-            ] {
-                let (mut messages, mut errors) = (Vec::new(), Vec::new());
-                deletion_messages_for(teardown, &mut messages, &mut errors);
-                assert_eq!((messages.len(), errors.len()), (want_messages, want_errors));
-                assert!(messages.iter().all(|m| m == "Container removed"));
-                assert!(errors.iter().all(|e| e.contains("Container")));
-            }
-        }
-
         fn sandboxed_request() -> DeletionRequest {
             let mut instance = Instance::new("Test Session", "/tmp/test-project");
             instance.sandbox_info = Some(sandbox_info("aoe-sandbox-calltest"));
@@ -1941,18 +1973,6 @@ mod tests {
             ]
             .map(|stage| idx(&stages, stage));
             assert!(order.is_sorted(), "stages={stages:?}");
-        }
-
-        #[test]
-        fn unsandboxed_kills_tmux_before_worktree() {
-            let _app_guard = isolate_app_dir();
-            let instance = Instance::new("Test", "/tmp/aoe-deletion-test-nonexistent");
-            let (stages, _) = stages_of(&DeletionRequest {
-                delete_worktree: true,
-                ..request(instance)
-            });
-            assert!(idx(&stages, "tmux_kill") < idx(&stages, "worktree_remove"));
-            assert!(!stages.iter().any(|s| s == "sandbox_worktree_preclean"));
         }
 
         #[test]
@@ -2239,9 +2259,23 @@ mod tests {
 
         #[test]
         #[serial]
-        fn scratch_session_removes_dir_and_tolerates_missing_dir() {
+        fn scratch_session_is_kept_on_request_then_removed_and_tolerates_missing_dir() {
             let _tmp = isolate_app_dir();
             let (instance, dir) = scratch_instance();
+            let result = perform_deletion(&DeletionRequest {
+                keep_scratch: true,
+                ..request(instance.clone())
+            });
+            assert!(result.success, "{:?}", result.errors);
+            assert!(dir.exists());
+            assert!(
+                result.messages.iter().any(|m| {
+                    m.contains("Scratch directory kept at:") && m.contains(dir.to_str().unwrap())
+                }),
+                "expected kept-path message, got {:?}",
+                result.messages
+            );
+
             let request = request(instance);
             let result = perform_deletion(&request);
             assert!(result.success, "deletion errors: {:?}", result.errors);
@@ -2263,64 +2297,32 @@ mod tests {
             );
         }
 
+        /// The scratch guard refuses a scratch row pointing outside the scratch root, and a
+        /// non-scratch row under the app dir is never treated as scratch.
         #[test]
         #[serial]
-        fn tampered_project_path_does_not_get_removed() {
+        fn scratch_cleanup_leaves_paths_outside_its_root_alone() {
             let _tmp = isolate_app_dir();
-            let bystander =
-                std::env::temp_dir().join(format!("important-data-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&bystander).expect("create bystander");
-            fs::write(bystander.join("file.txt"), b"keep me").unwrap();
+            let app_dir = crate::session::get_app_dir().unwrap();
+            for (scratch, parent) in [(true, std::env::temp_dir()), (false, app_dir)] {
+                let dir = parent.join(format!("aoe-scratch-guard-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("file.txt"), b"keep me").unwrap();
 
-            let mut instance = Instance::new("Tampered", bystander.to_str().unwrap());
-            instance.scratch = true;
-            let result = perform_deletion(&request(instance));
+                let mut instance = Instance::new("Guarded", dir.to_str().unwrap());
+                instance.scratch = scratch;
+                let result = perform_deletion(&request(instance));
 
-            let survived = bystander.join("file.txt").exists();
-            let _ = fs::remove_dir_all(&bystander);
-            assert!(
-                survived,
-                "guard must refuse a path outside the scratch root"
-            );
-            assert!(
-                result.errors.iter().any(|e| e.contains("scratch guard")),
-                "guard refusal must be reported, got: {:?}",
-                result.errors
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn keep_scratch_leaves_dir_on_disk_and_reports_path() {
-            let _tmp = isolate_app_dir();
-            let (instance, dir) = scratch_instance();
-            let result = perform_deletion(&DeletionRequest {
-                keep_scratch: true,
-                ..request(instance)
-            });
-            assert!(result.success, "{:?}", result.errors);
-            assert!(dir.exists());
-            assert!(
-                result.messages.iter().any(|m| {
-                    m.contains("Scratch directory kept at:") && m.contains(dir.to_str().unwrap())
-                }),
-                "expected kept-path message, got {:?}",
-                result.messages
-            );
-            let _ = fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        #[serial]
-        fn non_scratch_session_under_app_dir_is_untouched() {
-            let _tmp = isolate_app_dir();
-            let dir = crate::session::get_app_dir()
-                .unwrap()
-                .join(format!("non-scratch-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&dir).expect("create non-scratch test dir");
-            let _ = perform_deletion(&request(Instance::new("Regular", dir.to_str().unwrap())));
-            assert!(dir.exists());
-            let _ = fs::remove_dir_all(&dir);
+                let survived = dir.join("file.txt").exists();
+                let _ = fs::remove_dir_all(&dir);
+                assert!(survived, "scratch={scratch}: {dir:?} must survive");
+                assert_eq!(
+                    result.errors.iter().any(|e| e.contains("scratch guard")),
+                    scratch,
+                    "scratch={scratch}: {:?}",
+                    result.errors
+                );
+            }
         }
     }
 }

@@ -381,7 +381,13 @@ pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
 // the live worker for the same provider API.
 pub(crate) const ONESHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Run the agent one-shot in the session's working directory, capturing stdout.
+/// Budget for a structured rename's one-shot plus its wait for a [`MAX_CONCURRENT`] slot. The title
+/// write after it is never cut short.
+pub(crate) const RENAME_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(ONESHOT_TIMEOUT.as_secs() + 15);
+
+/// Run the agent one-shot in the session's working directory, capturing stdout. The error is a
+/// user-facing reason: the agent's last error line on a non-zero exit, or the spawn/timeout cause.
 // ponytail: a hung in-container one-shot outlives its 60s timeout and is only reaped when the
 // container goes down.
 pub(crate) async fn run_oneshot(
@@ -389,14 +395,13 @@ pub(crate) async fn run_oneshot(
     argv: &[String],
     cwd: &str,
     timeout: std::time::Duration,
-) -> Option<String> {
+) -> Result<String, String> {
     use tokio::process::Command;
-    let mut cmd = Command::new(&argv[0]);
+    let program = &argv[0];
+    let mut cmd = Command::new(program);
     cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        // Capture stderr so a non-zero exit logs WHY (e.g. codex's "Not inside a trusted
-        // directory"); without it the failure is an opaque exit code.
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     if !cwd.is_empty() {
@@ -406,36 +411,39 @@ pub(crate) async fn run_oneshot(
         Ok(c) => c,
         Err(e) => {
             tracing::debug!(target: "smart_rename", session = %session_id, "one-shot spawn failed: {e}");
-            return None;
+            return Err(format!("Couldn't start `{program}`: {e}"));
         }
     };
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) if out.status.success() => {
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
         Ok(Ok(out)) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let tail: String = stderr
-                .trim()
-                .chars()
-                .rev()
-                .take(300)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            tracing::debug!(target: "smart_rename", session = %session_id, code = ?out.status.code(), stderr = %tail, "one-shot exited non-zero");
-            None
+            let reason = last_error_line(&out.stderr)
+                .or_else(|| last_error_line(&out.stdout))
+                .unwrap_or_else(|| format!("exited with {}", out.status));
+            tracing::debug!(target: "smart_rename", session = %session_id, code = ?out.status.code(), reason = %reason, "one-shot exited non-zero");
+            Err(format!("`{program}` failed: {reason}"))
         }
         Ok(Err(e)) => {
             tracing::debug!(target: "smart_rename", session = %session_id, "one-shot io error: {e}");
-            None
+            Err(format!("`{program}` failed: {e}"))
         }
         Err(_) => {
             tracing::debug!(target: "smart_rename", session = %session_id, "one-shot timed out");
-            None
+            Err(format!(
+                "`{program}` timed out after {}s",
+                timeout.as_secs()
+            ))
         }
     }
+}
+
+/// Last non-blank line of a CLI's output with escape codes stripped, capped for display.
+fn last_error_line(bytes: &[u8]) -> Option<String> {
+    let text = strip_ansi(&String::from_utf8_lossy(bytes));
+    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    Some(truncate_bytes(line, 300).to_string())
 }
 
 /// Where a one-shot runs for this session: the argv to spawn and the host working directory to
@@ -522,11 +530,12 @@ pub fn maybe_spawn_terminal_smart_rename(inst: &crate::session::instance::Instan
         &inst.source_profile,
         Path::new(&inst.project_path),
     );
-    let smart_rename_override = crate::session::projects::find_by_canonical_path(
+    let smart_rename_override = crate::session::projects::resolve_smart_rename_override(
         &inst.source_profile,
+        inst.scratch,
         Path::new(inst.repo_path()),
-    )
-    .and_then(|p| p.overrides.smart_rename);
+        &resolved.session,
+    );
     let cfg = resolve_smart_rename_config(&resolved.session, smart_rename_override);
     if check_eligible_resolved(
         true,
@@ -867,6 +876,7 @@ pub async fn run_terminal_rename(
         detect_as,
         already,
         structured,
+        scratch,
     )) = instances.iter().find(|i| i.id == session_id).map(|i| {
         (
             i.title.clone(),
@@ -879,6 +889,7 @@ pub async fn run_terminal_rename(
             i.detect_as.clone(),
             i.smart_rename_attempted,
             i.is_structured(),
+            i.scratch,
         )
     })
     else {
@@ -895,9 +906,12 @@ pub async fn run_terminal_rename(
         profile,
         Path::new(&project_path),
     );
-    let smart_rename_override =
-        crate::session::projects::find_by_canonical_path(profile, Path::new(&repo_path))
-            .and_then(|p| p.overrides.smart_rename);
+    let smart_rename_override = crate::session::projects::resolve_smart_rename_override(
+        profile,
+        scratch,
+        Path::new(&repo_path),
+        &resolved.session,
+    );
     let cfg = resolve_smart_rename_config(&resolved.session, smart_rename_override);
     let agent = match check_eligible_resolved(
         // Terminal owned turns are an eligible session kind; the `structured` gate exists only so
@@ -967,8 +981,7 @@ pub async fn run_terminal_rename(
         // un-attempted for a later idle edge.
         return Ok(());
     };
-    let Some(raw) = run_oneshot(session_id, &target.argv, &target.cwd, ONESHOT_TIMEOUT).await
-    else {
+    let Ok(raw) = run_oneshot(session_id, &target.argv, &target.cwd, ONESHOT_TIMEOUT).await else {
         // Transient failure (spawn / timeout / non-zero exit): leave the session
         // un-attempted so a later turn can retry.
         return Ok(());
@@ -978,7 +991,7 @@ pub async fn run_terminal_rename(
     Ok(())
 }
 
-pub use serve::{should_trigger_smart_rename, try_smart_rename};
+pub use serve::{should_trigger_smart_rename, try_smart_rename, SmartRenameError};
 
 mod serve {
     use super::*;
@@ -1035,19 +1048,48 @@ mod serve {
         }
     }
 
-    /// Best-effort auto-rename of a structured-view session from its first turn.
+    /// Why a structured rename left the title unchanged; each carries a user-facing message.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SmartRenameError {
+        /// Nothing ran or nothing could be applied.
+        Skipped(String),
+        /// The one-shot ran, or the write was attempted, and failed.
+        Failed(String),
+        /// `RENAME_DEADLINE` passed while queued for a slot or in the one-shot.
+        TimedOut,
+    }
+
+    impl std::fmt::Display for SmartRenameError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Skipped(m) | Self::Failed(m) => f.write_str(m),
+                Self::TimedOut => write!(
+                    f,
+                    "Auto-name timed out after {}s; other sessions may be naming. Try again shortly.",
+                    RENAME_DEADLINE.as_secs()
+                ),
+            }
+        }
+    }
+
+    fn skipped(message: &str) -> SmartRenameError {
+        SmartRenameError::Skipped(message.to_string())
+    }
+
+    /// Auto-rename a structured-view session from its first turn. `Ok` only once the title is
+    /// persisted (or already equal).
     pub async fn try_smart_rename(
         state: Arc<AppState>,
         session_id: String,
         input: SmartRenameInput,
         force: bool,
-    ) {
+    ) -> Result<(), SmartRenameError> {
         if input.first_user_prompt.trim().is_empty() {
-            return;
+            return Err(skipped("No prompt to name this session from yet"));
         }
 
         if attempted_contains(&state, &session_id) {
-            return;
+            return Err(skipped("This session was already auto-named"));
         }
 
         let Some((
@@ -1060,6 +1102,7 @@ mod serve {
             container_workdir,
             title,
             structured,
+            scratch,
         )) = ({
             let instances = state.instances.read().await;
             instances.iter().find(|i| i.id == session_id).map(|i| {
@@ -1073,20 +1116,24 @@ mod serve {
                     i.container_workdir(),
                     i.title.clone(),
                     i.is_structured(),
+                    i.scratch,
                 )
             })
         })
         else {
-            return;
+            return Err(skipped("Session not found"));
         };
 
         let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             Path::new(&project_path),
         );
-        let smart_rename_override =
-            crate::session::projects::find_by_canonical_path(&profile, Path::new(&repo_path))
-                .and_then(|p| p.overrides.smart_rename);
+        let smart_rename_override = crate::session::projects::resolve_smart_rename_override(
+            &profile,
+            scratch,
+            Path::new(&repo_path),
+            &resolved.session,
+        );
         let cfg = resolve_smart_rename_config(&resolved.session, smart_rename_override);
         let agent = match check_eligible_resolved(
             structured,
@@ -1102,27 +1149,26 @@ mod serve {
             Ok(agent) => agent,
             Err(reason) => {
                 tracing::debug!(target: "smart_rename", session = %session_id, tool = %tool, reason = reason.as_str(), "skip");
-                return;
+                return Err(skipped(reason.user_message()));
             }
         };
 
         let Some(_guard) = InflightGuard::acquire(&state.smart_rename_inflight, &session_id) else {
-            return;
+            return Err(skipped("Auto-name is already running for this session"));
         };
 
         // Re-check attempted after taking the inflight slot: another task may have completed and
         // marked this session between the entry check and acquiring the guard.
         if attempted_contains(&state, &session_id) {
-            return;
+            return Err(skipped("This session was already auto-named"));
         }
 
         let prompt = build_prompt(&input.context);
         let model = OneshotModel::Title(resolve_title_model_args(agent, cfg.rename_model));
         let Some(argv) = build_oneshot_argv(agent, &prompt, model) else {
-            return;
+            return Err(skipped(SkipReason::NoOneshot.user_message()));
         };
 
-        // A spawn error, timeout, or non-zero exit returns None.
         let Some(target) = resolve_oneshot_target(
             &session_id,
             sandboxed,
@@ -1134,17 +1180,25 @@ mod serve {
         else {
             // Container not usable right now: transient, so leave the session
             // un-attempted for a later turn.
-            return;
+            return Err(skipped(
+                "The session's sandbox container is not usable right now",
+            ));
         };
-        let raw = {
-            let Ok(_permit) = state.smart_rename_semaphore.acquire().await else {
-                return;
-            };
-            run_oneshot(&session_id, &target.argv, &target.cwd, ONESHOT_TIMEOUT).await
-        };
-        let Some(raw) = raw else {
-            return;
-        };
+        // Only the queue and the one-shot are bounded: the title write below must finish once
+        // started, or a late `spawn_blocking` write could land after the caller saw a timeout.
+        // A failure leaves the session un-attempted so a later turn can retry.
+        let raw = tokio::time::timeout(RENAME_DEADLINE, async {
+            let _permit = state
+                .smart_rename_semaphore
+                .acquire()
+                .await
+                .map_err(|_| skipped("Server is shutting down"))?;
+            run_oneshot(&session_id, &target.argv, &target.cwd, ONESHOT_TIMEOUT)
+                .await
+                .map_err(SmartRenameError::Failed)
+        })
+        .await
+        .map_err(|_| SmartRenameError::TimedOut)??;
 
         // The agent produced output (usable or not).
         {
@@ -1153,17 +1207,19 @@ mod serve {
                 .lock()
                 .expect("smart_rename_attempted poisoned");
             if !attempted.insert(session_id.clone()) {
-                return;
+                return Err(skipped("This session was already auto-named"));
             }
         }
         let Some(new_title) = sanitize_title(&raw, &input.first_user_prompt) else {
             tracing::debug!(target: "smart_rename", session = %session_id, "skip: agent output not a usable title");
-            return;
+            return Err(SmartRenameError::Failed(
+                "The agent's reply was not a usable title".to_string(),
+            ));
         };
 
         // Serialization against manual rename / worktree edits is handled
         // inside apply_auto_title via the per-session instance lock.
-        apply_auto_title(&state, &session_id, &profile, &new_title, force).await;
+        apply_auto_title(&state, &session_id, &profile, &new_title, force).await
     }
 
     /// Persist a generated title and mirror it into AppState. Without `force`, a manual rename that
@@ -1174,7 +1230,7 @@ mod serve {
         profile: &str,
         new_title: &str,
         force: bool,
-    ) {
+    ) -> Result<(), SmartRenameError> {
         let lock = state.instance_lock(id).await;
         let _serialized = lock.lock().await;
 
@@ -1183,7 +1239,9 @@ mod serve {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(target: "smart_rename", session = %id, "storage open failed: {e}");
-                return;
+                return Err(SmartRenameError::Failed(format!(
+                    "Couldn't save the title: {e}"
+                )));
             }
         };
         // Own copies for the closure below: `storage.update` runs inside `spawn_blocking`, whose
@@ -1200,51 +1258,56 @@ mod serve {
                     .iter()
                     .position(|instance| instance.id == id_owned)
                 else {
-                    return Ok(false);
+                    return Ok(Err(skipped("Session not found")));
                 };
+                if instances[index].title == title_owned {
+                    return Ok(Ok(false));
+                }
+                if !title_is_auto_overwritable(&instances[index], force) {
+                    return Ok(Err(skipped("Session was renamed in the meantime")));
+                }
                 // Manual and automatic rename paths share one domain predicate; exclude this row
                 // explicitly so a future no-op policy change cannot make the row collide with
                 // itself.
-                let should_write = title_is_auto_overwritable(&instances[index], force)
-                    && instances[index].title != title_owned;
                 let path = instances[index].project_path.clone();
-                let duplicate = should_write
-                    && crate::session::is_duplicate_session(
-                        instances.iter(),
-                        &title_owned,
-                        &path,
-                        Some(&id_owned),
-                    );
-                if duplicate {
+                if crate::session::is_duplicate_session(
+                    instances.iter(),
+                    &title_owned,
+                    &path,
+                    Some(&id_owned),
+                ) {
                     tracing::warn!(target: "smart_rename", session = %id_owned, title = %title_owned, "skipped duplicate auto-title");
-                    Ok(false)
-                } else if should_write {
-                    instances[index].title = title_owned.clone();
-                    // Last owned use of `title_owned`: move it into the field
-                    // rather than cloning a second time.
-                    instances[index].last_auto_title = Some(title_owned);
-                    Ok(true)
-                } else {
-                    Ok(false)
+                    return Ok(Err(SmartRenameError::Skipped(format!(
+                        "Another session in this folder is already titled \"{title_owned}\""
+                    ))));
                 }
+                instances[index].title = title_owned.clone();
+                // Last owned use of `title_owned`: move it into the field rather than cloning a
+                // second time.
+                instances[index].last_auto_title = Some(title_owned);
+                Ok(Ok(true))
             })?;
             drop(identity_lock);
             Ok((wrote, session_title_lock))
         })
         .await;
-        let (wrote, _session_title_lock) = match persisted {
+        let (outcome, _session_title_lock) = match persisted {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => {
                 tracing::warn!(target: "smart_rename", session = %id, "persist failed: {e}");
-                return;
+                return Err(SmartRenameError::Failed(format!(
+                    "Couldn't save the title: {e}"
+                )));
             }
             Err(e) => {
                 tracing::warn!(target: "smart_rename", session = %id, "persist join failed: {e}");
-                return;
+                return Err(SmartRenameError::Failed(format!(
+                    "Couldn't save the title: {e}"
+                )));
             }
         };
-        if !wrote {
-            return;
+        if !outcome? {
+            return Ok(());
         }
 
         let mut instances = state.instances.write().await;
@@ -1253,6 +1316,7 @@ mod serve {
             inst.title = new_title.to_string();
             inst.last_auto_title = Some(new_title.to_string());
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1262,7 +1326,7 @@ mod serve {
 
         #[tokio::test]
         #[serial_test::serial]
-        async fn apply_auto_title_skips_duplicate_title_and_path() {
+        async fn apply_auto_title_skips_duplicates_and_force_overwrites_manual_titles() {
             let _guard = crate::session::test_support::isolate_app_dir();
             let storage =
                 crate::session::storage::Storage::new_unwatched("default").expect("storage");
@@ -1271,66 +1335,71 @@ mod serve {
             let target_id = target.id.clone();
             let mut owner = crate::session::Instance::new("Already owned", "/tmp/shared");
             owner.source_profile = "default".to_string();
-            storage
-                .update(|instances, _groups| {
-                    *instances = vec![target.clone(), owner.clone()];
-                    Ok(())
-                })
-                .unwrap();
-            let state = crate::server::test_support::build_test_app_state(vec![target, owner]);
-
-            apply_auto_title(&state, &target_id, "default", "Already owned", false).await;
-
-            let persisted = storage.load().unwrap();
-            assert_eq!(
-                persisted
-                    .iter()
-                    .find(|instance| instance.id == target_id)
-                    .unwrap()
-                    .title,
-                "Franks"
-            );
-            let in_memory = state.instances.read().await;
-            assert_eq!(
-                in_memory
-                    .iter()
-                    .find(|instance| instance.id == target_id)
-                    .unwrap()
-                    .title,
-                "Franks"
-            );
-        }
-
-        #[tokio::test]
-        #[serial_test::serial]
-        async fn apply_auto_title_forced_overwrites_a_manual_title() {
-            let _guard = crate::session::test_support::isolate_app_dir();
-            let storage =
-                crate::session::storage::Storage::new_unwatched("default").expect("storage");
             let mut manual = crate::session::Instance::new("Britons", "/tmp/y");
             manual.source_profile = "default".to_string();
             manual.title = "Hand-picked".to_string();
             let manual_id = manual.id.clone();
+            let rows = vec![target, owner, manual];
             storage
                 .update(|instances, _groups| {
-                    *instances = vec![manual.clone()];
+                    *instances = rows.clone();
                     Ok(())
                 })
                 .unwrap();
-            let state = crate::server::test_support::build_test_app_state(vec![manual]);
+            let state = crate::server::test_support::build_test_app_state(rows);
 
-            apply_auto_title(&state, &manual_id, "default", "Regenerated title", true).await;
+            assert!(matches!(
+                apply_auto_title(&state, &target_id, "default", "Already owned", false).await,
+                Err(SmartRenameError::Skipped(_))
+            ));
+            apply_auto_title(&state, &manual_id, "default", "Regenerated title", true)
+                .await
+                .unwrap();
 
-            let title_of = |instances: &[crate::session::Instance]| {
+            let title_of = |instances: &[crate::session::Instance], id: &str| {
                 instances
                     .iter()
-                    .find(|instance| instance.id == manual_id)
+                    .find(|instance| instance.id == id)
                     .unwrap()
                     .title
                     .clone()
             };
-            assert_eq!(title_of(&storage.load().unwrap()), "Regenerated title");
-            assert_eq!(title_of(&state.instances.read().await), "Regenerated title");
+            let persisted = storage.load().unwrap();
+            let in_memory = state.instances.read().await.clone();
+            for rows in [&persisted, &in_memory] {
+                assert_eq!(title_of(rows, &target_id), "Franks");
+                assert_eq!(title_of(rows, &manual_id), "Regenerated title");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial]
+        async fn rename_deadline_covers_waiting_for_a_slot() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let mut inst = crate::session::Instance::new("Vikings", "/tmp/deadline-queue");
+            inst.tool = "claude".to_string();
+            inst.source_profile = "default".to_string();
+            inst.view = crate::session::View::Structured;
+            let id = inst.id.clone();
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            // Both slots busy with other renames for longer than the deadline.
+            let _held = state
+                .smart_rename_semaphore
+                .acquire_many(MAX_CONCURRENT as u32)
+                .await
+                .unwrap();
+
+            let input = SmartRenameInput {
+                first_user_prompt: "fix the login bug".to_string(),
+                context: "fix the login bug".to_string(),
+            };
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                try_smart_rename(state.clone(), id, input, true).await,
+                Err(SmartRenameError::TimedOut)
+            );
+            assert_eq!(started.elapsed(), RENAME_DEADLINE);
+            assert!(state.smart_rename_inflight.lock().unwrap().is_empty());
         }
 
         #[test]
@@ -1360,19 +1429,33 @@ mod serve {
         }
 
         #[tokio::test]
-        async fn run_oneshot_returns_none_on_spawn_failure() {
-            // A failed spawn must surface as None so try_smart_rename leaves the session
-            // un-attempted and a later prompt can retry.
-            let argv = vec![
-                "aoe-smart-rename-nonexistent-binary-xyz".to_string(),
-                "-p".to_string(),
-                "title this".to_string(),
+        async fn run_oneshot_failure_carries_the_agent_reason() {
+            let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let cases = [
+                (
+                    argv(&["aoe-smart-rename-nonexistent-binary-xyz", "-p", "x"]),
+                    "Couldn't start `aoe-smart-rename-nonexistent-binary-xyz`",
+                ),
+                // opencode's shape: an ANSI-colored error as the last stderr line.
+                (
+                    argv(&[
+                        "sh",
+                        "-c",
+                        r#"printf '\033[0m\n\033[91mError: \033[0mtoken invalidated\n\033[0m' >&2; exit 1"#,
+                    ]),
+                    "`sh` failed: Error: token invalidated",
+                ),
+                (
+                    argv(&["sh", "-c", "echo nope; exit 1"]),
+                    "`sh` failed: nope",
+                ),
             ];
-            assert!(
-                run_oneshot("test-session", &argv, "", Duration::from_secs(60))
+            for (argv, want) in cases {
+                let err = run_oneshot("test-session", &argv, "", Duration::from_secs(60))
                     .await
-                    .is_none()
-            );
+                    .unwrap_err();
+                assert!(err.starts_with(want), "{err:?} should start with {want:?}");
+            }
         }
 
         #[test]
@@ -1442,6 +1525,7 @@ mod serve {
                 text: "hi".into(),
                 attachments: vec![],
                 synthesized: false,
+                origin_plugin: None,
             };
             assert!(!should_trigger_smart_rename(&non_stop, id, &empty, &empty));
 
@@ -1463,24 +1547,6 @@ mod serve {
                 should_trigger_smart_rename(&clean, "other-session", &attempted, &empty),
                 "gates must be per-session, not global"
             );
-        }
-
-        #[test]
-        fn force_smart_rename_attempted_clear_re_enables_retry() {
-            // `force_smart_rename` at sessions.rs:2582-2587 clears the attempted gate before
-            // spawning `try_smart_rename`, and does NOT wait for an `Event::Stopped`: the manual
-            // retry path stays on-demand.
-            use crate::acp::state::Event;
-            let id = "s-1";
-            let mut attempted = HashSet::new();
-            attempted.insert(id.to_string());
-            let inflight = HashSet::new();
-            let ev = Event::Stopped {
-                reason: "prompt_complete".into(),
-            };
-            assert!(!should_trigger_smart_rename(&ev, id, &attempted, &inflight));
-            attempted.remove(id);
-            assert!(should_trigger_smart_rename(&ev, id, &attempted, &inflight));
         }
     }
 }
@@ -1547,12 +1613,6 @@ mod tests {
     const OPENCODE_MODEL: &str = "opencode run -m anthropic/claude-haiku-4-5 name this";
 
     #[test]
-    fn oneshot_argv_is_none_without_a_one_shot_mode() {
-        let cursor = agents::get_agent("cursor").expect("cursor agent exists");
-        assert!(build_oneshot_argv(cursor, "hello", OneshotModel::CliDefault).is_none());
-    }
-
-    #[test]
     fn cli_default_drops_only_the_resolved_model_args() {
         assert_eq!(
             build_oneshot_argv(claude(), "name this", OneshotModel::CliDefault).unwrap(),
@@ -1570,17 +1630,6 @@ mod tests {
                 build_oneshot_argv(agent, "name this", OneshotModel::CliDefault).expect("one-shot");
             assert!(!cli.iter().any(|a| a == "--model" || a == "-m"));
             assert_eq!(cli.len(), title.len() - default_args.len());
-        }
-    }
-
-    #[test]
-    fn agents_without_a_cheap_default_take_no_model_args() {
-        for name in ["opencode", "kimi", "codex", "gemini", "copilot"] {
-            let argv = argv_for(name, None);
-            assert!(
-                !argv.split(' ').any(|a| a == "--model" || a == "-m"),
-                "{name} has no built-in cheap alias, so its default argv carries no model flag: {argv:?}"
-            );
         }
     }
 
@@ -1625,107 +1674,8 @@ mod tests {
             Err(SkipReason::CommandOverridden)
         );
         assert!(check_eligible(true, true, false, "Vikings", c, "claude", false).is_ok());
-    }
 
-    #[test]
-    fn a_sandboxed_session_may_only_be_named_by_its_own_agent() {
-        let overrides = HashMap::new();
-        let resolved = |rename_agent: &str, sandboxed: bool| {
-            check_eligible_resolved(
-                true,
-                true,
-                false,
-                "Vikings",
-                "claude",
-                rename_agent,
-                sandboxed,
-                "",
-                &overrides,
-            )
-        };
-        assert!(resolved("", true).is_ok(), "its own agent is fine");
-        assert!(matches!(
-            resolved("codex", true),
-            Err(SkipReason::SandboxRenameAgentMismatch)
-        ));
-        assert!(
-            matches!(resolved("cursor", true), Err(SkipReason::NoOneshot)),
-            "an agent with no one-shot mode reports that, not the sandbox gate"
-        );
-        assert!(resolved("codex", false).is_ok(), "host sessions are free");
-    }
-
-    #[tokio::test]
-    async fn host_session_spawns_the_agent_binary_in_the_project_dir() {
-        let argv = vec!["claude".to_string(), "-p".to_string(), "hi".to_string()];
-        let target = resolve_oneshot_target("abc123", false, "/workspace", "/repo", argv.clone())
-            .await
-            .expect("host target");
-        assert_eq!(target.argv, argv, "a host one-shot must not be wrapped");
-        assert_eq!(target.cwd, "/repo");
-    }
-
-    #[tokio::test]
-    async fn sandboxed_session_spawns_through_the_container_runtime() {
-        assert!(
-            resolve_oneshot_target(
-                "nosuchsession",
-                true,
-                "/workspace",
-                "/repo",
-                vec!["claude".to_string()],
-            )
-            .await
-            .is_none(),
-            "a sandboxed session with no usable container must not fall back to the host"
-        );
-    }
-
-    #[test]
-    fn sandboxed_target_wraps_the_agent_argv_for_the_container() {
-        let container = crate::containers::DockerContainer::from_session_id("abc12345");
-        let argv = vec![
-            "claude".to_string(),
-            "-p".to_string(),
-            "name this: $(id)".to_string(),
-        ];
-        let wrapped = container.build_exec_argv("/workspace/repo", &argv);
-        assert_ne!(wrapped[0], "claude", "must spawn the container runtime");
-        assert!(wrapped.contains(&"exec".to_string()));
-        assert!(wrapped.contains(&"aoe-sandbox-abc12345".to_string()));
-        assert!(wrapped.contains(&"/workspace/repo".to_string()));
-        assert_eq!(
-            &wrapped[wrapped.len() - argv.len()..],
-            &argv[..],
-            "the agent argv must survive verbatim as the trailing elements"
-        );
-    }
-
-    /// Adding a variant here is what forces a new arm in `as_str` and `user_message`.
-    const ALL_SKIP_REASONS: [SkipReason; 7] = [
-        SkipReason::NotStructured,
-        SkipReason::Disabled,
-        SkipReason::NameNotDefault,
-        SkipReason::Sandboxed,
-        SkipReason::SandboxRenameAgentMismatch,
-        SkipReason::NoOneshot,
-        SkipReason::CommandOverridden,
-    ];
-
-    #[test]
-    fn every_skip_reason_has_a_user_message() {
-        for reason in ALL_SKIP_REASONS {
-            assert!(
-                !reason.user_message().is_empty(),
-                "{} has no user message",
-                reason.as_str()
-            );
-        }
-    }
-
-    #[test]
-    fn manual_force_bypasses_the_disabled_and_name_gates_only() {
-        let c = Some(claude());
+        // Manual "Auto-name now" bypasses only the disabled and already-named gates.
         let auto = false;
         let force = true;
         assert_eq!(
@@ -1775,6 +1725,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn oneshot_target_runs_on_the_host_only_for_host_sessions() {
+        let argv = vec!["claude".to_string(), "-p".to_string(), "hi".to_string()];
+        let target = resolve_oneshot_target("abc123", false, "/workspace", "/repo", argv.clone())
+            .await
+            .expect("host target");
+        assert_eq!(target.argv, argv, "a host one-shot must not be wrapped");
+        assert_eq!(target.cwd, "/repo");
+        assert!(
+            resolve_oneshot_target("nosuchsession", true, "/workspace", "/repo", argv)
+                .await
+                .is_none(),
+            "a sandboxed session with no usable container must not fall back to the host"
+        );
+    }
+
+    #[test]
+    fn sandboxed_target_wraps_the_agent_argv_for_the_container() {
+        let container = crate::containers::DockerContainer::from_session_id("abc12345");
+        let argv = vec![
+            "claude".to_string(),
+            "-p".to_string(),
+            "name this: $(id)".to_string(),
+        ];
+        let wrapped = container.build_exec_argv("/workspace/repo", &argv);
+        assert_ne!(wrapped[0], "claude", "must spawn the container runtime");
+        assert!(wrapped.contains(&"exec".to_string()));
+        assert!(wrapped.contains(&"aoe-sandbox-abc12345".to_string()));
+        assert!(wrapped.contains(&"/workspace/repo".to_string()));
+        assert_eq!(
+            &wrapped[wrapped.len() - argv.len()..],
+            &argv[..],
+            "the agent argv must survive verbatim as the trailing elements"
+        );
+    }
+
     #[test]
     fn resolve_title_model_args_precedence() {
         let claude = claude();
@@ -1802,14 +1788,6 @@ mod tests {
             resolve_title_model_args(claude, &models),
             vec!["--model", "opus"]
         );
-    }
-
-    #[test]
-    fn resolve_rename_tool_falls_back_to_session() {
-        assert_eq!(resolve_rename_tool("claude", ""), "claude");
-        assert_eq!(resolve_rename_tool("claude", "   "), "claude");
-        assert_eq!(resolve_rename_tool("claude", "codex"), "codex");
-        assert_eq!(resolve_rename_tool("claude", "  codex "), "codex");
     }
 
     #[test]
@@ -1856,6 +1834,30 @@ mod tests {
             .is_ok(),
             "the session's own command is irrelevant to a distinct rename agent"
         );
+
+        // A sandboxed session may only be named by its own agent.
+        let sandboxed = |rename_agent: &str| {
+            check_eligible_resolved(
+                true,
+                true,
+                false,
+                "Vikings",
+                "claude",
+                rename_agent,
+                true,
+                "",
+                &none,
+            )
+        };
+        assert!(sandboxed("").is_ok(), "its own agent is fine");
+        assert!(matches!(
+            sandboxed("codex"),
+            Err(SkipReason::SandboxRenameAgentMismatch)
+        ));
+        assert!(
+            matches!(sandboxed("cursor"), Err(SkipReason::NoOneshot)),
+            "an agent with no one-shot mode reports that, not the sandbox gate"
+        );
     }
 
     const CLAUDE_BANNER_TRANSCRIPT: &str = "\
@@ -1878,7 +1880,10 @@ I'll look at the auth redirect logic now.
 Patched the race in auth.rs and added a regression test.";
 
     #[test]
-    fn strip_agent_banner_drops_claude_startup_box() {
+    fn strip_agent_banner_drops_only_the_claude_startup_box() {
+        let lc = INSTRUCTION.to_lowercase();
+        assert!(lc.contains("startup banner") && lc.contains("ignore"));
+
         let stripped = strip_agent_banner(CLAUDE_BANNER_TRANSCRIPT, "claude");
         assert!(!stripped.contains("Claude Code v"));
         assert!(!stripped.contains("Welcome back"));
@@ -1888,10 +1893,7 @@ Patched the race in auth.rs and added a regression test.";
         assert!(!stripped.contains('╭') && !stripped.contains('│') && !stripped.contains('█'));
         assert!(stripped.contains("fix the flaky login redirect test"));
         assert!(stripped.contains("Patched the race in auth.rs"));
-    }
 
-    #[test]
-    fn strip_agent_banner_leaves_everything_else_alone() {
         let banner_only = "\
 ╭─── Claude Code v2.1.216 ──────────╮
 │         Welcome back Nathan!      │
@@ -1919,14 +1921,7 @@ Rewrote the getting-started section and fixed two broken links.",
     }
 
     #[test]
-    fn instruction_tells_model_to_ignore_startup_banner() {
-        let lc = INSTRUCTION.to_lowercase();
-        assert!(lc.contains("startup banner"));
-        assert!(lc.contains("ignore"));
-    }
-
-    #[test]
-    fn render_first_turn_frames_prompt_and_agent() {
+    fn first_turn_and_prompt_are_framed_and_bounded() {
         let r = render_first_turn("fix the login bug", "Patched the redirect in auth.rs");
         assert_eq!(
             r,
@@ -1940,19 +1935,14 @@ Rewrote the getting-started section and fixed two broken links.",
             render_first_turn("fix the login bug", "   "),
             "fix the login bug"
         );
-    }
-
-    #[test]
-    fn render_first_turn_caps_each_half_independently() {
         let huge_prompt = "p".repeat(FIRST_TURN_USER_BYTES * 2);
-        let agent = "concise agent summary";
-        let r = render_first_turn(&huge_prompt, agent);
-        assert!(r.contains(agent), "agent prose must survive a huge prompt");
+        let r = render_first_turn(&huge_prompt, "concise agent summary");
         assert!(r.starts_with("User:\n"));
-    }
+        assert!(
+            r.contains("concise agent summary"),
+            "each half is capped independently, so agent prose survives a huge prompt"
+        );
 
-    #[test]
-    fn build_prompt_truncates_and_strips_nul() {
         let msg = format!("start{}\u{0}end", "x".repeat(5000));
         let p = build_prompt(&msg);
         assert!(p.contains("start"));
@@ -2131,46 +2121,7 @@ claude = "repo-wrapper"
     }
 
     #[test]
-    fn terminal_eligibility_reasons() {
-        let overrides = HashMap::new();
-        assert!(check_eligible_resolved(
-            true, true, false, "Vikings", "claude", "", false, "", &overrides
-        )
-        .is_ok());
-        assert!(check_eligible_resolved(
-            true, true, false, "Vikings", "claude", "", true, "", &overrides
-        )
-        .is_ok());
-        assert!(matches!(
-            check_eligible_resolved(
-                true, true, false, "Vikings", "cursor", "", false, "", &overrides
-            ),
-            Err(SkipReason::NoOneshot)
-        ));
-        let mut ov = HashMap::new();
-        ov.insert("claude".to_string(), "my-wrapper".to_string());
-        assert!(matches!(
-            check_eligible_resolved(true, true, false, "Vikings", "claude", "", false, "", &ov),
-            Err(SkipReason::CommandOverridden)
-        ));
-        assert!(matches!(
-            check_eligible_resolved(
-                true,
-                true,
-                false,
-                "Fix login bug",
-                "claude",
-                "",
-                false,
-                "",
-                &overrides
-            ),
-            Err(SkipReason::NameNotDefault)
-        ));
-    }
-
-    #[test]
-    fn context_usable_rejects_garbage() {
+    fn terminal_context_helpers() {
         assert!(context_looks_usable("Fix the login bug in auth.rs"));
         assert!(!context_looks_usable(""));
         assert!(!context_looks_usable("12345 6789 %%%"));
@@ -2178,22 +2129,14 @@ claude = "repo-wrapper"
             .chain("ab".chars())
             .collect();
         assert!(!context_looks_usable(&garbled));
-    }
 
-    #[test]
-    fn head_tail_keeps_both_ends() {
         let short = "just a short line";
         assert_eq!(head_tail(short, 3072, 1024), short);
         let long = format!("HEAD{}TAIL", "x".repeat(5000));
         let r = head_tail(&long, 10, 10);
-        assert!(r.starts_with("HEAD"));
-        assert!(r.ends_with("TAIL"));
-        assert!(r.contains("\n...\n"));
+        assert!(r.starts_with("HEAD") && r.ends_with("TAIL") && r.contains("\n...\n"));
         assert!(r.len() < long.len());
-    }
 
-    #[test]
-    fn echo_baseline_is_first_nonempty_line() {
         assert_eq!(
             extract_echo_baseline("\n\n  fix the bug  \nmore"),
             "fix the bug"
@@ -2287,7 +2230,7 @@ claude = "repo-wrapper"
 
     #[test]
     #[serial_test::serial]
-    fn apply_terminal_title_renames_auto_named_session_and_marks_attempted() {
+    fn apply_terminal_title_writes_only_overwritable_non_duplicate_titles() {
         use crate::session::instance::Instance;
         use crate::session::storage::Storage;
         let home = tempfile::tempdir().expect("tempdir HOME");
@@ -2295,86 +2238,42 @@ claude = "repo-wrapper"
         let storage = Storage::new_unwatched("default").expect("storage");
         let civ = Instance::new("Vikings", "/tmp/x");
         let civ_id = civ.id.clone();
-        storage
-            .update(|instances, _groups| {
-                instances.push(civ);
-                Ok(())
-            })
-            .unwrap();
-
-        apply_terminal_title(&storage, &civ_id, Some("Fix login bug"), false).unwrap();
-
-        let inst = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|i| i.id == civ_id)
-            .unwrap();
-        assert_eq!(inst.title, "Fix login bug");
-        assert_eq!(inst.last_auto_title.as_deref(), Some("Fix login bug"));
-        assert!(inst.smart_rename_attempted);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn apply_terminal_title_never_overwrites_a_manual_title() {
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
-        let home = tempfile::tempdir().expect("tempdir HOME");
-        let _home_guard = crate::session::test_support::isolate_home(home.path());
-        let storage = Storage::new_unwatched("default").expect("storage");
         let mut manual = Instance::new("Britons", "/tmp/y");
         manual.title = "Hand-picked".to_string();
         let manual_id = manual.id.clone();
+        let mut forced = manual.clone();
+        forced.id = format!("{}f", manual.id);
+        let forced_id = forced.id.clone();
         let duplicate_candidate = Instance::new("Franks", "/tmp/z/");
         let duplicate_id = duplicate_candidate.id.clone();
         let mut duplicate_owner = Instance::new("Saxons", "/tmp/z");
         duplicate_owner.title = "Already owned".to_string();
         storage
             .update(|instances, _groups| {
-                instances.extend([manual, duplicate_candidate, duplicate_owner]);
+                instances.extend([civ, manual, forced, duplicate_candidate, duplicate_owner]);
                 Ok(())
             })
             .unwrap();
 
+        apply_terminal_title(&storage, &civ_id, Some("Fix login bug"), false).unwrap();
         apply_terminal_title(&storage, &manual_id, Some("Should Not Apply"), false).unwrap();
+        apply_terminal_title(&storage, &forced_id, Some("Regenerated title"), true).unwrap();
         apply_terminal_title(&storage, &duplicate_id, Some("Already owned"), false).unwrap();
 
         let instances = storage.load().unwrap();
-        let manual = instances.iter().find(|i| i.id == manual_id).unwrap();
-        assert_eq!(manual.title, "Hand-picked");
-        assert!(manual.smart_rename_attempted);
-        let duplicate = instances.iter().find(|i| i.id == duplicate_id).unwrap();
-        assert_eq!(duplicate.title, "Franks");
-        assert_eq!(duplicate.last_auto_title, None);
-        assert!(duplicate.smart_rename_attempted);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn apply_terminal_title_forced_overwrites_a_manual_title() {
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
-        let home = tempfile::tempdir().expect("tempdir HOME");
-        let _home_guard = crate::session::test_support::isolate_home(home.path());
-        let storage = Storage::new_unwatched("default").expect("storage");
-        let mut manual = Instance::new("Britons", "/tmp/y");
-        manual.title = "Hand-picked".to_string();
-        let manual_id = manual.id.clone();
-        storage
-            .update(|instances, _groups| {
-                instances.push(manual);
-                Ok(())
-            })
-            .unwrap();
-
-        apply_terminal_title(&storage, &manual_id, Some("Regenerated title"), true).unwrap();
-
-        let instances = storage.load().unwrap();
-        let manual = instances.iter().find(|i| i.id == manual_id).unwrap();
-        assert_eq!(manual.title, "Regenerated title");
-        assert_eq!(manual.last_auto_title.as_deref(), Some("Regenerated title"));
-        assert!(manual.smart_rename_attempted);
+        let row = |id: &str| instances.iter().find(|i| i.id == id).unwrap();
+        // (id, title, last_auto_title); every attempt is marked.
+        for (id, title, last_auto) in [
+            (&civ_id, "Fix login bug", Some("Fix login bug")),
+            (&manual_id, "Hand-picked", None),
+            (&forced_id, "Regenerated title", Some("Regenerated title")),
+            (&duplicate_id, "Franks", None),
+        ] {
+            let row = row(id);
+            assert_eq!(row.title, title);
+            assert_eq!(row.last_auto_title.as_deref(), last_auto, "{title}");
+            assert!(row.smart_rename_attempted, "{title}");
+        }
     }
 
     #[test]

@@ -127,8 +127,9 @@ impl EventStore {
         })
     }
 
-    /// The prompt a rate limit interrupted: the latest `UserPromptSent`
-    /// whose next terminal event is `Stopped { reason: "rate_limited" }`.
+    /// The prompt a rate limit interrupted: the latest `UserPromptSent` or
+    /// diff-comments submission whose next terminal event is
+    /// `Stopped { reason: "rate_limited" }`.
     pub fn rate_limited_turn_prompt(
         &self,
         session_id: &str,
@@ -138,7 +139,7 @@ impl EventStore {
             conn.query_row(
                 "SELECT seq, event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND json_extract(event_json, '$.UserPromptSent') IS NOT NULL
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                  ORDER BY seq DESC
                  LIMIT 1",
                 params![session_id],
@@ -149,11 +150,15 @@ impl EventStore {
             session_id,
         )
         .flatten()?;
-        let Event::UserPromptSent {
-            text, attachments, ..
-        } = decode(&prompt_json)?
-        else {
-            return None;
+        let (text, attachments) = match decode(&prompt_json)? {
+            Event::UserPromptSent {
+                text, attachments, ..
+            } => (text, attachments),
+            // The agent received only the assembled markdown.
+            Event::UserDiffCommentsPrompt {
+                assembled_markdown, ..
+            } => (assembled_markdown, Vec::new()),
+            _ => return None,
         };
         let terminator: Option<String> = logged(
             conn.query_row(
@@ -178,6 +183,50 @@ impl EventStore {
             }
             _ => None,
         }
+    }
+
+    /// Whether the latest `Stopped { rate_limited }` ended a turn nobody
+    /// prompted: the agent worked since the previous terminal event, with no
+    /// user prompt to redeliver.
+    pub fn rate_limit_interrupted_agent_turn(&self, session_id: &str) -> bool {
+        let conn = self.conn();
+        let Some(stop_seq) = logged(
+            conn.query_row(
+                "SELECT MAX(seq) FROM acp_events
+                 WHERE session_id = ?1
+                   AND json_extract(event_json, '$.Stopped.reason') = 'rate_limited'",
+                params![session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional(),
+            "rate_limit_interrupted_agent_turn stop query",
+            session_id,
+        )
+        .flatten()
+        .flatten() else {
+            return false;
+        };
+        logged(
+            conn.query_row(
+                "SELECT IFNULL(SUM(discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')), 0),
+                        IFNULL(SUM(discriminant IN ('AgentMessageChunk', 'ToolCallStarted')), 0)
+                 FROM acp_events
+                 WHERE session_id = ?1
+                   AND seq < ?2
+                   AND seq > (
+                       SELECT IFNULL(MAX(seq), 0) FROM acp_events
+                       WHERE session_id = ?1
+                         AND seq < ?2
+                         AND discriminant IN ('Stopped', 'AgentStartupError'))",
+                params![session_id, stop_seq],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional(),
+            "rate_limit_interrupted_agent_turn window query",
+            session_id,
+        )
+        .flatten()
+        .is_some_and(|(prompts, worked)| prompts == 0 && worked > 0)
     }
 
     /// Redeliveries in the current streak: automatic resumes that re-sent the
@@ -378,72 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_rate_limit_event_returns_most_recent_with_recorded_at() {
-        let (_tmp, store) = open_store(1000);
-        let before = Utc::now().timestamp_millis();
-        store.record("s-1", 1, &rate_limit_event(3600)).unwrap();
-        let second = rate_limit_event(7200);
-        let Event::RateLimit { info: ref expected } = second else {
-            unreachable!()
-        };
-        let expected_resets = expected.resets_at;
-        store.record("s-1", 2, &second).unwrap();
-        let after = Utc::now().timestamp_millis();
-
-        let (info, recorded_at) = store.latest_rate_limit_event("s-1").expect("stored");
-        assert_eq!(info.resets_at, expected_resets, "latest event wins");
-        assert!((before..=after).contains(&recorded_at));
-        assert!(store.latest_rate_limit_event("s-2").is_none());
-    }
-
-    #[test]
-    fn rate_limited_turn_prompt_returns_only_the_interrupted_latest_prompt() {
-        let (_tmp, store) = open_store(1000);
-        let attachment = crate::daemon::PromptAttachmentRef {
-            id: "att-1".into(),
-            kind: crate::daemon::PromptAttachmentKind::Image,
-            mime_type: "image/png".into(),
-            name: Some("shot.png".into()),
-            size: 42,
-        };
-        let with_attachment = Event::UserPromptSent {
-            prompt_id: None,
-            text: "look at this".into(),
-            attachments: vec![attachment.clone()],
-            synthesized: false,
-        };
-        // (events, expected prompt)
-        let cases = [
-            (
-                vec![user_prompt("keep working"), stopped("rate_limited")],
-                Some(("keep working", vec![])),
-            ),
-            (
-                vec![with_attachment, stopped("rate_limited")],
-                Some(("look at this", vec![attachment])),
-            ),
-            (vec![user_prompt("go"), stopped("prompt_complete")], None),
-            // An agent-initiated turn hit the limit after a completed prompt.
-            (
-                vec![
-                    user_prompt("old"),
-                    stopped("prompt_complete"),
-                    stopped("rate_limited"),
-                ],
-                None,
-            ),
-            (vec![], None),
-        ];
-        for (i, (events, want)) in cases.into_iter().enumerate() {
-            let id = format!("s-{i}");
-            record_from(&store, &id, 1, events);
-            let want = want.map(|(text, attachments)| (text.to_string(), attachments));
-            assert_eq!(store.rate_limited_turn_prompt(&id), want, "case {i}");
-        }
-    }
-
-    #[test]
-    fn rate_limit_park_survives_everything_but_a_real_continuation() {
+    fn rate_limit_park_and_interrupted_prompt_read_back() {
         let (_tmp, store) = open_store(1000);
         let info = RateLimitInfo {
             status: "limited".into(),
@@ -543,6 +527,79 @@ mod tests {
         let cap_only = store.rate_limit_park("s-cap-only").expect("cap park");
         assert!(cap_only.cap_reached && cap_only.info.is_none());
         assert!(store.rate_limit_park("never-limited").is_none());
+
+        // The interrupted prompt, and the latest limit event, are read back.
+        let (_tmp, store) = open_store(1000);
+        let attachment = crate::daemon::PromptAttachmentRef {
+            id: "att-1".into(),
+            kind: crate::daemon::PromptAttachmentKind::Image,
+            mime_type: "image/png".into(),
+            name: Some("shot.png".into()),
+            size: 42,
+        };
+        let with_attachment = Event::UserPromptSent {
+            prompt_id: None,
+            text: "look at this".into(),
+            attachments: vec![attachment.clone()],
+            synthesized: false,
+            origin_plugin: None,
+        };
+        // (events, expected prompt)
+        let cases = [
+            (
+                vec![user_prompt("keep working"), stopped("rate_limited")],
+                Some(("keep working", vec![])),
+            ),
+            (
+                vec![with_attachment, stopped("rate_limited")],
+                Some(("look at this", vec![attachment])),
+            ),
+            (
+                vec![
+                    Event::UserDiffCommentsPrompt {
+                        intro: String::new(),
+                        outro: String::new(),
+                        is_multi_repo: false,
+                        comments: Vec::new(),
+                        assembled_markdown: "review notes".into(),
+                    },
+                    stopped("rate_limited"),
+                ],
+                Some(("review notes", vec![])),
+            ),
+            (vec![user_prompt("go"), stopped("prompt_complete")], None),
+            // An agent-initiated turn hit the limit after a completed prompt.
+            (
+                vec![
+                    user_prompt("old"),
+                    stopped("prompt_complete"),
+                    stopped("rate_limited"),
+                ],
+                None,
+            ),
+            (vec![], None),
+        ];
+        for (i, (events, want)) in cases.into_iter().enumerate() {
+            let id = format!("s-{i}");
+            record_from(&store, &id, 1, events);
+            let want = want.map(|(text, attachments)| (text.to_string(), attachments));
+            assert_eq!(store.rate_limited_turn_prompt(&id), want, "case {i}");
+        }
+
+        let before = Utc::now().timestamp_millis();
+        store.record("latest", 1, &rate_limit_event(3600)).unwrap();
+        let second = rate_limit_event(7200);
+        let Event::RateLimit { info: ref expected } = second else {
+            unreachable!()
+        };
+        let expected_resets = expected.resets_at;
+        store.record("latest", 2, &second).unwrap();
+        let after = Utc::now().timestamp_millis();
+
+        let (info, recorded_at) = store.latest_rate_limit_event("latest").expect("stored");
+        assert_eq!(info.resets_at, expected_resets, "latest event wins");
+        assert!((before..=after).contains(&recorded_at));
+        assert!(store.latest_rate_limit_event("latest-none").is_none());
     }
 
     #[test]
@@ -665,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_redelivery_streak_is_durable_under_small_retention() {
+    fn rate_limit_redelivery_streak_survives_retention_and_budget_loss() {
         for cap in [3, 1] {
             let (_tmp, store) = open_store(cap);
             store
@@ -701,14 +758,12 @@ mod tests {
                 .unwrap();
             assert_eq!(store.rate_limit_redelivery_streak("s-1"), 1, "cap {cap}");
         }
-    }
 
-    #[test]
-    fn rate_limit_redelivery_streak_seeds_from_log_for_upgraded_sessions() {
+        // An upgraded session with no budget row seeds its streak from the log.
         let (_tmp, store) = open_store(1000);
         record_from(
             &store,
-            "s-1",
+            "s-seed",
             1,
             [
                 user_prompt("run the nightly task"),
@@ -719,7 +774,9 @@ mod tests {
                 rate_limit_event(0),
             ],
         );
-        store.record("s-1", 21, &stopped("rate_limited")).unwrap();
+        store
+            .record("s-seed", 21, &stopped("rate_limited"))
+            .unwrap();
         store
             .conn()
             .execute(
@@ -727,19 +784,97 @@ mod tests {
                     "DELETE FROM {} WHERE session_id = ?1",
                     store.schema.rate_limit_budgets_table()
                 ),
-                params!["s-1"],
+                params!["s-seed"],
             )
             .unwrap();
         assert_eq!(
-            store.rate_limit_redelivery_streak("s-1"),
+            store.rate_limit_redelivery_streak("s-seed"),
             1,
             "derived from the log"
         );
-        store.record("s-1", 22, &auto_resume()).unwrap();
-        assert_eq!(store.rate_limit_redelivery_streak("s-1"), 1);
+        store.record("s-seed", 22, &auto_resume()).unwrap();
+        assert_eq!(store.rate_limit_redelivery_streak("s-seed"), 1);
         store
-            .record("s-1", 23, &user_prompt("run the nightly task"))
+            .record("s-seed", 23, &user_prompt("run the nightly task"))
             .unwrap();
-        assert_eq!(store.rate_limit_redelivery_streak("s-1"), 2);
+        assert_eq!(store.rate_limit_redelivery_streak("s-seed"), 2);
+    }
+
+    #[test]
+    fn interrupted_agent_turn_needs_agent_work_and_no_prompt() {
+        let chunk = || Event::AgentMessageChunk { text: "x".into() };
+        let diff_comments = || Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: "review notes".into(),
+        };
+        let limit = || Event::RateLimit {
+            info: RateLimitInfo {
+                status: "limited".into(),
+                resets_at: None,
+                kind: "usage".into(),
+            },
+        };
+        let cases: Vec<(&str, Vec<Event>, bool)> = vec![
+            (
+                "agent turn",
+                vec![chunk(), limit(), stopped("rate_limited")],
+                true,
+            ),
+            (
+                "after a finished turn",
+                vec![
+                    user_prompt("old"),
+                    stopped("end_turn"),
+                    chunk(),
+                    limit(),
+                    stopped("rate_limited"),
+                ],
+                true,
+            ),
+            (
+                "prompted turn",
+                vec![
+                    user_prompt("work"),
+                    chunk(),
+                    limit(),
+                    stopped("rate_limited"),
+                ],
+                false,
+            ),
+            (
+                "no agent work, as a startup limit",
+                vec![limit(), stopped("rate_limited")],
+                false,
+            ),
+            (
+                "work belongs to the earlier turn",
+                vec![
+                    chunk(),
+                    stopped("agent_idle"),
+                    limit(),
+                    stopped("rate_limited"),
+                ],
+                false,
+            ),
+            ("never limited", vec![chunk(), stopped("agent_idle")], false),
+            (
+                "diff-comments turn",
+                vec![diff_comments(), chunk(), limit(), stopped("rate_limited")],
+                false,
+            ),
+        ];
+        for (i, (label, events, want)) in cases.into_iter().enumerate() {
+            let (_tmp, store) = open_store(1000);
+            let id = format!("s-{i}");
+            record_from(&store, &id, 1, events);
+            assert_eq!(
+                store.rate_limit_interrupted_agent_turn(&id),
+                want,
+                "{label}"
+            );
+        }
     }
 }

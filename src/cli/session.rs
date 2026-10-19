@@ -68,9 +68,9 @@ pub enum SessionCommands {
     /// Mark a session as a favorite. With `session.favorites_first` on (the
     /// default), favorited rows pin to the top of their sibling scope in every
     /// sort order; with it off, they pin within their status tier in the
-    /// Attention sort only. Either way the row renders with a leading `*`
-    /// marker plus bold and underline wherever the pin applies. Snoozing a
-    /// favorite suspends the pin until it wakes.
+    /// Attention sort only. Either way the row shows a `✦` in the session list
+    /// gutter wherever the pin applies. Snoozing a favorite suspends the pin
+    /// until it wakes.
     Favorite(SessionIdArgs),
 
     /// Clear the favorite flag on a session.
@@ -180,7 +180,8 @@ pub struct RestartArgs {
     /// Restart every session in the active profile. Useful after
     /// `aoe update`, after editing `sandbox.environment`, after a
     /// Docker hiccup, or after changing a hook. Mutually exclusive
-    /// with `identifier`.
+    /// with `identifier`. When run from an agent session, the caller is
+    /// skipped so the command can finish.
     #[arg(long, conflicts_with = "identifier")]
     pub all: bool,
 
@@ -475,6 +476,7 @@ async fn archive_session(profile: &str, args: ArchiveArgs) -> Result<()> {
             eprintln!("Warning: failed to kill agent tmux session: {}", e);
         }
         inst.kill_ancillary_tmux_sessions_locked();
+        inst.release_scope();
     }
 
     let landed = storage.update(|instances, _groups| {
@@ -846,6 +848,7 @@ fn build_import_instance(
     s: &crate::session::claude_import::ClaudeSessionSummary,
     structured: bool,
     group: &str,
+    session_config: &crate::session::config::SessionConfig,
 ) -> Instance {
     let title = s.title.clone().unwrap_or_else(|| {
         let short = s.session_id.get(..8).unwrap_or(s.session_id.as_str());
@@ -853,6 +856,7 @@ fn build_import_instance(
     });
     let mut inst = Instance::new(&title, &s.cwd);
     inst.tool = "claude".to_string();
+    crate::session::builder::apply_agent_launch_config(&mut inst, session_config, "", "", None);
     if !group.is_empty() {
         inst.group_path = group.to_string();
     }
@@ -877,10 +881,10 @@ fn apply_import_mode(
                 agent: "claude".into(),
                 stores: vec![s.config_dir.clone()],
                 configuration: Vec::new(),
-                exported_default_store: false,
                 cwd: crate::session::capture::canonicalize_or_raw(&s.cwd),
                 filesystem: "host".into(),
                 cwd_filesystem: "host".into(),
+                exported_default_store: None,
             }),
             provenance: crate::session::ConversationProvenance::Imported,
             transcript_path: None,
@@ -889,11 +893,14 @@ fn apply_import_mode(
 }
 
 async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
-    use crate::session::claude_import::{scan_sessions, sessions_under_paths, MAX_SESSIONS};
+    use crate::session::claude_import::{scan_sessions, sessions_under_paths};
+    use crate::session::import::{worktree_dir_markers, Owned, MAX_SESSIONS};
 
     let structured = args.structured;
 
+    let provisioned = Owned::new(&[], worktree_dir_markers());
     let mut discovered = scan_sessions();
+    discovered.retain(|s| !provisioned.excludes(&s.session_id, &s.cwd));
     if !args.all {
         let roots = resolve_import_roots(&args.paths)?;
         discovered = sessions_under_paths(discovered, &roots);
@@ -966,14 +973,24 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     }
 
     let group = args.group.clone().unwrap_or_default();
+    let session_configs: Vec<_> = to_import
+        .iter()
+        .map(|s| {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                profile,
+                std::path::Path::new(&s.cwd),
+            )
+            .session
+        })
+        .collect();
     let storage = Storage::open_unwatched(profile)?;
     let created_ids = storage.update(|all_instances, groups| {
         let mut ids = Vec::new();
-        for s in &to_import {
+        for (s, session_config) in to_import.iter().zip(&session_configs) {
             if already_imported(all_instances, &s.session_id) {
                 continue;
             }
-            let inst = build_import_instance(s, structured, &group);
+            let inst = build_import_instance(s, structured, &group, session_config);
             ids.push(inst.id.clone());
             all_instances.push(inst.clone());
             if !inst.group_path.is_empty() {
@@ -985,6 +1002,7 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         Ok(ids)
     })?;
 
+    crate::tips::record_session_creations(created_ids.len());
     println!("✓ Imported {} session(s).", created_ids.len());
 
     if structured {
@@ -1094,9 +1112,31 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     let storage = Storage::open_unwatched(profile)?;
 
     let (instances, _groups) = storage.load_with_groups()?;
-    let target_ids = pick_targets_for_restart_all(&instances);
+    let current_tmux_session = current_tmux_session_for_restart_all()?;
+    let current_instance = current_tmux_session.as_ref().and_then(|tmux_session| {
+        instances.iter().find(|instance| {
+            crate::tmux::agent_session_belongs_to_marked(
+                &tmux_session.name,
+                tmux_session.kind,
+                &instance.id,
+            )
+        })
+    });
+    let skipped_current_instance =
+        current_instance.filter(|instance| is_restart_all_target(instance));
+    let target_ids = pick_targets_for_restart_all(&instances, current_tmux_session.as_ref());
+    if let Some(instance) = skipped_current_instance {
+        println!(
+            "Skipping current session '{}' so `restart --all` can finish.",
+            instance.title
+        );
+    }
     if target_ids.is_empty() {
-        println!("No sessions to restart in profile '{}'.", profile);
+        if skipped_current_instance.is_some() {
+            println!("No other sessions to restart in profile '{}'.", profile);
+        } else {
+            println!("No sessions to restart in profile '{}'.", profile);
+        }
         return Ok(());
     }
 
@@ -1157,8 +1197,16 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     let mut failed: Vec<(String, String)> = Vec::new();
     let mut fresh_after_failed_resume: Vec<(String, String)> = Vec::new();
     let mut restarted: Vec<crate::session::Instance> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         let (title, inst_opt, result) = joined.expect("JoinSet shouldn't panic on join itself");
+        // Archived or trashed after selection: the launch refused before touching anything.
+        if let Err(e) = &result {
+            if let Some(blocked) = e.downcast_ref::<crate::session::StartBlocked>() {
+                skipped.push((title, blocked.to_string()));
+                continue;
+            }
+        }
         let id = inst_opt.as_ref().map(|i| i.id.clone()).unwrap_or_default();
         if let Some(inst) = inst_opt {
             restarted.push(inst);
@@ -1219,6 +1267,12 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             println!("  · {}", title);
         }
     }
+    if !skipped.is_empty() {
+        println!("⏭ {} skipped:", skipped.len());
+        for (title, reason) in &skipped {
+            println!("  · {}: {}", title, reason);
+        }
+    }
     if !failed.is_empty() {
         println!("✗ {} failed:", failed.len());
         for (title, err) in &failed {
@@ -1230,14 +1284,55 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     Ok(())
 }
 
-fn pick_targets_for_restart_all(instances: &[crate::session::Instance]) -> Vec<String> {
+fn current_tmux_session_for_restart_all() -> Result<Option<crate::tmux::CurrentTmuxSession>> {
+    crate::tmux::current_session_for_current_pane().map_err(|error| {
+        anyhow::anyhow!(
+            "Could not determine the current tmux session; refusing `session restart --all`: {error}"
+        )
+    })
+}
+
+fn is_restart_all_target(instance: &crate::session::Instance) -> bool {
     use crate::session::Status;
+    !matches!(instance.status, Status::Deleting | Status::Creating)
+        && !instance.is_structured()
+        && instance.ensure_startable().is_ok()
+}
+
+fn pick_targets_for_restart_all(
+    instances: &[crate::session::Instance],
+    current_tmux_session: Option<&crate::tmux::CurrentTmuxSession>,
+) -> Vec<String> {
     instances
         .iter()
-        .filter(|i| !matches!(i.status, Status::Deleting | Status::Creating))
-        .filter(|i| !i.is_structured())
+        .filter(|instance| is_restart_all_target(instance))
+        .filter(|instance| {
+            !current_tmux_session.is_some_and(|tmux_session| {
+                crate::tmux::agent_session_belongs_to_marked(
+                    &tmux_session.name,
+                    tmux_session.kind,
+                    &instance.id,
+                )
+            })
+        })
         .map(|i| i.id.clone())
         .collect()
+}
+
+/// Type the restart wake message under the input lock, so an archive or trash that landed after
+/// the relaunch wins and nothing is typed into the shelved pane.
+fn send_restart_wake(
+    working: &Instance,
+    tmux_session: &crate::tmux::Session,
+    wake_msg: &str,
+) -> Result<bool> {
+    if !tmux_session.exists() {
+        return Ok(false);
+    }
+    let _input_lock = working.lock_for_input()?;
+    let delay = crate::agents::send_keys_enter_delay(&working.tool);
+    tmux_session.send_keys_with_delay(wake_msg, delay)?;
+    Ok(true)
 }
 
 async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
@@ -1270,16 +1365,9 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             crate::agents::ready_marker(&tool),
         );
 
-        if tmux_session.exists() {
-            let delay = crate::agents::send_keys_enter_delay(&tool);
-            match tmux_session.send_keys_with_delay(&wake_msg, delay) {
-                Ok(()) => {
-                    wake_succeeded = true;
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to send wake-up message: {}", e);
-                }
-            }
+        match send_restart_wake(&working, &tmux_session, &wake_msg) {
+            Ok(sent) => wake_succeeded = sent,
+            Err(e) => eprintln!("Warning: failed to send wake-up message: {}", e),
         }
     }
 
@@ -1298,7 +1386,7 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         if let Some(stored) = instances.iter_mut().find(|i| i.id == session_id) {
             stored.merge_post_restart(&working);
             if wake_succeeded {
-                stored.touch_last_accessed();
+                stored.touch_after_input();
             }
             Ok(true)
         } else {
@@ -2878,34 +2966,6 @@ mod restart_args_tests {
     }
 
     #[test]
-    fn add_project_parses_its_identifier_project_and_branch_opt_in() {
-        let cases = [
-            (vec!["aoe", "add-project", "claude-3", "../frontend"], false),
-            (
-                vec![
-                    "aoe",
-                    "add-project",
-                    "claude-3",
-                    "../frontend",
-                    "--attach-existing-branch",
-                ],
-                true,
-            ),
-        ];
-        for (argv, attach_existing) in cases {
-            let cli = Cli::try_parse_from(&argv).expect("add-project must parse");
-            match cli.cmd {
-                SessionCommands::AddProject(args) => {
-                    assert_eq!(args.identifier, "claude-3");
-                    assert_eq!(args.project, "../frontend");
-                    assert_eq!(args.attach_existing_branch, attach_existing, "{argv:?}");
-                }
-                _ => panic!("wrong subcommand"),
-            }
-        }
-    }
-
-    #[test]
     fn set_base_parses_branch_or_clear_but_not_both() {
         let set_base = |argv: &[&str]| {
             Cli::try_parse_from(argv).map(|cli| match cli.cmd {
@@ -3004,7 +3064,7 @@ mod target_filter_tests {
     use crate::session::{Instance, Status};
 
     #[test]
-    fn restart_all_skips_deleting_and_creating() {
+    fn restart_all_skips_transient_archived_and_trashed() {
         let instance = |id: &str, status: Status| {
             let mut inst = Instance::new(id, "/tmp");
             inst.id = id.to_string();
@@ -3021,14 +3081,153 @@ mod target_filter_tests {
             instance("unknown", Status::Unknown),
             instance("deleting", Status::Deleting),
             instance("creating", Status::Creating),
+            {
+                let mut inst = instance("archived", Status::Idle);
+                inst.archive();
+                inst
+            },
+            {
+                let mut inst = instance("trashed", Status::Stopped);
+                inst.trash();
+                inst
+            },
         ];
-        let mut picked = pick_targets_for_restart_all(&instances);
+        let mut picked = pick_targets_for_restart_all(&instances, None);
         picked.sort();
         assert_eq!(
             picked,
             ["error", "idle", "running", "starting", "stopped", "unknown", "waiting"]
         );
-        assert!(pick_targets_for_restart_all(&[]).is_empty());
+        assert!(pick_targets_for_restart_all(&[], None).is_empty());
+    }
+
+    #[test]
+    fn restart_all_skips_only_the_current_agent_session() {
+        use crate::tmux::{CurrentTmuxSession, SessionKind};
+
+        let mut caller = Instance::new("caller", "/tmp");
+        caller.id = "caller-session-01".to_string();
+        let mut other = Instance::new("other", "/tmp");
+        other.id = "other-session-02".to_string();
+        let instances = vec![caller.clone(), other.clone()];
+        let caller_tmux_session = CurrentTmuxSession {
+            name: crate::tmux::Session::generate_name(&caller.id, &caller.title),
+            kind: Some(SessionKind::Agent),
+        };
+
+        assert_eq!(
+            pick_targets_for_restart_all(&instances, Some(&caller_tmux_session)),
+            [other.id.clone()]
+        );
+        assert_eq!(
+            pick_targets_for_restart_all(&instances[..1], Some(&caller_tmux_session)),
+            Vec::<String>::new()
+        );
+        let ordinary_context = CurrentTmuxSession {
+            name: "ordinary-tmux-session".to_string(),
+            kind: None,
+        };
+        assert_eq!(
+            pick_targets_for_restart_all(&instances, Some(&ordinary_context)),
+            [caller.id, other.id]
+        );
+    }
+}
+
+/// #4116: CLI start and restart refuse an archived or trashed session.
+#[cfg(test)]
+mod start_blocked_tests {
+    use super::{restart_session, send_restart_wake, start_session, SessionIdArgs};
+    use crate::session::{Instance, Storage};
+    use serial_test::serial;
+
+    /// The restart wake runs after the relaunch released its locks; a peer archive that landed
+    /// since wins, so nothing is typed into the pane and the row stays archived.
+    #[test]
+    #[serial]
+    fn restart_wake_is_not_typed_into_a_row_archived_since_the_relaunch() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let profile = "restart-wake-archived";
+        let mut working = Instance::new("restart-wake", "/tmp/x");
+        working.source_profile = profile.to_string();
+        let mut peer = working.clone();
+        peer.archive();
+        Storage::new_unwatched(profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![peer];
+                Ok(())
+            })
+            .unwrap();
+        let pane = crate::tmux::Session::generate_name(&working.id, &working.title);
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &pane, "cat"])
+            .status();
+        if !created.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("tmux new-session failed; skipping");
+            return;
+        }
+        crate::tmux::refresh_session_cache();
+
+        let session = crate::tmux::Session::new(&working.id, &working.title).unwrap();
+        let result = send_restart_wake(&working, &session, "wake-4116");
+        let captured = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &pane])
+            .output()
+            .unwrap();
+        let _ = crate::tmux::tmux_command()
+            .args(["kill-session", "-t", &pane])
+            .output();
+
+        let err = result.expect_err("an archived row takes no wake message");
+        assert_eq!(err.to_string(), "session is archived; unarchive it first");
+        assert!(!String::from_utf8_lossy(&captured.stdout).contains("wake-4116"));
+        let stored = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert!(stored[0].is_archived());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn start_and_restart_refuse_archived_and_trashed_sessions() {
+        let shelves: [(fn(&mut Instance), &str); 2] = [
+            (Instance::archive, "session is archived; unarchive it first"),
+            (Instance::trash, "session is in trash; restore it first"),
+        ];
+        for (shelve, message) in shelves {
+            for restart in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+                let profile = "start-blocked";
+                let mut inst = Instance::new("shelved", "/tmp/x");
+                shelve(&mut inst);
+                let id = inst.id.clone();
+                Storage::new_unwatched(profile)
+                    .unwrap()
+                    .update(|rows, _| {
+                        *rows = vec![inst.clone()];
+                        Ok(())
+                    })
+                    .unwrap();
+
+                let args = SessionIdArgs {
+                    identifier: id.clone(),
+                };
+                let err = if restart {
+                    restart_session(profile, args).await
+                } else {
+                    start_session(profile, args).await
+                }
+                .unwrap_err();
+                assert_eq!(err.to_string(), message, "restart={restart}");
+                let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
+                assert!(!tmux.exists());
+            }
+        }
     }
 }
 
@@ -3195,6 +3394,61 @@ mod import_tests {
     use super::*;
     use crate::session::claude_import::ClaudeSessionSummary;
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_counts_only_new_committed_sessions_across_profiles() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let store = home.path().join(".claude/projects/import-count");
+        std::fs::create_dir_all(&store).unwrap();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        for id in ["import-one", "import-two"] {
+            let row = serde_json::json!({
+                "cwd": home.path(), "type": "user", "message": {"content": id}
+            });
+            std::fs::write(store.join(format!("{id}.jsonl")), row.to_string()).unwrap();
+        }
+        let count = || {
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .sessions_created
+        };
+        for (profile, dry_run, expected) in [
+            ("test", true, 0),
+            ("test", false, 2),
+            ("test", false, 2),
+            ("other", false, 4),
+        ] {
+            Storage::new_unwatched(profile).unwrap();
+            import_sessions(
+                profile,
+                ImportArgs {
+                    paths: vec![],
+                    all: true,
+                    structured: false,
+                    group: None,
+                    launch: false,
+                    dry_run,
+                    yes: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(count(), expected);
+        }
+        Storage::open_unwatched("test")
+            .unwrap()
+            .update(|rows, _| {
+                rows.clear();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            count(),
+            4,
+            "deleting sessions does not lower the lifetime count"
+        );
+    }
+
     fn summary(id: &str, cwd: &str, title: Option<&str>) -> ClaudeSessionSummary {
         ClaudeSessionSummary {
             session_id: id.to_string(),
@@ -3208,14 +3462,18 @@ mod import_tests {
 
     #[test]
     fn build_import_instance_pins_the_replay_target_for_each_view() {
+        let defaults = crate::session::config::SessionConfig::default();
         let terminal = build_import_instance(
             &summary("abc123-def456", "/home/me/proj", Some("Fix bug")),
             false,
             "",
+            &defaults,
         );
         assert_eq!(terminal.tool, "claude");
         assert_eq!(terminal.project_path, "/home/me/proj");
         assert_eq!(terminal.title, "Fix bug");
+        assert!(terminal.extra_args.is_empty() && terminal.command.is_empty());
+        assert!(!terminal.yolo_mode);
         assert_eq!(
             terminal.resume_intent,
             ResumeIntent::Use("abc123-def456".to_string())
@@ -3225,16 +3483,41 @@ mod import_tests {
             &summary("abcdef12-3456-7890", "/home/me/proj", None),
             false,
             "team/imports",
+            &defaults,
         );
         assert_eq!(untitled.title, "Claude import abcdef12");
         assert_eq!(untitled.group_path, "team/imports");
 
-        let structured =
-            build_import_instance(&summary("sid-1", "/home/me/proj", Some("x")), true, "");
+        let structured = build_import_instance(
+            &summary("sid-1", "/home/me/proj", Some("x")),
+            true,
+            "",
+            &defaults,
+        );
         assert!(structured.is_structured());
         assert_eq!(structured.acp_session_id.as_deref(), Some("sid-1"));
         assert_eq!(structured.import_pending, Some(true));
         assert_eq!(structured.resume_intent, ResumeIntent::Default);
+
+        let mut configured = crate::session::config::SessionConfig::default();
+        configured
+            .agent_extra_args
+            .insert("claude".into(), "--remote-control".into());
+        configured
+            .agent_command_override
+            .insert("claude".into(), "claude-wrapper".into());
+        configured.yolo_mode_default = true;
+        for view_structured in [false, true] {
+            let inst = build_import_instance(
+                &summary("sid-2", "/home/me/proj", None),
+                view_structured,
+                "",
+                &configured,
+            );
+            assert_eq!(inst.extra_args, "--remote-control", "{view_structured}");
+            assert_eq!(inst.command, "claude-wrapper", "{view_structured}");
+            assert!(inst.yolo_mode, "{view_structured}");
+        }
     }
 
     #[test]

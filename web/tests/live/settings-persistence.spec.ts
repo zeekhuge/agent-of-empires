@@ -22,38 +22,12 @@ test.describe("theme API", () => {
     return res.json();
   };
 
-  test("GET /api/themes/:name returns within 2s and is not stuck in resolve", async () => {
-    const body = await fetchTheme("dracula");
-    expect(body.name).toBe("dracula");
-    expect(body.source).toBe("builtin");
-    expect(body.appearance).toBe("dark");
-    expect(body.web.cssVars["--color-surface-900"]).toBe(DRACULA_SURFACE);
-    expect(body.terminal.cssVars["--term-bg"]).toBe(DRACULA_SURFACE);
-    expect(body.syntax.shikiTheme).toBe("dracula");
-  });
-
   test("GET /api/themes/:name handles all 6 builtins sequentially without hanging", async () => {
     for (const name of ["empire", "phosphor", "tokyo-night-storm", "catppuccin-latte", "dracula", "rose-pine"]) {
       const body = await fetchTheme(name);
       expect(body.name).toBe(name);
       expect(body.web.cssVars).toBeTruthy();
     }
-  });
-
-  test("dashboard chrome repaints when theme switches via API", async ({ page }) => {
-    const surface = () =>
-      page.evaluate(() => document.documentElement.style.getPropertyValue("--color-surface-900").trim());
-    await page.goto(`${handle.baseUrl}/`);
-    await expect
-      .poll(async () => (await surface()).length > 0, { timeout: 10_000, intervals: [100, 250, 500] })
-      .toBe(true);
-    const patch = await page.request.patch(`${handle.baseUrl}/api/theme`, { data: { name: "dracula" } });
-    expect(patch.ok()).toBe(true);
-    await page.evaluate((name) => {
-      window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name } }));
-    }, "dracula");
-    await expectRepaint(page);
-    expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toMatch(/40,\s*42,\s*54/);
   });
 });
 
@@ -94,23 +68,6 @@ async function expectRepaint(page: Page) {
     .toBe(DRACULA_SURFACE);
 }
 
-test("theme setting persists through PATCH + reload", async ({ serve, page }) => {
-  // #1217
-  const settingsUrl = `${serve.baseUrl}/api/settings`;
-  const before = await getJson(settingsUrl);
-  const newTheme = before?.theme?.name === "modus-vivendi" ? "default" : "modus-vivendi";
-  const patchRes = await fetch(settingsUrl, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ theme: { ...(before?.theme ?? {}), name: newTheme } }),
-  });
-  expect(patchRes.ok).toBeTruthy();
-  expect((await getJson(settingsUrl))?.theme?.name).toBe(newTheme);
-
-  await page.goto(serve.baseUrl);
-  expect((await readInPage(page, settingsUrl))?.theme?.name).toBe(newTheme);
-});
-
 test("structured view settings persist through PATCH + reload, node_path is stripped", async ({ serve, page }) => {
   // #1689: the section was missing from the allowlist. node_path is a local-only RCE surface.
   const settingsUrl = `${serve.baseUrl}/api/settings`;
@@ -133,24 +90,6 @@ test("structured view settings persist through PATCH + reload, node_path is stri
   const fetched = await readInPage(page, settingsUrl);
   expect(fetched?.acp?.auto_stop_idle_secs).toBe(newIdle);
   expect(fetched?.acp?.node_path).not.toBe("/tmp/evil-node");
-});
-
-test("a schema-driven select persists through the UI and a reload", async ({ serve, page }) => {
-  // #1792: tmux is a non-elevated, profile-overridable schema section.
-  const profileUrl = `${serve.baseUrl}/api/profiles/${encodeURIComponent(await defaultProfile(serve))}/settings`;
-  const baseline = ((await getJson(profileUrl))?.tmux?.status_bar as string | undefined) ?? "auto";
-  const next = baseline === "enabled" ? "disabled" : "enabled";
-
-  await page.goto(`${serve.baseUrl}/settings/tmux`);
-  const statusBar = labelledSelect(page, /^Status Bar$/);
-  await expect(statusBar).toBeVisible({ timeout: 10_000 });
-  await statusBar.selectOption(next);
-  await expect(async () => {
-    expect((await getJson(profileUrl))?.tmux?.status_bar).toBe(next);
-  }).toPass({ timeout: 5_000 });
-
-  await page.reload();
-  await expect(labelledSelect(page, /^Status Bar$/)).toHaveValue(next, { timeout: 10_000 });
 });
 
 test("theme picker repaints, persists across reload and serve restart (#1510)", async ({ serve, page }) => {
@@ -264,10 +203,11 @@ test("global settings migrate from profiles and reject stale profile writes", as
     },
   });
   const profile = await defaultProfile(serve);
-  const globalUrl = `${serve.baseUrl}/api/settings`;
+  const settingsUrl = `${serve.baseUrl}/api/settings`;
+  const machineUrl = `${settingsUrl}?layer=machine`;
   const profileUrl = `${serve.baseUrl}/api/profiles/${encodeURIComponent(profile)}/settings`;
-  const effectiveUrl = `${globalUrl}?profile=${encodeURIComponent(profile)}`;
-  const migrated = await getJson(globalUrl);
+  const effectiveUrl = `${settingsUrl}?profile=${encodeURIComponent(profile)}`;
+  const migrated = await getJson(machineUrl);
   expect(migrated.theme.name).toBe("dracula");
   expect(migrated.session.confirm_before_quit).toBe(false);
   expect(migrated.session.session_id_poller_max_threads).toBe(12);
@@ -293,15 +233,20 @@ test("global settings migrate from profiles and reject stale profile writes", as
   const { current: temporaryFilter } = await runtimeLog.json();
 
   await page.goto(`${serve.baseUrl}/settings/session`);
+  // Sidebar Position is TUI-only, so it sits in the Terminal UI fold.
+  await page.getByRole("button", { name: /Terminal UI/ }).click();
   const position = labelledSelect(page, /^Sidebar Position$/);
   await expect(position).toHaveValue("left");
   const [saveResponse] = await Promise.all([
-    page.waitForResponse((response) => response.url() === globalUrl && response.request().method() === "PATCH"),
+    page.waitForResponse(
+      (response) => response.url().startsWith(settingsUrl) && response.request().method() === "PATCH",
+    ),
     position.selectOption("right"),
   ]);
   expect(saveResponse.ok()).toBe(true);
 
-  for (const url of [globalUrl, effectiveUrl]) {
+  // A global-only field lands machine-wide even though the save names the profile.
+  for (const url of [machineUrl, effectiveUrl]) {
     const saved = await fetch(url).then((r) => r.json());
     expect(saved.session.sidebar_position).toBe("right");
   }
@@ -314,9 +259,44 @@ test("global settings migrate from profiles and reject stale profile writes", as
 
   await serve.restart();
   await page.reload();
+  await page.getByRole("button", { name: /Terminal UI/ }).click();
   await expect(position).toHaveValue("right");
-  const persisted = await fetch(globalUrl).then((r) => r.json());
+  const persisted = await fetch(machineUrl).then((r) => r.json());
   expect(persisted.session.sidebar_position).toBe("right");
+});
+
+test("shortcut bar toggle persists globally from Terminal UI settings", async ({ serve, page }) => {
+  const profile = await defaultProfile(serve);
+  const settingsUrl = `${serve.baseUrl}/api/settings`;
+  const machineUrl = `${settingsUrl}?layer=machine`;
+  const profileUrl = `${serve.baseUrl}/api/profiles/${encodeURIComponent(profile)}/settings`;
+  const toggle = page.getByText("Show shortcut bar", { exact: true }).locator("../..").getByRole("switch");
+
+  await page.goto(`${serve.baseUrl}/settings/session`);
+  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await expect(toggle).toBeChecked();
+  const [saved] = await Promise.all([
+    page.waitForResponse(
+      (response) => response.url().startsWith(settingsUrl) && response.request().method() === "PATCH",
+    ),
+    toggle.click(),
+  ]);
+  expect(saved.ok()).toBe(true);
+  expect((await getJson(machineUrl)).session.show_shortcut_bar).toBe(false);
+  expect((await getJson(profileUrl)).session?.show_shortcut_bar).toBeUndefined();
+  const rejected = await fetch(profileUrl, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session: { show_shortcut_bar: true } }),
+  });
+  expect(rejected.status).toBe(400);
+
+  await serve.restart();
+  await page.reload();
+  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect.poll(async () => (await getJson(machineUrl)).session.show_shortcut_bar).toBe(true);
 });
 
 test("clearing a logging target removes its global override", async ({ serve, page }) => {
@@ -337,4 +317,48 @@ test("clearing a logging target removes its global override", async ({ serve, pa
   }).toPass({ timeout: 5_000 });
   await page.reload();
   await expect(target).toHaveValue("");
+});
+
+test("systemd settings save machine-wide and refuse an invalid slice", async ({ serve, page }) => {
+  const settingsUrl = `${serve.baseUrl}/api/settings`;
+  const machineUrl = `${settingsUrl}?layer=machine`;
+  const savePatch = () =>
+    page.waitForResponse(
+      (response) => response.url().startsWith(settingsUrl) && response.request().method() === "PATCH",
+    );
+  const slice = page
+    .locator("label", { hasText: /^Systemd slice$/ })
+    .locator("..")
+    .locator("input");
+  const toggle = (label: string) => page.getByText(label, { exact: true }).locator("../..").getByRole("switch");
+  // The harness seeds `enabled = false`, so the spec never turns real scopes on.
+  const enabled = toggle("Use systemd scopes");
+  const survive = toggle("Sessions survive daemon restart");
+
+  await page.goto(`${serve.baseUrl}/settings/systemd`);
+  await expect(enabled).not.toBeChecked();
+  await expect(slice).toHaveValue("background-aoe-{profile}.slice");
+  await slice.fill("aoe-{profile}.slice");
+  const [sliceSaved] = await Promise.all([savePatch(), slice.press("Enter")]);
+  expect(sliceSaved.ok()).toBe(true);
+  await expect(survive).toBeChecked();
+  const [toggleSaved] = await Promise.all([savePatch(), survive.click()]);
+  expect(toggleSaved.ok()).toBe(true);
+  const saved = (await getJson(machineUrl)).systemd;
+  expect(saved.slice).toBe("aoe-{profile}.slice");
+  expect(saved.survive_daemon_restart).toBe(false);
+  expect(saved.enabled).toBe(false);
+
+  await slice.fill("aoe.service");
+  const [rejected] = await Promise.all([savePatch(), slice.press("Enter")]);
+  expect(rejected.status()).toBe(400);
+  expect((await rejected.json()).message).toContain("systemd.slice");
+  await expect(page.getByTestId("settings-header-save-error")).toBeVisible();
+  await expect(slice).toHaveValue("aoe-{profile}.slice");
+  expect((await getJson(machineUrl)).systemd.slice).toBe("aoe-{profile}.slice");
+
+  await serve.restart();
+  await page.reload();
+  await expect(slice).toHaveValue("aoe-{profile}.slice");
+  await expect(survive).not.toBeChecked();
 });

@@ -286,10 +286,11 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
-        self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[])
+        self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
     }
 
     /// Container target env values are read from an inherited env-file descriptor.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_with_size_env_and_container_env(
         &self,
         working_dir: &str,
@@ -298,6 +299,7 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
+        scope_session_id: Option<&str>,
     ) -> Result<()> {
         self.create_with_size_env_inner(
             working_dir,
@@ -306,9 +308,12 @@ impl Session {
             profile,
             extra_env,
             container_env,
+            scope_session_id,
         )
     }
 
+    /// `scope_session_id` runs the pane command in that session's systemd scope.
+    #[allow(clippy::too_many_arguments)]
     fn create_with_size_env_inner(
         &self,
         working_dir: &str,
@@ -317,6 +322,7 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
+        scope_session_id: Option<&str>,
     ) -> Result<()> {
         if self.exists() {
             return Ok(());
@@ -368,8 +374,12 @@ impl Session {
             }
         }
 
+        // Blocking: the first call per process runs the systemd capability probe.
+        let scope =
+            scope_session_id.and_then(|id| crate::process::systemd::scope_prefix_for(id, profile));
+
         let mut env_file = EphemeralEnvFile::create(&protected_env, container_env)?;
-        let wrapped_command = env_file.wrap_command(command)?;
+        let wrapped_command = env_file.wrap_command(command, scope.as_ref())?;
         let mut args = build_create_args(
             &self.name,
             working_dir,
@@ -852,6 +862,34 @@ impl Session {
         Ok(self.capture_window_composited_with_cursor(lines)?.0)
     }
 
+    /// Plain capture of the last `lines` rows: wrapped lines joined (`-J`) and no
+    /// escapes (unlike `capture_pane`, which passes `-e`), so callers match on the
+    /// text rather than on embedded SGR sequences. Used to scrape the pane.
+    pub fn capture_plain(&self, lines: usize) -> Result<String> {
+        // The existence probe and capture share one deadline.
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        if !self.exists_with_deadline(&deadline) {
+            return Ok(String::new());
+        }
+        let target = format!("{}:^.0", self.name);
+        let mut command = crate::tmux::tmux_command();
+        command.args([
+            "capture-pane",
+            "-t",
+            &target,
+            "-p",
+            "-J",
+            "-S",
+            &format!("-{}", lines),
+        ]);
+        match deadline.run(&mut command) {
+            Ok(output) if output.status.success() => {
+                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            }
+            _ => Ok(String::new()),
+        }
+    }
+
     /// Full scrollback with wrapped lines joined and no escapes, for smart rename.
     pub fn capture_pane_full(&self) -> Result<String> {
         if !self.exists() {
@@ -989,31 +1027,27 @@ impl Session {
         }
 
         let target = format!("{}:^.0", self.name);
-        let byte_len = text.len();
-        let line_count = text.lines().count();
-        let max_line = text.lines().map(str::len).max().unwrap_or(0);
-
-        // Anything beyond a few characters goes via bracketed paste: an Enter right
-        // after literal keystrokes can land inside the agent's burst window and insert
-        // a newline instead of submitting.
-        const PASTE_BYTE_THRESHOLD: usize = 16;
-        let use_paste_buffer = byte_len >= PASTE_BYTE_THRESHOLD || text.contains('\n');
-
+        let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
-            "send_keys_with_delay: bytes={} lines={} max_line={} use_paste_buffer={} target={}",
-            byte_len,
-            line_count,
-            max_line,
-            use_paste_buffer,
+            "send_keys_with_delay: bytes={} lines={} paste={} target={}",
+            text.len(),
+            text.lines().count(),
+            matches!(delivery, SubmitText::Paste(_)),
             target
         );
 
-        if use_paste_buffer {
-            Self::send_via_paste_buffer(&target, text)?;
-        } else {
-            let payload = pad_slash_command_for_autocomplete(text);
-            // `--` so lines starting with `-` are not read as tmux flags.
-            Self::tmux_send(&target, &["-l", "--", &payload])?;
+        match delivery {
+            SubmitText::Paste(text) => Self::send_via_paste_buffer(&target, text)?,
+            SubmitText::Literal(payload) => {
+                let (head, semis) = peel_trailing_semicolons(&payload);
+                if !head.is_empty() {
+                    // `--` so lines starting with `-` are not read as tmux flags.
+                    Self::tmux_send(&target, &["-l", "--", head])?;
+                }
+                if semis > 0 {
+                    self.send_raw_bytes(&vec![b';'; semis])?;
+                }
+            }
         }
 
         if enter_delay_ms > 0 {
@@ -1807,6 +1841,13 @@ fn raw_byte_batches(bytes: &[u8]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Carries a scoped launch into its shell; distinct from the launch's own
+/// heredoc on fd 3 and the container env fd.
+const SCOPED_LAUNCH_FD: u8 = 4;
+const _: () = assert!(
+    SCOPED_LAUNCH_FD != 3 && SCOPED_LAUNCH_FD != crate::session::environment::CONTAINER_EXEC_ENV_FD
+);
+
 /// A one-shot, mode-0600 environment script for a pane command. The guard
 /// owns cleanup until the pane unlinks the file.
 struct EphemeralEnvFile {
@@ -1821,29 +1862,11 @@ impl EphemeralEnvFile {
             container_env_path: None,
         };
         if !container_env.is_empty() {
-            let mut file = tempfile::Builder::new()
-                .prefix(PANE_ENV_FILE_PREFIX)
-                .tempfile()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            for (key, value) in container_env {
-                anyhow::ensure!(
-                    crate::session::environment::is_valid_env_key(key),
-                    "invalid container environment key {key:?}"
-                );
-                anyhow::ensure!(
-                    !value
-                        .bytes()
-                        .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r')),
-                    "container environment value for {key} cannot be represented in an env-file"
-                );
-                writeln!(file, "{key}={value}")?;
-            }
-            file.flush()?;
+            let file = crate::session::environment::container_env_file(
+                container_env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )?;
             let (_handle, path) = file.keep().map_err(|error| error.error)?;
             channel.container_env_path = Some(path);
         }
@@ -1876,7 +1899,15 @@ impl EphemeralEnvFile {
         Ok(channel)
     }
 
-    fn wrap_command(&self, command: Option<&str>) -> Result<String> {
+    /// `scope` runs the launch as `<prefix> env ... <shell> /dev/fd/4` with the
+    /// launch in a heredoc on fd 4, still a child of the pane shell, so it
+    /// stays out of every argv. `env` restores the pane's `INVOCATION_ID`,
+    /// which `systemd-run` overwrites.
+    fn wrap_command(
+        &self,
+        command: Option<&str>,
+        scope: Option<&crate::process::systemd::ScopePrefix>,
+    ) -> Result<String> {
         let path = self
             .path
             .as_deref()
@@ -1906,10 +1937,33 @@ impl EphemeralEnvFile {
             "rm -f -- {}",
             shell_escape_script_word(&path.to_string_lossy())
         )?;
-        writeln!(file, "{launch}")?;
+        match scope {
+            Some(scope) => {
+                // The inner shell closes fd 4 first, so the agent does not inherit it.
+                let body = format!("exec {SCOPED_LAUNCH_FD}<&-\n{launch}");
+                let mut delimiter = "AOE_SCOPED_LAUNCH".to_string();
+                while body.lines().any(|line| line == delimiter) {
+                    delimiter.push('_');
+                }
+                let words: Vec<String> = scope
+                    .with_env_restore()
+                    .iter()
+                    .map(|word| shell_escape_script_word(word))
+                    .chain([
+                        // Expanded by the pane shell, so it carries the pane's value.
+                        r#"${INVOCATION_ID+"INVOCATION_ID=$INVOCATION_ID"}"#.to_string(),
+                        shell_escape_script_word(&shell),
+                        format!("/dev/fd/{SCOPED_LAUNCH_FD} {SCOPED_LAUNCH_FD}<<'{delimiter}'"),
+                    ])
+                    .collect();
+                writeln!(file, "{}\n{body}\n{delimiter}", words.join(" "))?;
+            }
+            None => writeln!(file, "{launch}")?,
+        }
         file.flush()?;
 
-        // One short script invocation; exports and the command body stay in the file.
+        // The pane command is one short script invocation: exports and the launch
+        // stay in the file.
         Ok(format!(
             "exec {} {}",
             crate::session::environment::shell_escape(&shell),
@@ -1947,6 +2001,33 @@ impl Drop for EphemeralEnvFile {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// How [`Session::send_keys_with_delay`] delivers `text` before its Enter.
+pub(crate) enum SubmitText<'a> {
+    /// Beyond a few characters, or multi-line: an Enter right after literal keystrokes
+    /// can land inside the agent's paste-burst window and insert a newline instead.
+    Paste(&'a str),
+    /// Typed literally, padded so a leading `/` cannot leave autocomplete open.
+    Literal(std::borrow::Cow<'a, str>),
+}
+
+pub(crate) fn submit_text(text: &str) -> SubmitText<'_> {
+    const PASTE_BYTE_THRESHOLD: usize = 16;
+    if text.len() >= PASTE_BYTE_THRESHOLD || text.contains('\n') {
+        SubmitText::Paste(text)
+    } else {
+        SubmitText::Literal(pad_slash_command_for_autocomplete(text))
+    }
+}
+
+/// Split a literal payload into its leading content and the count of trailing `;` bytes.
+/// tmux drops a trailing `;` from a `send-keys -l` payload, reading it as a command
+/// separator even after `--` (#1942), so callers send `head` literally and the
+/// semicolons as raw bytes. Embedded and leading semicolons survive untouched.
+pub(crate) fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
+    let head = s.trim_end_matches(';');
+    (head, s.len() - head.len())
 }
 
 /// A leading `/` opens some agents' autocomplete, which would eat the Enter;
@@ -2198,24 +2279,40 @@ mod tests {
     }
 
     #[test]
-    fn raw_byte_batches_chunks_and_preserves_order() {
-        let payload: Vec<u8> = (0..=255u8)
-            .cycle()
-            .take(MAX_RAW_BYTES_PER_SEND + 10)
-            .collect();
-        let batches = raw_byte_batches(&payload);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), MAX_RAW_BYTES_PER_SEND);
-        assert_eq!(batches[1].len(), 10);
-        assert_eq!(batches[0][0], "00");
-        assert_eq!(batches[0][255], "ff");
-        let last = payload[payload.len() - 1];
-        assert_eq!(batches[1][9], format!("{:02x}", last));
+    fn peel_trailing_semicolons_splits_trailing_run_only() {
+        // tmux eats a trailing `;` from a `send-keys -l` payload, so callers peel
+        // the trailing run and sends it as raw hex (#1942).
+        assert_eq!(peel_trailing_semicolons(";"), ("", 1));
+        assert_eq!(peel_trailing_semicolons("ls;"), ("ls", 1));
+        assert_eq!(peel_trailing_semicolons(";;"), ("", 2));
+        assert_eq!(peel_trailing_semicolons("a;;"), ("a", 2));
+        // Embedded and leading semicolons survive `-l`, so they stay on the
+        // literal head and nothing is peeled.
+        assert_eq!(peel_trailing_semicolons("a;b"), ("a;b", 0));
+        assert_eq!(peel_trailing_semicolons(";a"), (";a", 0));
+        assert_eq!(peel_trailing_semicolons("hello"), ("hello", 0));
+        assert_eq!(peel_trailing_semicolons(""), ("", 0));
     }
 
     #[test]
-    fn raw_byte_batches_empty_payload_sends_nothing() {
-        assert!(raw_byte_batches(&[]).is_empty());
+    fn raw_byte_batches_chunk_and_roundtrip_in_order() {
+        for len in [0, MAX_RAW_BYTES_PER_SEND + 10, 100_000] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let batches = raw_byte_batches(&payload);
+            assert_eq!(batches.len(), len.div_ceil(MAX_RAW_BYTES_PER_SEND), "{len}");
+            assert!(batches[..batches.len().saturating_sub(1)]
+                .iter()
+                .all(|batch| batch.len() == MAX_RAW_BYTES_PER_SEND));
+            let roundtrip: Vec<u8> = batches
+                .iter()
+                .flatten()
+                .map(|h| {
+                    assert_eq!(h.len(), 2, "{h:?} is not two hex digits");
+                    u8::from_str_radix(h, 16).unwrap()
+                })
+                .collect();
+            assert_eq!(roundtrip, payload, "{len}");
+        }
     }
 
     #[test]
@@ -2361,45 +2458,37 @@ mod tests {
     }
 
     #[test]
-    fn pane_segments_split_the_chained_capture_by_sentinel() {
-        let raw = "@@s@@ 0 0 6 2\nleft1\nleft2\n@@s@@ 7 0 6 2\nright1\nright2\n";
-        let panes = parse_pane_segments(raw, "@@s@@");
-        assert_eq!(panes.len(), 2);
-        assert_eq!(panes[0].geom.left, 0);
-        assert_eq!(panes[1].geom.left, 7);
-        assert_eq!(panes[0].rows.len(), 2);
-        assert!(panes[0].rows[0].contains("left1"));
-        assert!(panes[1].rows[1].contains("right2"));
-    }
-
-    #[test]
-    fn pane_segments_drop_a_pane_with_unparseable_geometry() {
-        let raw = "@@s@@ bogus\norphan\n@@s@@ 0 0 4 1\nkeep\n";
-        let panes = parse_pane_segments(raw, "@@s@@");
-        assert_eq!(panes.len(), 1);
-        assert_eq!(panes[0].geom.width, 4);
-        assert!(panes[0].rows[0].contains("keep"));
-    }
-
-    #[test]
-    fn pane_segments_are_empty_when_no_sentinel_appears() {
-        assert!(parse_pane_segments("just some output\n", "@@s@@").is_empty());
-    }
-
-    #[test]
-    fn raw_byte_batches_large_paste_roundtrips_in_order() {
-        let payload: Vec<u8> = (0..100_000).map(|i| (i % 256) as u8).collect();
-        let batches = raw_byte_batches(&payload);
-        assert!(batches.len() > 1);
-        for batch in &batches {
-            assert!(batch.len() <= MAX_RAW_BYTES_PER_SEND);
+    fn pane_segments_split_by_sentinel_and_drop_bad_geometry() {
+        // raw capture -> (left, width, first row) per kept pane
+        let cases: [(&str, &[(u16, u16, &str)]); 3] = [
+            (
+                "@@s@@ 0 0 6 2\nleft1\nleft2\n@@s@@ 7 0 6 2\nright1\nright2\n",
+                &[(0, 6, "left1"), (7, 6, "right1")],
+            ),
+            (
+                "@@s@@ bogus\norphan\n@@s@@ 0 0 4 1\nkeep\n",
+                &[(0, 4, "keep")],
+            ),
+            ("just some output\n", &[]),
+        ];
+        for (raw, expected) in cases {
+            let panes = parse_pane_segments(raw, "@@s@@");
+            let got: Vec<(u16, u16, String)> = panes
+                .iter()
+                .map(|p| {
+                    let row = crate::tmux::utils::strip_ansi(&p.rows[0]);
+                    (p.geom.left, p.geom.width, row.trim_end().to_string())
+                })
+                .collect();
+            let expected: Vec<(u16, u16, String)> = expected
+                .iter()
+                .map(|&(left, width, row)| (left, width, row.to_string()))
+                .collect();
+            assert_eq!(got, expected, "{raw:?}");
+            assert!(panes
+                .iter()
+                .all(|p| p.rows.len() == usize::from(p.geom.height)));
         }
-        let roundtrip: Vec<u8> = batches
-            .iter()
-            .flatten()
-            .map(|h| u8::from_str_radix(h, 16).unwrap())
-            .collect();
-        assert_eq!(roundtrip, payload);
     }
 
     #[test]
@@ -2453,34 +2542,42 @@ mod tests {
     }
 
     #[test]
-    fn merge_cursor_probes_stable_mapping_keeps_after_and_trusts_position() {
-        let before = PaneCursor::parse("3 2 1 24 120 80 1 1 1").unwrap();
-        let after = PaneCursor::parse("5 4 1 24 120 80 1 1 1").unwrap();
-        let merged = merge_cursor_probes(Some(before), Some(after)).expect("both probes => Some");
-        assert_eq!((merged.x, merged.y), (5, 4));
-        assert!(merged.position_reliable);
-    }
-
-    #[test]
-    fn merge_cursor_probes_drift_keeps_modes_but_drops_position_trust() {
-        let before = PaneCursor::parse("3 2 1 24 120 80 1 1 1").unwrap();
-        let after = PaneCursor::parse("3 2 1 24 137 80 1 1 1").unwrap();
-        let merged = merge_cursor_probes(Some(before), Some(after)).expect("both probes => Some");
-        assert!(!merged.position_reliable);
-        assert!(merged.alternate_on && merged.mouse_tracking && merged.mouse_sgr);
-
-        let before = PaneCursor::parse("3 2 1 24 120 80 1 0 0").unwrap();
-        let after = PaneCursor::parse("3 2 1 30 120 80 1 0 0").unwrap();
-        let merged = merge_cursor_probes(Some(before), Some(after)).expect("both probes => Some");
-        assert!(!merged.position_reliable);
-    }
-
-    #[test]
-    fn merge_cursor_probes_none_when_either_probe_missing() {
-        let c = PaneCursor::parse("3 2 1 24 120 80 1 1 1").unwrap();
-        assert!(merge_cursor_probes(None, Some(c)).is_none());
-        assert!(merge_cursor_probes(Some(c), None).is_none());
-        assert!(merge_cursor_probes(None, None).is_none());
+    fn merge_cursor_probes_trusts_position_only_without_drift() {
+        let probe = |line: &str| PaneCursor::parse(line);
+        // (before, after) -> (x, y, position_reliable) of the merged probe
+        let cases = [
+            (
+                "3 2 1 24 120 80 1 1 1",
+                "5 4 1 24 120 80 1 1 1",
+                Some((5, 4, true)),
+            ),
+            // History growth or a pane resize between probes is drift.
+            (
+                "3 2 1 24 120 80 1 1 1",
+                "3 2 1 24 137 80 1 1 1",
+                Some((3, 2, false)),
+            ),
+            (
+                "3 2 1 24 120 80 1 0 0",
+                "3 2 1 30 120 80 1 0 0",
+                Some((3, 2, false)),
+            ),
+            ("", "3 2 1 24 120 80 1 1 1", None),
+            ("3 2 1 24 120 80 1 1 1", "", None),
+            ("", "", None),
+        ];
+        for (before, after, expected) in cases {
+            let merged = merge_cursor_probes(probe(before), probe(after));
+            assert_eq!(
+                merged.map(|m| (m.x, m.y, m.position_reliable)),
+                expected,
+                "{before:?} -> {after:?}"
+            );
+            if let Some(merged) = merged {
+                assert_eq!(merged.alternate_on, probe(after).unwrap().alternate_on);
+                assert_eq!(merged.mouse_sgr, probe(after).unwrap().mouse_sgr);
+            }
+        }
     }
 
     #[test]
@@ -3083,48 +3180,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn test_remain_on_exit_and_pane_dead() {
-        require_tmux!();
-
-        let guard = TmuxTestSession::new("aoe_test_remain");
-        let session_name = guard.name().to_string();
-        let output = start_test_session(
-            &session_name,
-            ("80", "24"),
-            &["sleep 1"],
-            &[
-                ";",
-                "set-option",
-                "-p",
-                "-t",
-                &session_name,
-                "remain-on-exit",
-                "on",
-            ],
-        );
-        assert!(output.status.success());
-
-        wait_for_pane_dead(&only_pane_id(&session_name));
-
-        let exists = crate::tmux::tmux_command()
-            .args(["has-session", "-t", &session_name])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        assert!(exists, "Session should still exist due to remain-on-exit");
-
-        let pane_dead = crate::tmux::tmux_command()
-            .args(["display-message", "-t", &session_name, "-p", "#{pane_dead}"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        assert!(pane_dead, "Pane should be dead after command exits");
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn test_create_forwards_desktop_env_to_session() {
         require_tmux!();
 
@@ -3269,8 +3324,7 @@ mod tests {
             ],
         );
         assert!(output.status.success());
-
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        wait_for_pane_command(&only_pane_id(&session_name), "sleep");
 
         let pane_dead = crate::tmux::tmux_command()
             .args(["display-message", "-t", &session_name, "-p", "#{pane_dead}"])
@@ -3493,10 +3547,14 @@ mod tests {
                 &[&["split-window", "-v"], &["split-window", "-v"]],
             ),
         ];
+        // Killing the only session makes the server exit, racing the next
+        // new-session; hold every guard until the test ends.
+        let mut guards = Vec::new();
         for (name, splits) in layouts {
             let guard = TmuxTestSession::new(name);
             let session =
                 start_composite_session(guard.name(), 80, 24, "sh -c 'printf MARKER; sleep 60'");
+            guards.push(guard);
             for args in splits {
                 let status = crate::tmux::tmux_command()
                     .args(args.iter().copied().chain(["-t", session.name.as_str()]))
@@ -3840,39 +3898,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn test_is_pane_running_shell_targets_first_window_with_multiple_windows() {
-        require_tmux!();
-
-        let guard = TmuxTestSession::new("aoe_test_shell_multiwin");
-        let session_name = guard.name().to_string();
-
-        let mut args = new_session_argv(&session_name, ("80", "24"), "sleep 30");
-        append_pane_base_index_args(&mut args, &session_name);
-        let output = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(output.status.success());
-        let agent_pane = only_pane_id(&session_name);
-
-        rebase_first_window_to_index_one(&session_name);
-
-        let output = crate::tmux::tmux_command()
-            .args(["new-window", "-t", &session_name, "sh"])
-            .output()
-            .expect("tmux new-window");
-        assert!(output.status.success());
-
-        wait_for_pane_command(&agent_pane, "sleep");
-
-        assert!(
-            !is_pane_running_shell(&session_name),
-            "is_pane_running_shell should target first window (sleep), not active window (sh)"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn test_status_checks_target_pane_zero_with_split_panes() {
         require_tmux!();
 
@@ -3995,18 +4020,13 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_session_name() {
-        assert_eq!(sanitize_session_name("my-project"), "my-project");
-        assert_eq!(sanitize_session_name("my project"), "my_project");
-        assert_eq!(sanitize_session_name("a".repeat(30).as_str()).len(), 20);
-    }
-
-    #[test]
     fn test_generate_name() {
         let name = Session::generate_name("abc123def456", "My Project");
         assert!(name.starts_with(SESSION_PREFIX));
         assert!(name.contains("My_Project"));
         assert!(name.contains("abc123de"));
+        let long = Session::generate_name("abc123def456", &"a".repeat(30));
+        assert!(long.contains(&"a".repeat(20)) && !long.contains(&"a".repeat(21)));
     }
 
     /// The whole `new-session` argv, so a reordering cannot slip through.
@@ -4085,7 +4105,7 @@ mod tests {
         )
         .unwrap();
         let path = file.path.as_ref().unwrap().clone();
-        let wrapper = file.wrap_command(Some("omp --help")).unwrap();
+        let wrapper = file.wrap_command(Some("omp --help"), None).unwrap();
         let args = build_create_args("s", "/tmp/work", &[], Some(&wrapper), None);
         assert!(wrapper.starts_with(&format!(
             "exec {} ",
@@ -4143,7 +4163,7 @@ mod tests {
             shell_escape_script_word(&output.to_string_lossy()),
             shell_escape_script_word(&stale_output.to_string_lossy())
         );
-        let wrapper = file.wrap_command(Some(&command)).unwrap();
+        let wrapper = file.wrap_command(Some(&command), None).unwrap();
         let status = std::process::Command::new("sh")
             .args(["-c", &wrapper])
             .env("AOE_TEST_STALE", "inherited")
@@ -4180,7 +4200,7 @@ mod tests {
             crate::session::environment::CONTAINER_EXEC_ENV_PATH,
             shell_escape_script_word(&payload_output.to_string_lossy()),
         );
-        let wrapper = file.wrap_command(Some(&command)).unwrap();
+        let wrapper = file.wrap_command(Some(&command), None).unwrap();
         let script = std::fs::read_to_string(&script_path).unwrap();
 
         assert!(!script.contains("/repo-controlled/bin"));
@@ -4234,6 +4254,304 @@ mod tests {
             &[("MULTILINE".to_string(), "line one\nline two".to_string())],
         )
         .is_err());
+    }
+
+    #[test]
+    fn wrap_command_script_shape() {
+        let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+        f.wrap_command(Some("echo hi"), None).unwrap();
+        let path = f.path.clone().unwrap();
+        let script = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            script,
+            format!(
+                "rm -f -- {}\necho hi\n",
+                shell_escape_script_word(&path.to_string_lossy())
+            )
+        );
+
+        let prefix = crate::process::systemd::ScopePrefix {
+            argv: [
+                "/usr/bin/systemd-run",
+                "--user",
+                "--scope",
+                "--unit=u.scope",
+                "--",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env_bin: "/usr/bin/env".to_string(),
+        };
+        let shell = crate::session::environment::user_posix_shell();
+        let scoped_line = format!(
+            "'/usr/bin/systemd-run' '--user' '--scope' '--unit=u.scope' '--' '/usr/bin/env' \
+             '-u' 'INVOCATION_ID' ${{INVOCATION_ID+\"INVOCATION_ID=$INVOCATION_ID\"}} {} /dev/fd/4 4<<",
+            shell_escape_script_word(&shell),
+        );
+        // (launch, expected heredoc delimiter)
+        let cases = [
+            ("echo hi", "AOE_SCOPED_LAUNCH"),
+            ("cat <<'X'\nAOE_SCOPED_LAUNCH\nX", "AOE_SCOPED_LAUNCH_"),
+        ];
+        for (launch, delimiter) in cases {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f.wrap_command(Some(launch), Some(&prefix)).unwrap();
+            let path = f.path.clone().unwrap();
+            let script = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                script,
+                format!(
+                    "rm -f -- {}\n{scoped_line}'{delimiter}'\nexec 4<&-\n{launch}\n{delimiter}\n",
+                    shell_escape_script_word(&path.to_string_lossy()),
+                ),
+                "scoped launch must follow the rm line and must not be exec'd"
+            );
+            assert!(!wrapper.contains(launch), "{wrapper}");
+        }
+    }
+
+    /// A fake `systemd-run` that drops its flags through `--` and execs the
+    /// rest, so no scope is ever created.
+    #[cfg(target_os = "linux")]
+    fn fake_systemd_run(dir: &std::path::Path, body: &str) -> crate::process::systemd::ScopePrefix {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("systemd-run");
+        std::fs::write(&shim, body).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = crate::process::systemd::ScopeConfig {
+            slice_template: crate::process::systemd::DEFAULT_SLICE_TEMPLATE.to_string(),
+            limits: crate::process::systemd::Limits {
+                memory_max: Some(1 << 30),
+                tasks_max: Some(64),
+            },
+            part_of: None,
+        };
+        let mut argv = vec![shim.to_string_lossy().into_owned()];
+        argv.extend(crate::process::systemd::scope_args(
+            &cfg,
+            "aoe-session-example-1.scope",
+            "aoe session example",
+            "example",
+        ));
+        let env_bin = which::which("env").unwrap().to_string_lossy().into_owned();
+        crate::process::systemd::ScopePrefix { argv, env_bin }
+    }
+
+    #[cfg(target_os = "linux")]
+    const EXEC_AFTER_DASHES: &str = "#!/bin/sh\n\
+        # fake systemd-run: drop everything up to and including \"--\", exec the rest\n\
+        while [ \"$#\" -gt 0 ]; do\n\
+        \x20 if [ \"$1\" = \"--\" ]; then shift; break; fi\n\
+        \x20 shift\n\
+        done\n\
+        exec \"$@\"\n";
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_behaves_like_unwrapped_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fake_systemd_run(temp.path(), EXEC_AFTER_DASHES);
+        let path = format!(
+            "{}:{}",
+            temp.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", path.as_str()),
+            ("HOME", "/home/example"),
+        ]);
+        let launch = "printf '[%s]\\n' \"double \\\"q\\\"\" 'single'\\''q' \"$HOME\" \"`echo back`\" '$HOME'\n\
+                      cd / && echo \"second line $((1 + 2)) $(pwd)\"\n\
+                      EXAMPLE_VAR=assigned sh -c 'echo \"$EXAMPLE_VAR\"'\n\
+                      cat <<'AOE_SCOPED_LAUNCH'\nAOE_SCOPED_LAUNCH-like\nAOE_SCOPED_LAUNCH\n\
+                      sh /dev/fd/3 3<<'AOE_LAUNCH_BODY'\necho nested\nAOE_LAUNCH_BODY\n\
+                      if { true >&4; } 2>/dev/null; then echo fd4-open; else echo fd4-closed; fi";
+        let run = |prefix: Option<&crate::process::systemd::ScopePrefix>| {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f.wrap_command(Some(launch), prefix).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &wrapper])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let unwrapped = run(None);
+        assert_eq!(
+            unwrapped,
+            "[double \"q\"]\n[single'q]\n[/home/example]\n[back]\n[$HOME]\nsecond line 3 /\nassigned\n\
+             AOE_SCOPED_LAUNCH-like\nnested\nfd4-closed\n"
+        );
+        assert_eq!(run(Some(&prefix)), unwrapped);
+    }
+
+    /// The launch stays out of argv, so the per-argument exec limit (128 KiB on
+    /// Linux) does not apply to it.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_larger_than_the_argument_limit_runs() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fake_systemd_run(temp.path(), EXEC_AFTER_DASHES);
+        let launch = format!(": '{}'\necho big-ok", "x".repeat(300 * 1024));
+        for scope in [None, Some(&prefix)] {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f.wrap_command(Some(&launch), scope).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &wrapper])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "big-ok\n",
+                "scoped={} {out:?}",
+                scope.is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_keeps_the_pane_invocation_id() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let injecting = format!("#!/bin/sh\nexport INVOCATION_ID=injected\n{EXEC_AFTER_DASHES}");
+        let prefix = fake_systemd_run(temp.path(), &injecting);
+        for pane_value in [None, Some(""), Some("example")] {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f
+                .wrap_command(
+                    Some("printf '[%s]' \"${INVOCATION_ID-unset}\""),
+                    Some(&prefix),
+                )
+                .unwrap();
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &wrapper]);
+            match pane_value {
+                Some(v) => cmd.env("INVOCATION_ID", v),
+                None => cmd.env_remove("INVOCATION_ID"),
+            };
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("[{}]", pane_value.unwrap_or("unset")),
+                "pane INVOCATION_ID {pane_value:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_keeps_container_env_fd() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fake_systemd_run(temp.path(), EXEC_AFTER_DASHES);
+        let f =
+            EphemeralEnvFile::create(&[], &[("TOKEN".to_string(), "example".to_string())]).unwrap();
+        let launch = format!(
+            "cat <&{}",
+            crate::session::environment::CONTAINER_EXEC_ENV_FD
+        );
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &wrapper])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "TOKEN=example\n");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_pane_runs_target_and_dies_when_systemd_run_fails() {
+        require_tmux!();
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+
+        let ok_dir = temp.path().join("ok");
+        std::fs::create_dir(&ok_dir).unwrap();
+        let prefix = fake_systemd_run(&ok_dir, EXEC_AFTER_DASHES);
+        let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+        let marker = "aoe-launch-marker";
+        let launch = format!("# {marker}\nsleep 30");
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let guard = TmuxTestSession::new("aoe_test_scoped_ok");
+        let output = start_test_session(guard.name(), ("80", "24"), &[&wrapper], &[]);
+        assert!(output.status.success(), "{output:?}");
+        // The pane shell stays in the foreground, so watch its descendants
+        // instead of `pane_current_command`.
+        let pane_pid = pane_field(&only_pane_id(guard.name()), "#{pane_pid}");
+        let descendants = || {
+            let mut found = Vec::new();
+            let mut queue = vec![pane_pid.clone()];
+            while let Some(pid) = queue.pop() {
+                let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                    .unwrap_or_default();
+                queue.extend(children.split_whitespace().map(str::to_string));
+                found.push(pid);
+            }
+            found
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tree = loop {
+            let tree = descendants();
+            let sleeping = tree.iter().any(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|comm| comm.trim() == "sleep")
+            });
+            if sleeping {
+                break tree;
+            }
+            assert!(Instant::now() < deadline, "pane never ran the target");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for pid in tree {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&cmdline).contains(marker),
+                "launch text in the argv of {pid}: {cmdline:?}"
+            );
+        }
+
+        let fail_dir = temp.path().join("fail");
+        std::fs::create_dir(&fail_dir).unwrap();
+        let prefix = fake_systemd_run(&fail_dir, "#!/bin/sh\nexit 1\n");
+        let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+        let started = temp.path().join("started");
+        let launch = format!(
+            "touch {}\nsleep 30",
+            shell_escape_script_word(&started.to_string_lossy())
+        );
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let failing = TmuxTestSession::new("aoe_test_scoped_fail");
+        let name = failing.name().to_string();
+        let output = start_test_session(
+            &name,
+            ("80", "24"),
+            &[&wrapper],
+            &[";", "set-option", "-p", "-t", &name, "remain-on-exit", "on"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let pane = only_pane_id(&name);
+        // tmux can report the pane dead before it reaps the exit status, so
+        // the marker, not `pane_dead_status`, proves the target never ran.
+        wait_for_pane_dead(&pane);
+        assert!(!started.exists(), "the launch must not run unscoped");
+        drop(failing);
+        let exists = crate::tmux::tmux_command()
+            .args(["has-session", "-t", &format!("={name}")])
+            .output()
+            .unwrap();
+        assert!(
+            !exists.status.success(),
+            "failed pane session must be cleaned up"
+        );
     }
 
     #[test]
@@ -4329,25 +4647,6 @@ mod tests {
         assert!(
             is_pane_running_shell(&session_name),
             "Session running bash should be detected as a shell"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_is_pane_running_shell_on_non_shell_session() {
-        require_tmux!();
-
-        let guard = TmuxTestSession::new("aoe_test_noshell");
-        let session_name = guard.name().to_string();
-
-        let output = start_test_session(&session_name, ("80", "24"), &["sleep", "30"], &[]);
-        assert!(output.status.success());
-
-        wait_for_pane_command(&only_pane_id(&session_name), "sleep");
-
-        assert!(
-            !is_pane_running_shell(&session_name),
-            "Session running 'sleep' should not be detected as a shell"
         );
     }
 

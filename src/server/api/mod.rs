@@ -23,8 +23,8 @@ pub use acp::{
     acp_attachment, acp_cancel, acp_context_primer, acp_disable, acp_enable, acp_files,
     acp_force_end_turn, acp_prompt, acp_prompt_diff_comments, acp_replay, acp_set_config_option,
     acp_set_mode, acp_worker_log, get_option_catalog, install_agent, list_acp_agents,
-    list_claude_sessions, resolve_approval, resolve_elicitation, shutdown_acp, spawn_acp,
-    switch_acp_agent,
+    list_importable_sessions, resolve_approval, resolve_elicitation, shutdown_acp, spawn_acp,
+    switch_acp_agent, switch_acp_provider,
 };
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
@@ -36,22 +36,23 @@ pub use mcp::{drop_mcp_server, get_mcp_servers, keep_mcp_server, resolve_mcp_con
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
-    list_plugins, plugin_commands, plugin_details, plugin_discover, plugin_job_status,
-    plugin_ui_state, plugin_update_preview, plugin_updates, preview_plugin_install,
-    restart_plugin_worker, serve_plugin_icon, set_plugin_enabled, start_plugin_install,
-    start_plugin_uninstall,
+    list_plugins, mint_plugin_page_ticket, plugin_commands, plugin_details, plugin_discover,
+    plugin_job_status, plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
+    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
+    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use sessions::{
-    attach_session_project, create_session, delete_session, delete_workspace,
-    ensure_container_terminal, ensure_session, ensure_terminal, force_smart_rename,
-    get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
-    read_output, rename_session, restore_session, search_sessions, send_message,
-    serve_session_artifact, session_diff_file, session_diff_files, session_file, set_worktree_name,
-    start_session, stop_session, summarize_session, trash_session, update_session_archive,
-    update_session_color, update_session_diff_base, update_session_group,
-    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
-    update_workspace_ordering, OutputQuery, SendMessageRequest,
+    attach_session_project, create_session, create_session_progress, delete_session,
+    delete_workspace, ensure_container_terminal, ensure_session, ensure_terminal,
+    force_smart_rename, get_recent_projects, kill_terminal, list_sessions, paste_image,
+    preview_volume_ignores_globs, read_output, rename_session, restore_session, search_sessions,
+    send_message, serve_session_artifact, session_diff_file, session_diff_file_raw,
+    session_diff_files, session_file, session_file_raw, set_worktree_name, start_session,
+    stop_session, summarize_session, trash_session, update_session_archive, update_session_color,
+    update_session_diff_base, update_session_group, update_session_notifications,
+    update_session_pin, update_session_snooze, update_session_unread, update_workspace_ordering,
+    OutputQuery, SendMessageRequest,
 };
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
@@ -59,7 +60,7 @@ pub use skills::{
 // Not route handlers: used by the daemon's background loops.
 pub(crate) use sessions::{
     persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
-    reconcile_worktree_paths,
+    reconcile_worktree_paths, trash_sweep_interval,
 };
 pub use system::{
     browse_filesystem, create_profile, default_profile, delete_profile, dismiss_update,
@@ -87,6 +88,44 @@ pub(crate) fn api_error(status: StatusCode, code: &str, message: impl Into<Strin
         axum::Json(serde_json::json!({ "error": code, "message": message })),
     )
         .into_response()
+}
+
+/// The stored row, which can differ from the daemon's cache when a peer such as the CLI
+/// archived, trashed, or purged it.
+pub(crate) async fn load_persisted_instance(
+    state: &AppState,
+    profile: &str,
+    id: &str,
+) -> Result<Option<crate::session::Instance>, Response> {
+    let id_for_load = id.to_string();
+    let profile_for_load = profile.to_string();
+    let file_watch = state.file_watch.clone();
+    let persisted = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Option<crate::session::Instance>> {
+            let storage = crate::session::Storage::new(&profile_for_load, file_watch)?;
+            Ok(storage
+                .load()?
+                .into_iter()
+                .find(|candidate| candidate.id == id_for_load))
+        },
+    )
+    .await;
+    let error = match persisted {
+        Ok(Ok(found)) => return Ok(found),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(join_error) => join_error.to_string(),
+    };
+    tracing::error!(target: "http.api", session = %id, "load persisted session: {error}");
+    Err(api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "failed to read session state",
+    ))
+}
+
+/// 409 for a start or resume refused because the session is archived or trashed.
+pub(crate) fn start_blocked_response(blocked: crate::session::StartBlocked) -> Response {
+    api_error(StatusCode::CONFLICT, blocked.code(), blocked.to_string())
 }
 
 pub(super) fn session_not_found() -> Response {
@@ -154,6 +193,32 @@ pub(crate) async fn agent_policy() -> crate::acp::agent_policy::AgentPolicy {
             tracing::error!("agent policy load task failed: {e}");
             crate::acp::agent_policy::AgentPolicy::deny_all()
         })
+}
+
+/// The error response when `name` is not an existing profile. Every profile is a real directory
+/// under profiles/; an enumeration failure is a 500, not a client 400.
+pub(crate) fn unknown_profile_response(name: &str) -> Option<Response> {
+    let known = match crate::session::list_profiles() {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!(
+                target: "server.sessions",
+                "failed to enumerate profiles while validating a profile: {e:#}"
+            );
+            return Some(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("Failed to enumerate profiles: {e}"),
+            ));
+        }
+    };
+    (!known.iter().any(|p| p == name)).then(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "profile_not_found",
+            format!("Profile '{name}' does not exist"),
+        )
+    })
 }
 
 /// 404 when the instance vanished between persisting a write and applying it.
@@ -424,21 +489,21 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
 
-    /// A plugin pane action mutates no host state, so it is gated on read-only
-    /// mode only, never on elevation (#2454).
-    #[test]
-    fn plugin_action_does_not_require_elevation() {
+        // A plugin pane action mutates no host state, so it is gated on
+        // read-only mode only, never on elevation (#2454).
         let (_, body) = handler_source(include_str!("plugins.rs"), "invoke_plugin_action")
             .expect("invoke_plugin_action");
         for marker in ["mutation_gate", "is_elevated", "elevation_required"] {
-            assert!(!body.contains(marker), "found `{marker}`");
+            assert!(
+                !body.contains(marker),
+                "invoke_plugin_action: found `{marker}`"
+            );
         }
     }
 
     #[test]
-    fn shell_metacharacters_blocklist_is_exhaustive() {
+    fn input_validators_reject_shell_control_and_path_characters() {
         // Removing a character here is a security change, not a tidy-up.
         let expected: &[char] = &[
             ';', '&', '|', '$', '`', '(', ')', '{', '}', '<', '>', '\n', '\r', '\\', '"', '\'',
@@ -448,10 +513,7 @@ mod tests {
         for &c in SHELL_METACHARACTERS {
             assert!(validate_no_shell_injection(&format!("prefix{c}suffix"), "field").is_err());
         }
-    }
 
-    #[test]
-    fn display_label_validation() {
         // #2624: imported titles carry punctuation that is harmless in a label.
         for value in [
             "I've read @filename?",
@@ -477,10 +539,7 @@ mod tests {
                 "{value:?}"
             );
         }
-    }
 
-    #[test]
-    fn profile_name_validation() {
         for bad in ["../etc", "foo/bar", "..", ".hidden", ""] {
             assert!(validate_profile_name(bad).is_err(), "{bad:?}");
         }

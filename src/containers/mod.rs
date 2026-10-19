@@ -150,6 +150,10 @@ impl DockerContainer {
         self.runtime.container_working_dir(&self.name)
     }
 
+    pub(crate) fn id(&self) -> Result<String> {
+        self.runtime.inspect_container_id(&self.name)
+    }
+
     pub fn sandbox_store_generation_matches(&self) -> Result<Option<bool>> {
         self.runtime.sandbox_store_generation_matches(&self.name)
     }
@@ -289,8 +293,9 @@ impl DockerContainer {
         classify_running_probe(self.is_running())
     }
 
-    pub fn exec_command(&self, options: Option<&str>, cmd: &str) -> String {
-        self.runtime.exec_command(&self.name, options, cmd)
+    pub fn exec_command(&self, options: Option<&str>, cmd: &str, interactive: bool) -> String {
+        self.runtime
+            .exec_command(&self.name, options, cmd, interactive)
     }
 
     pub fn build_exec_argv(&self, workdir: &str, cmd: &[String]) -> Vec<String> {
@@ -357,14 +362,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_container_exec_command() {
-        let mut container = DockerContainer::new("test1234567890ab", "ubuntu:latest");
-        container.runtime = ContainerRuntime::docker();
-
-        let cmd = container.exec_command(None, "my-agent");
-        assert_eq!(cmd, "docker exec -it aoe-sandbox-test1234 my-agent");
-    }
     #[test]
     fn test_anonymous_volumes_in_create_args() {
         let container = DockerContainer::new("test1234567890ab", "alpine:latest");

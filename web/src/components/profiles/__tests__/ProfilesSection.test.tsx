@@ -22,7 +22,8 @@ function route(url: string, init?: RequestInit): Response {
   if (SETTINGS_URL.test(url) && method === "GET") {
     return jsonResponse({ description: "", hooks: { on_create: ["echo seeded"] } });
   }
-  if (url === "/api/settings" || url.startsWith("/api/settings?")) {
+  // Inherited hooks come from the machine-wide layer, not the effective view.
+  if (url === "/api/settings?layer=machine") {
     return jsonResponse({ hooks: { on_launch: ["echo global"] } });
   }
   if (method !== "GET") return jsonResponse({ ok: true });
@@ -71,15 +72,11 @@ async function mountAndSelectWork(readOnly?: boolean) {
 }
 
 describe("ProfilesSection", () => {
-  it("lists profiles with a default badge and shows the selected profile's hooks", async () => {
+  it("shows the selected profile's hooks and saves a description with only `description` in the body", async () => {
     const api = await mountAndSelectWork();
     expect(api.getByText("default")).toBeTruthy();
     await waitFor(() => api.getByText("echo seeded"));
     expect(api.getByText("echo global")).toBeTruthy();
-  });
-
-  it("saves a description with only `description` in the body, never hooks", async () => {
-    const api = await mountAndSelectWork();
     fireEvent.change(await waitFor(() => api.getByPlaceholderText("What this profile is for")), {
       target: { value: "client repos" },
     });

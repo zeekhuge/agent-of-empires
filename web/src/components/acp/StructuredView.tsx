@@ -1,4 +1,3 @@
-/* eslint-disable react-refresh/only-export-components */
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
@@ -11,6 +10,7 @@ import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { visibleSessionNotices } from "../../lib/acpTypes";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
@@ -25,12 +25,13 @@ import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
-import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip } from "./PromptStrips";
+import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
 import { SessionBanners } from "./SessionBanners";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
 import { RateLimitRecoverySection, SystemNotices } from "./SystemNotices";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -47,6 +48,7 @@ interface Props {
   tool: string | null | undefined;
   /** Resolved ACP agent key; the switch-agent modal's fallback before any `AgentSwitched`. */
   acpAgent: string | null;
+  acpProvider: string | null;
   /** Server-owned conversation-reset slash aliases (`/clear`, `/new`). */
   clearAliases?: readonly string[];
   archivedAt: string | null;
@@ -76,28 +78,30 @@ export function StructuredView(props: Props) {
     <AcpFileRefContext.Provider value={{ onOpenFileRef, fileRefSession }}>
       <AgentProfileProvider toolKey={tool} clearAliases={clearAliases}>
         <ToolDisplayModeProvider density={toolDensity}>
-          <AcpRuntime
-            sessionId={sessionId}
-            acpWorkerState={acpWorkerState}
-            archivedAt={archivedAt}
-            snoozedUntil={snoozedUntil}
-            showClearedTurns={showClearedTurns}
-          >
-            {(ctx) => (
-              <BackgroundAgentsContext.Provider
-                value={{ agents: ctx.state.backgroundAgents, openPane: props.onOpenAgentsPane }}
-              >
-                <AcpChrome
-                  view={props}
-                  ctx={ctx}
-                  showClearedTurns={showClearedTurns}
-                  onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
-                  toolDensity={toolDensity}
-                  onToggleToolDensity={toggleToolDensity}
-                />
-              </BackgroundAgentsContext.Provider>
-            )}
-          </AcpRuntime>
+          <ToolExpansionProvider>
+            <AcpRuntime
+              sessionId={sessionId}
+              acpWorkerState={acpWorkerState}
+              archivedAt={archivedAt}
+              snoozedUntil={snoozedUntil}
+              showClearedTurns={showClearedTurns}
+            >
+              {(ctx) => (
+                <BackgroundAgentsContext.Provider
+                  value={{ agents: ctx.state.backgroundAgents, openPane: props.onOpenAgentsPane }}
+                >
+                  <AcpChrome
+                    view={props}
+                    ctx={ctx}
+                    showClearedTurns={showClearedTurns}
+                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                    toolDensity={toolDensity}
+                    onToggleToolDensity={toggleToolDensity}
+                  />
+                </BackgroundAgentsContext.Provider>
+              )}
+            </AcpRuntime>
+          </ToolExpansionProvider>
         </ToolDisplayModeProvider>
       </AgentProfileProvider>
     </AcpFileRefContext.Provider>
@@ -106,7 +110,7 @@ export function StructuredView(props: Props) {
 
 /** Bottom padding reserving the soft keyboard where the layout viewport does
  *  not shrink for it (iOS regular Safari); 0 elsewhere. */
-export function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | undefined {
+function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | undefined {
   return keyboardHeight > 0 ? { paddingBottom: keyboardHeight } : undefined;
 }
 
@@ -153,6 +157,8 @@ function AcpChrome({
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
   const { state, status } = ctx;
+  // Neither can start until restored or unarchived, so nothing here may send (#4116).
+  const readOnly = !!view.trashedAt || !!view.archivedAt;
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
@@ -248,9 +254,11 @@ function AcpChrome({
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >
             <div ref={messagesContentRef} className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl px-4 py-6">
-              <ThreadPrimitive.Empty>
-                <EmptyState onPick={ctx.sendPrompt} />
-              </ThreadPrimitive.Empty>
+              {!readOnly && (
+                <ThreadPrimitive.Empty>
+                  <EmptyState onPick={ctx.sendPrompt} />
+                </ThreadPrimitive.Empty>
+              )}
 
               {state.activity.length > 0 && (
                 <div className="mb-2 flex">
@@ -331,9 +339,9 @@ function AcpChrome({
           )}
         </div>
 
-        {/* Always mounted: the scroll observers need it even for a read-only trashed session. */}
+        {/* Always mounted: the scroll observers need it even for a read-only session. */}
         <div ref={belowViewportRef}>
-          {!view.trashedAt && (
+          {!readOnly && (
             <ComposerDock
               view={view}
               ctx={ctx}
@@ -369,7 +377,7 @@ function ComposerDock({
   collapsed: boolean;
   onToggleCollapsed: () => void;
 }) {
-  const { sessionId, acpWorkerState, acpAgent } = view;
+  const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
   return (
     <>
@@ -392,6 +400,8 @@ function ComposerDock({
         onDismiss={ctx.dismissRejectedPrompt}
         disabled={state.workerRestarting || state.workerStopped || Boolean(state.startupError)}
       />
+
+      <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
 
       <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
 
@@ -432,6 +442,7 @@ function ComposerDock({
         <Composer
           sessionId={sessionId}
           currentAgent={state.agent ?? acpAgent}
+          currentProvider={acpProvider}
           availableModes={state.availableModes}
           currentModeId={state.currentModeId}
           legacyMode={state.mode}
@@ -439,6 +450,7 @@ function ComposerDock({
           pendingConfigOption={state.pendingConfigOption}
           setConfigOption={ctx.setConfigOption}
           sessionUsage={state.sessionUsage}
+          authStatus={state.authStatus}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
           turnActive={state.turnActive}

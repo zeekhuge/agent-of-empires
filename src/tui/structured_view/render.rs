@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
@@ -14,15 +14,16 @@ use aoe_plugin_api::UiSlot;
 
 use ansi_to_tui::IntoText;
 
-use super::input::Focus;
+use super::input::{Focus, Intent};
 use super::reducer::{
     AcpTranscript, NoteKind, PendingApproval, ToolCallRow, ToolCompletion, ToolOutcome,
 };
-use super::state::{FileIndex, StructuredViewState, ViewLayout};
+use super::state::{FileIndex, PickerKind, PickerTarget, StructuredViewState, ViewLayout};
 use crate::acp::approvals::{tool_target, ToolTarget, CMD_KEYS, PATH_KEYS};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
-use crate::acp::state::{SessionUsage, ToolOutputBlock};
+use crate::acp::state::{AuthStatusKind, SessionUsage, ToolOutputBlock};
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
+use crate::tui::components::hover::paint_hover_bg;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
 
@@ -36,11 +37,18 @@ pub fn render(
     active: bool,
 ) -> TranscriptGeometry {
     let layout = compute_layout(area, state);
+    // Keep the previous window start so hover cannot scroll rows away.
+    let prev_picker = state.mouse_targets.take().picker;
 
     let geometry = render_transcript(frame, layout.transcript, theme, state, active);
     render_status(frame, layout.status, theme, state, active);
     if layout.approval.height > 0 {
         render_approval_shelf(frame, layout.approval, theme, state, active);
+    }
+    // After the approval shelf, which replaces the button list wholesale.
+    if layout.notices.height > 0 {
+        let close = render_notices(frame, layout.notices, theme, state);
+        state.mouse_targets.borrow_mut().buttons.extend(close);
     }
     if layout.queue.height > 0 {
         render_queue(frame, layout.queue, theme, state);
@@ -48,12 +56,20 @@ pub fn render(
     render_composer(frame, layout.composer, theme, state, active);
     // Pickers float above the bottom-anchored composer. The choice picker owns
     // the navigation keys while open, so it wins the pixels too.
-    if let Some(picker) = &state.choice {
-        render_choice_picker(frame, layout.composer, theme, picker);
+    let prev_first = |kind| {
+        prev_picker
+            .filter(|p: &PickerTarget| p.kind == kind)
+            .map_or(0, |p| p.first)
+    };
+    if state.choice.is_some() {
+        let first = prev_first(PickerKind::Choice);
+        render_choice_picker(frame, layout.composer, theme, state, first);
     } else if matches!(state.focus, Focus::Composer) && state.slash_picker_open() {
-        render_slash_picker(frame, layout.composer, theme, state);
+        let first = prev_first(PickerKind::Slash);
+        render_slash_picker(frame, layout.composer, theme, state, first);
     } else if matches!(state.focus, Focus::Composer) && state.mention.is_some() {
-        render_mention_picker(frame, layout.composer, theme, state);
+        let first = prev_first(PickerKind::Mention);
+        render_mention_picker(frame, layout.composer, theme, state, first);
     }
     // The plugin pane is a modal overlay; an open choice picker still owns the
     // navigation keys, so it must stay visible on top.
@@ -63,41 +79,71 @@ pub fn render(
     geometry
 }
 
-/// Permission mode / elicitation answer picker.
+/// Permission mode / elicitation answer / plugin-link picker.
 fn render_choice_picker(
     frame: &mut Frame,
     composer_area: Rect,
     theme: &Theme,
-    picker: &super::state::ChoicePicker,
+    state: &StructuredViewState,
+    prev_first: usize,
 ) {
-    let lines = window_rows(
+    let Some(picker) = &state.choice else {
+        return;
+    };
+    let (first, lines) = window_rows(
         composer_area,
         8,
         picker.selected,
+        prev_first,
         &picker.options,
         |(_, label)| vec![label.clone()],
     );
-    render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
+    let rows = lines.len();
+    let drawn = render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
+    record_picker(state, PickerKind::Choice, drawn, first, rows);
+}
+
+/// Store a drawn picker as the frame's click / hover target. `rows` counts the
+/// item rows at the top of the popup body, excluding any trailing note.
+fn record_picker(
+    state: &StructuredViewState,
+    kind: PickerKind,
+    drawn: Option<(Rect, Rect)>,
+    first: usize,
+    rows: usize,
+) {
+    let Some((area, inner)) = drawn else {
+        return;
+    };
+    let height = u16::try_from(rows).unwrap_or(u16::MAX).min(inner.height);
+    state.mouse_targets.borrow_mut().picker = Some(PickerTarget {
+        kind,
+        area,
+        rows: Rect { height, ..inner },
+        first,
+    });
 }
 
 /// Up to `max_rows` picker rows (fewer on a short terminal), windowed so
-/// `selected` stays visible and marked.
+/// `selected` stays visible and marked. Returns the first shown item's index
+/// with the rows.
 fn window_rows<T, S: Into<Span<'static>>>(
     composer_area: Rect,
     max_rows: usize,
     selected: usize,
+    prev_start: usize,
     items: &[T],
     spans: impl Fn(&T) -> Vec<S>,
-) -> Vec<Line<'static>> {
+) -> (usize, Vec<Line<'static>>) {
     // Minus the two border rows, so the selection can't paint off-screen.
     let max_rows = (composer_area.y as usize).saturating_sub(2).min(max_rows);
     if max_rows == 0 || items.is_empty() {
-        return Vec::new();
+        return (0, Vec::new());
     }
     let total = items.len();
     let cap = max_rows.min(total);
-    let start = window_start(selected, cap, total);
-    items[start..(start + cap).min(total)]
+    let start = window_start(selected, cap, total, prev_start);
+    let lines = items[start..(start + cap).min(total)]
         .iter()
         .enumerate()
         .map(|(offset, item)| {
@@ -112,28 +158,34 @@ fn window_rows<T, S: Into<Span<'static>>>(
             }
             Line::from(row)
         })
-        .collect()
+        .collect();
+    (start, lines)
 }
 
-/// First visible index of a `cap`-row window that keeps `selected` inside it.
-fn window_start(selected: usize, cap: usize, total: usize) -> usize {
-    if selected >= cap {
-        (selected - cap + 1).min(total.saturating_sub(cap))
+/// First visible index of a `cap`-row window that keeps `selected` inside it,
+/// scrolling from `prev_start` only as far as needed.
+fn window_start(selected: usize, cap: usize, total: usize, prev_start: usize) -> usize {
+    let start = prev_start.min(total.saturating_sub(cap));
+    if selected < start {
+        selected
+    } else if selected >= start + cap {
+        selected + 1 - cap
     } else {
-        0
+        start
     }
 }
 
-/// Bordered popup whose bottom edge sits on the composer's top edge.
+/// Bordered popup whose bottom edge sits on the composer's top edge. Returns
+/// the popup and its body rects, or `None` when nothing was drawn.
 fn render_popup_above(
     frame: &mut Frame,
     composer_area: Rect,
     theme: &Theme,
     title: String,
     lines: Vec<Line<'_>>,
-) {
+) -> Option<(Rect, Rect)> {
     if lines.is_empty() {
-        return;
+        return None;
     }
     let y = composer_area.y.saturating_sub(lines.len() as u16 + 2);
     let area = Rect {
@@ -142,7 +194,7 @@ fn render_popup_above(
         ..composer_area
     };
     if area.height < 3 {
-        return;
+        return None;
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -154,6 +206,7 @@ fn render_popup_above(
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
+    Some((area, inner))
 }
 
 /// Pure so the redraw path can stash it on `state.layout` for hit-testing.
@@ -165,7 +218,8 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
         .constraints([
             Constraint::Min(5), // transcript
             Constraint::Length(approval_height),
-            Constraint::Length(queue_height), // queued prompts strip (0 when empty)
+            Constraint::Length(notices_strip_height(state)), // 0 when none
+            Constraint::Length(queue_height),                // queued prompts strip (0 when empty)
             Constraint::Length(composer_height(state)),
             Constraint::Length(1), // status line
         ])
@@ -173,9 +227,10 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
     ViewLayout {
         transcript: chunks[0],
         approval: chunks[1],
-        queue: chunks[2],
-        composer: chunks[3],
-        status: chunks[4],
+        notices: chunks[2],
+        queue: chunks[3],
+        composer: chunks[4],
+        status: chunks[5],
     }
 }
 
@@ -198,12 +253,27 @@ fn render_pane_panel(frame: &mut Frame, area: Rect, theme: &Theme, state: &Struc
         .border_type(BorderType::Rounded)
         .padding(Padding::horizontal(1))
         .title(" Plugin pane ")
-        // The status hint is covered by this overlay, so paint the way out here.
-        .title_bottom(" Esc to close ")
         .border_style(Style::default().fg(theme.title));
     let inner = block.inner(panel);
     frame.render_widget(Clear, panel);
     frame.render_widget(block, panel);
+    // The status hint is covered by this overlay, so paint the way out on the
+    // bottom border as a button. The modal covers every other target.
+    let close = if panel.width > 2 && panel.height > 1 {
+        let label = " Esc to close ";
+        let rect = Rect {
+            x: panel.x + 1,
+            y: panel.bottom() - 1,
+            width: (label.len() as u16).min(panel.width - 2),
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(label), rect);
+        vec![(rect, Intent::SetFocus(Focus::Transcript))]
+    } else {
+        Vec::new()
+    };
+    paint_hovered_button(frame, theme, state, &close);
+    state.mouse_targets.borrow_mut().buttons = close;
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -240,6 +310,80 @@ fn render_pane_panel(frame: &mut Frame, area: Rect, theme: &Theme, state: &Struc
 
 fn queued_strip_height(state: &StructuredViewState) -> u16 {
     u16::from(!state.queue.is_empty())
+}
+
+/// `×` is one column wide but two bytes, so the width is stated rather than
+/// taken from the string's length.
+const CLOSE_LABEL: &str = " × ";
+const CLOSE_LABEL_WIDTH: u16 = 3;
+
+/// One line per undismissed advisory. Capped daemon-side, so this never
+/// starves the transcript.
+fn notices_strip_height(state: &StructuredViewState) -> u16 {
+    state.visible_notices().count() as u16
+}
+
+/// Agent-pushed advisories, toned by severity, each dismissable with `x` or a
+/// click on its `×`. Dismissal is local, so it never clears another client.
+fn render_notices(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    state: &StructuredViewState,
+) -> Vec<(Rect, Intent)> {
+    let mut buttons = Vec::new();
+    for (row, notice) in state.visible_notices().enumerate() {
+        let Some(y) = area
+            .y
+            .checked_add(row as u16)
+            .filter(|y| *y < area.bottom())
+        else {
+            break;
+        };
+        let colour = match notice.severity.as_str() {
+            "error" => theme.error,
+            "warning" => theme.title,
+            // An unknown future level reads as advisory rather than alarming.
+            _ => theme.hint,
+        };
+        let mut text = format!(" {} ", notice.title);
+        if let Some(description) = notice.description.as_deref().map(str::trim) {
+            if !description.is_empty() {
+                text.push_str(description);
+                text.push(' ');
+            }
+        }
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", notice.severity),
+                Style::default().fg(colour).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(text, Style::default().fg(theme.hint)),
+        ]);
+        // The close button keeps its columns; the text wraps short of them so a
+        // long advisory is clipped rather than painted under the `×`.
+        let close = Rect {
+            x: area.right().saturating_sub(CLOSE_LABEL_WIDTH),
+            y,
+            width: CLOSE_LABEL_WIDTH,
+            height: 1,
+        };
+        let text_area = Rect {
+            x: area.x,
+            y,
+            width: area.width.saturating_sub(CLOSE_LABEL_WIDTH),
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(line), text_area);
+        if close.x > text_area.x {
+            frame.render_widget(
+                Paragraph::new(Span::styled(CLOSE_LABEL, Style::default().fg(colour))),
+                close,
+            );
+            buttons.push((close, Intent::DismissNotice(Some(notice.id.clone()))));
+        }
+    }
+    buttons
 }
 
 fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &StructuredViewState) {
@@ -306,59 +450,93 @@ fn render_approval_shelf(
         .border_style(Style::default().fg(accent));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let actions = approval_actions_line(theme, active, row.choice && !row.options.is_empty());
+    let (actions, spans) =
+        approval_actions_line(theme, active, row.choice && !row.options.is_empty());
     frame.render_widget(Paragraph::new(actions), inner);
+    // An open choice picker owns the keyboard, so the decision buttons go
+    // inert with their keys.
+    if state.choice.is_some() {
+        return;
+    }
+    let buttons: Vec<(Rect, Intent)> = spans
+        .into_iter()
+        .filter(|(offset, _, _)| *offset < inner.width)
+        .map(|(offset, width, intent)| {
+            let rect = Rect {
+                x: inner.x + offset,
+                y: inner.y,
+                width: width.min(inner.width - offset),
+                height: 1,
+            };
+            (rect, intent)
+        })
+        .collect();
+    paint_hovered_button(frame, theme, state, &buttons);
+    state.mouse_targets.borrow_mut().buttons = buttons;
 }
 
-/// Choice approvals ask a question, so `a` answers and "always" doesn't apply.
-fn approval_actions_line(theme: &Theme, active: bool, choice: bool) -> Line<'static> {
+/// Highlight whichever of this frame's `buttons` the pointer is over.
+fn paint_hovered_button(
+    frame: &mut Frame,
+    theme: &Theme,
+    state: &StructuredViewState,
+    buttons: &[(Rect, Intent)],
+) {
+    let rects: Vec<Rect> = buttons.iter().map(|(rect, _)| *rect).collect();
+    if let Some(rect) = state.hover.current_in(&rects) {
+        paint_hover_bg(frame, rect, theme.selection);
+    }
+}
+
+/// The action hints, plus each clickable action as `(column offset, width,
+/// intent)` with the intent its key sends. Choice approvals ask a question, so
+/// `a` answers and "always" doesn't apply.
+fn approval_actions_line(
+    theme: &Theme,
+    active: bool,
+    choice: bool,
+) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
+    use crate::acp::protocol::ApprovalDecisionWire as Decision;
+
     if !active {
-        return Line::from(Span::styled(
-            "Enter to respond",
-            Style::default().fg(theme.hint),
+        let hint = Span::styled("Enter to respond", Style::default().fg(theme.hint));
+        return (Line::from(hint), Vec::new());
+    }
+    let resolve = Intent::ResolveApproval;
+    let mut actions: Vec<(&'static str, Color, &'static str, Intent)> = vec![(
+        "a",
+        theme.running,
+        if choice { " answer" } else { " allow once" },
+        resolve(Decision::Allow),
+    )];
+    if !choice {
+        actions.push((
+            "A",
+            theme.running,
+            " always",
+            resolve(Decision::AllowAlways),
         ));
     }
-    let mut spans = vec![
-        Span::styled(
-            "a",
-            Style::default()
-                .fg(theme.running)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            if choice { " answer" } else { " allow once" },
-            Style::default().fg(theme.hint),
-        ),
-        Span::styled("  ·  ", Style::default().fg(theme.border)),
-    ];
-    if !choice {
-        spans.extend([
-            Span::styled(
-                "A",
-                Style::default()
-                    .fg(theme.running)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" always", Style::default().fg(theme.hint)),
-            Span::styled("  ·  ", Style::default().fg(theme.border)),
-        ]);
+    actions.push(("d", theme.error, " deny", resolve(Decision::Deny)));
+    actions.push(("Esc", theme.hint, " stop", Intent::CancelInFlight));
+
+    let mut spans = Vec::new();
+    let mut buttons = Vec::new();
+    let mut offset = 0u16;
+    for (i, (key, color, label, intent)) in actions.into_iter().enumerate() {
+        if i > 0 {
+            let sep = Span::styled("  ·  ", Style::default().fg(theme.border));
+            offset += sep.width() as u16;
+            spans.push(sep);
+        }
+        let key = Span::styled(key, Style::default().fg(color).add_modifier(Modifier::BOLD));
+        let label = Span::styled(label, Style::default().fg(theme.hint));
+        let width = (key.width() + label.width()) as u16;
+        buttons.push((offset, width, intent));
+        offset += width;
+        spans.extend([key, label]);
     }
-    spans.extend([
-        Span::styled(
-            "d",
-            Style::default()
-                .fg(theme.error)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" deny", Style::default().fg(theme.hint)),
-        Span::styled("  ·  ", Style::default().fg(theme.border)),
-        Span::styled(
-            "Esc",
-            Style::default().fg(theme.hint).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" stop", Style::default().fg(theme.hint)),
-    ]);
-    Line::from(spans)
+    (Line::from(spans), buttons)
 }
 
 fn approval_target(row: &PendingApproval, path_roots: Option<&SessionPathRoots>) -> String {
@@ -382,25 +560,35 @@ fn render_slash_picker(
     composer_area: Rect,
     theme: &Theme,
     state: &StructuredViewState,
+    prev_first: usize,
 ) {
     let matches = state.slash_matches();
-    let lines = window_rows(composer_area, 8, state.slash_selected, &matches, |cmd| {
-        let mut spans = vec![Span::raw(format!("/{}", cmd.name))];
-        if !cmd.description.is_empty() {
-            spans.push(Span::styled(
-                format!("  {}", cmd.description),
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-        }
-        spans
-    });
-    render_popup_above(
+    let (first, lines) = window_rows(
+        composer_area,
+        8,
+        state.slash_selected,
+        prev_first,
+        &matches,
+        |cmd| {
+            let mut spans = vec![Span::raw(format!("/{}", cmd.name))];
+            if !cmd.description.is_empty() {
+                spans.push(Span::styled(
+                    format!("  {}", cmd.description),
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
+            spans
+        },
+    );
+    let rows = lines.len();
+    let drawn = render_popup_above(
         frame,
         composer_area,
         theme,
         " Commands (↑/↓ or Ctrl+n/p · Enter/Tab select · Esc dismiss) ".into(),
         lines,
     );
+    record_picker(state, PickerKind::Slash, drawn, first, rows);
 }
 
 /// `@` mention picker, with placeholders while the file index loads or fails.
@@ -409,10 +597,14 @@ fn render_mention_picker(
     composer_area: Rect,
     theme: &Theme,
     state: &StructuredViewState,
+    prev_first: usize,
 ) {
     let dim = Style::default().add_modifier(Modifier::DIM);
     let placeholder = |text: String, style: Style| vec![Line::from(Span::styled(text, style))];
     let selected = state.mention.as_ref().map(|s| s.selected).unwrap_or(0);
+    // Placeholders are not rows: the popup swallows clicks but picks nothing.
+    let mut first = 0;
+    let mut rows = 0;
     let lines = match &state.file_index {
         FileIndex::Unloaded | FileIndex::Loading => placeholder("  loading files…".into(), dim),
         FileIndex::Failed(err) => placeholder(
@@ -424,12 +616,15 @@ fn render_mention_picker(
             if files.is_empty() {
                 placeholder("  no matching files".into(), dim)
             } else {
-                let mut lines = window_rows(composer_area, 8, selected, &files, |path| {
-                    vec![path.to_string()]
-                });
+                let (start, mut lines) =
+                    window_rows(composer_area, 8, selected, prev_first, &files, |path| {
+                        vec![path.to_string()]
+                    });
                 if lines.is_empty() {
                     return;
                 }
+                first = start;
+                rows = lines.len();
                 if *truncated {
                     lines.push(Line::from(Span::styled(
                         "  (workspace over 5000 files; list capped)",
@@ -440,13 +635,14 @@ fn render_mention_picker(
             }
         }
     };
-    render_popup_above(
+    let drawn = render_popup_above(
         frame,
         composer_area,
         theme,
         " Files (↑/↓ or Ctrl+n/p · Enter/Tab insert · Esc close) ".into(),
         lines,
     );
+    record_picker(state, PickerKind::Mention, drawn, first, rows);
 }
 
 /// One separator row above the terminal-native prompt rail.
@@ -825,6 +1021,19 @@ fn render_status(
             Style::default().fg(theme.title),
         ));
     }
+    // Label only: the payload can carry the account email, which has no place
+    // in a status bar that lives in screenshots and recordings.
+    if let Some(auth) = state.transcript.auth_status.as_ref() {
+        let color = if auth.kind == AuthStatusKind::None {
+            theme.error
+        } else {
+            theme.hint
+        };
+        spans.push(Span::styled(
+            format!("· {} ", auth.label),
+            Style::default().fg(color),
+        ));
+    }
     if state.transcript.turn_active || state.transcript.background_agent_active {
         let banner = state.transcript.status_text.as_deref().unwrap_or("working");
         spans.push(Span::styled(
@@ -868,9 +1077,17 @@ fn render_status(
     }
     // Plugin status-bar segments and this session's badges; icons, tooltips,
     // and links have no terminal surface.
-    for entry in plugin_ui::global_entries(&state.plugin_ui, UiSlot::StatusBar).chain(
-        plugin_ui::session_entries(&state.plugin_ui, UiSlot::DetailBadge, &state.session_id),
-    ) {
+    let chips = |slot| plugin_ui::by_order(plugin_ui::global_entries(&state.plugin_ui, slot));
+    let detail = plugin_ui::by_order(plugin_ui::session_entries(
+        &state.plugin_ui,
+        UiSlot::DetailBadge,
+        &state.session_id,
+    ));
+    for entry in chips(UiSlot::HeaderStart)
+        .into_iter()
+        .chain(chips(UiSlot::StatusBar))
+        .chain(detail)
+    {
         if let Some(text) = plugin_ui::entry_text(entry) {
             spans.push(Span::styled(
                 format!(" {text} "),
@@ -904,7 +1121,11 @@ fn render_status(
         }
     }
     let hint = if active {
-        help_hint(state.focus, selected_approval_is_choice(state))
+        help_hint(
+            state.focus,
+            selected_approval_is_choice(state),
+            state.visible_notices().next().is_some(),
+        )
     } else {
         " Enter reply · wheel history "
     };
@@ -1157,11 +1378,13 @@ fn transcript_lines(
             }
             TranscriptRowKind::UserPrompt => {
                 // Note attachments so an image-only prompt doesn't look empty.
-                let text = if row.attachments.is_empty() {
-                    row.text.clone()
-                } else {
-                    format!("{} [{} attachment(s)]", row.text, row.attachments.len())
+                let mut text = match &row.origin_plugin {
+                    Some(plugin) => format!("[plugin {plugin}] {}", row.text),
+                    None => row.text.clone(),
                 };
+                if !row.attachments.is_empty() {
+                    text = format!("{text} [{} attachment(s)]", row.attachments.len());
+                }
                 out.extend(user_message_lines(&text, theme));
                 out.push(Line::default());
             }
@@ -1193,12 +1416,21 @@ fn transcript_lines(
                 }
                 out.push(Line::default());
             }
+            // Empty until the summary arrives; the row only anchors its position.
+            TranscriptRowKind::CompactionSummary => {
+                if !row.text.is_empty() {
+                    out.push(note_line(NoteKind::Info, "Compaction summary"));
+                    out.extend(agent_message_lines(&row.text, theme));
+                    out.push(Line::default());
+                }
+            }
             TranscriptRowKind::EmptyOutput
             | TranscriptRowKind::ContextReset
             | TranscriptRowKind::SessionCleared
             | TranscriptRowKind::Compacted
             | TranscriptRowKind::Summary
-            | TranscriptRowKind::Notice => {
+            | TranscriptRowKind::Notice
+            | TranscriptRowKind::Advisory => {
                 let kind = match row.kind {
                     // Failures the user must see.
                     TranscriptRowKind::Notice => NoteKind::Error,
@@ -1653,11 +1885,12 @@ fn selected_approval_is_choice(state: &StructuredViewState) -> bool {
         .any(|pending| pending.nonce == selected && pending.choice && !pending.options.is_empty())
 }
 
-fn help_hint(focus: Focus, approval_is_choice: bool) -> &'static str {
+fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'static str {
     match focus {
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
+        Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
@@ -1670,7 +1903,7 @@ mod tests {
     use super::*;
     use crate::acp::client::discovery::Source;
     use crate::acp::client::{DaemonEndpoint, HttpClient};
-    use crate::acp::state::{AvailableCommand, Event};
+    use crate::acp::state::{AvailableCommand, Event, SessionNotice};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1678,6 +1911,111 @@ mod tests {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
         StructuredViewState::new("s-1".into(), endpoint, http, None)
+    }
+
+    /// #4242: the strip is the TUI's only dismissible advisory surface, and the
+    /// transcript row must outlive a dismissal so the history stays complete.
+    #[test]
+    fn session_notices_render_in_a_strip_and_dismiss_locally() {
+        let mut state = test_state();
+        state.transcript.session_notices = vec![
+            SessionNotice {
+                id: "notice-1".into(),
+                severity: "warning".into(),
+                title: "Model fallback".into(),
+                description: Some("Switched to Sonnet.".into()),
+            },
+            SessionNotice {
+                id: "notice-2".into(),
+                severity: "info".into(),
+                title: "Fast mode turned off".into(),
+                description: None,
+            },
+        ];
+        state
+            .transcript
+            .merge_server_rows(server_rows(&[Event::SessionNotice {
+                severity: "warning".into(),
+                title: "Model fallback".into(),
+                description: Some("Switched to Sonnet.".into()),
+                key: None,
+            }]));
+
+        // One strip row per undismissed notice, each with its own close target.
+        let strip_rows = |state: &StructuredViewState| -> Vec<String> {
+            render_rows(state, 80, 24, true)
+                .into_iter()
+                .filter(|row| row.contains('×'))
+                .collect()
+        };
+
+        let rows = strip_rows(&state);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains("Model fallback"), "{rows:?}");
+        assert!(rows[1].contains("Fast mode turned off"), "{rows:?}");
+        assert!(
+            help_hint(Focus::Transcript, false, true).contains("x dismiss"),
+            "the key is advertised while a notice is up"
+        );
+
+        state.dismissed_notices.insert("notice-1".into());
+        let rows = strip_rows(&state);
+        assert_eq!(rows.len(), 1, "the dismissed notice leaves the strip");
+        assert!(rows[0].contains("Fast mode turned off"), "{rows:?}");
+        let painted = render_rows(&state, 80, 24, true).join("\n");
+        assert!(
+            painted.contains("· warning: Model fallback: Switched to Sonnet."),
+            "the transcript row survives the dismissal: {painted}"
+        );
+
+        // A narrow terminal clips the text rather than painting under the `×`.
+        let narrow = render_rows(&state, 24, 24, true);
+        assert!(
+            narrow.iter().any(|row| row.contains('×')),
+            "the close target survives a narrow frame: {narrow:?}"
+        );
+
+        // The daemon retiring the notice must not leave the id behind.
+        state.transcript.session_notices.clear();
+        state.prune_dismissed_notices();
+        assert!(state.dismissed_notices.is_empty());
+    }
+
+    #[test]
+    fn notice_policy_hides_advisories_but_never_errors() {
+        use crate::session::config::{NoticeDisplay, NoticePolicy};
+
+        let notice = |id: &str, severity: &str| SessionNotice {
+            id: id.into(),
+            severity: severity.into(),
+            title: id.into(),
+            description: None,
+        };
+        let mut state = test_state();
+        state.transcript.session_notices = vec![
+            notice("info", "info"),
+            notice("warning", "warning"),
+            notice("error", "error"),
+        ];
+        let visible = |state: &StructuredViewState| -> Vec<String> {
+            state.visible_notices().map(|n| n.id.clone()).collect()
+        };
+
+        assert_eq!(visible(&state), ["info", "warning", "error"]);
+
+        for display in [NoticeDisplay::Hidden, NoticeDisplay::Timeout] {
+            state.notice_policy = NoticePolicy {
+                display,
+                timeout_secs: 0,
+            };
+            assert_eq!(visible(&state), ["error"], "{display:?}");
+        }
+
+        state.notice_policy = NoticePolicy {
+            display: NoticeDisplay::Timeout,
+            timeout_secs: 3600,
+        };
+        assert_eq!(visible(&state), ["info", "warning", "error"]);
     }
 
     fn line_text(line: &Line) -> String {
@@ -1758,25 +2096,58 @@ mod tests {
 
     #[test]
     fn approval_actions_and_hints() {
-        let text = line_text(&approval_actions_line(&Theme::default(), true, false));
-        for want in ["a allow once", "A always", "d deny"] {
-            assert!(text.contains(want), "{text:?}");
-        }
-        assert!(
-            !text.contains('[') && !text.contains(']'),
-            "button chrome: {text:?}"
-        );
+        use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
-        // A question offers answering instead of the permission vocabulary (#3741).
-        let text = line_text(&approval_actions_line(&Theme::default(), true, true));
-        assert!(
-            text.contains("a answer") && text.contains("d deny"),
-            "{text:?}"
-        );
-        assert!(!text.contains("always"), "{text:?}");
-        assert!(help_hint(Focus::Approval, true).contains("a answer"));
-        assert!(!help_hint(Focus::Approval, true).contains("always"));
-        assert!(help_hint(Focus::Approval, false).contains("A always"));
+        // Each clickable span must cover exactly its hint and fire its key's
+        // intent; a (choice, want) row per shelf variant.
+        for (choice, want) in [
+            (
+                false,
+                vec![
+                    ("a allow once", Intent::ResolveApproval(Decision::Allow)),
+                    ("A always", Intent::ResolveApproval(Decision::AllowAlways)),
+                    ("d deny", Intent::ResolveApproval(Decision::Deny)),
+                    ("Esc stop", Intent::CancelInFlight),
+                ],
+            ),
+            // A question offers answering instead of the permission vocabulary (#3741).
+            (
+                true,
+                vec![
+                    ("a answer", Intent::ResolveApproval(Decision::Allow)),
+                    ("d deny", Intent::ResolveApproval(Decision::Deny)),
+                    ("Esc stop", Intent::CancelInFlight),
+                ],
+            ),
+        ] {
+            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice);
+            let text = line_text(&line);
+            assert!(
+                !text.contains('[') && !text.contains(']'),
+                "button chrome: {text:?}"
+            );
+            let got: Vec<(String, Intent)> = buttons
+                .into_iter()
+                .map(|(offset, width, intent)| {
+                    let label = text
+                        .chars()
+                        .skip(offset as usize)
+                        .take(width as usize)
+                        .collect();
+                    (label, intent)
+                })
+                .collect();
+            let want: Vec<(String, Intent)> =
+                want.into_iter().map(|(l, i)| (l.to_string(), i)).collect();
+            assert_eq!(got, want, "choice={choice}");
+        }
+        // The preview shelf has no keyboard, so nothing is clickable.
+        assert!(approval_actions_line(&Theme::default(), false, false)
+            .1
+            .is_empty());
+        assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
+        assert!(!help_hint(Focus::Approval, true, false).contains("always"));
+        assert!(help_hint(Focus::Approval, false, false).contains("A always"));
     }
 
     #[test]
@@ -1819,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_message_renders_markdown_without_markers() {
+    fn message_lines_render_markdown_and_user_turns() {
         let lines = render_agent_message_lines("# Title\n\n**bold** and `code`");
         let text = joined(&lines);
         for marker in ["#", "**", "`"] {
@@ -1881,10 +2252,8 @@ mod tests {
             let lines = render_agent_message_lines(input);
             assert_eq!(joined(&lines), "…", "input {input:?}");
         }
-    }
 
-    #[test]
-    fn user_message_uses_one_chevron_and_no_background() {
+        // A user message takes one chevron and no background.
         let theme = crate::tui::styles::load_theme("empire");
         let lines = user_message_lines("first\nsecond", &theme);
         assert_eq!(joined(&lines), "› first\n  second");
@@ -1896,11 +2265,18 @@ mod tests {
 
     #[test]
     fn window_follows_selection_past_cap() {
-        assert_eq!(window_start(0, 3, 10), 0);
-        assert_eq!(window_start(9, 3, 10), 7);
+        // (selected, previous start) -> start: scroll only as far as needed.
+        for (selected, prev, want) in [(0, 0, 0), (9, 0, 7), (5, 4, 4), (3, 4, 3), (7, 9, 7)] {
+            assert_eq!(
+                window_start(selected, 3, 10, prev),
+                want,
+                "{selected} from {prev}"
+            );
+        }
         let cmds: Vec<AvailableCommand> = (0..10).map(|i| cmd(&format!("c{i}"), "")).collect();
         let area = Rect::new(0, 5, 20, 2);
-        let lines = window_rows(area, 8, 9, &cmds, |c| vec![format!("/{}", c.name)]);
+        let (first, lines) = window_rows(area, 8, 9, 0, &cmds, |c| vec![format!("/{}", c.name)]);
+        assert_eq!(first, 7);
         assert_eq!(lines.len(), 3, "capped by the rows above the composer");
         assert_eq!(line_text(&lines[2]), "▶ /c9");
     }
@@ -2006,9 +2382,24 @@ mod tests {
                 outcome: ElicitationOutcome::Accepted,
                 answers: vec![answer("Proceed?", "Yes"), answer("Mode", "Fast")],
             },
+            Event::ConversationCompactionSummary {
+                compaction_id: "c-1".into(),
+                text: "kept the codeword".into(),
+            },
+            Event::ConversationCompactionSummary {
+                compaction_id: "c-2".into(),
+                text: String::new(),
+            },
         ]);
         let out = joined(&transcript_lines(&t, &Theme::default(), None));
-        for want in ["working on it", "› Proceed?: Yes", "› Mode: Fast"] {
+        assert_eq!(out.matches("Compaction summary").count(), 1, "{out:?}");
+        for want in [
+            "working on it",
+            "› Proceed?: Yes",
+            "› Mode: Fast",
+            "· Compaction summary",
+            "kept the codeword",
+        ] {
             assert!(out.contains(want), "{out:?}");
         }
         assert!(
@@ -2039,7 +2430,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_diffs_win_over_args_derived_diff() {
+    fn edit_diffs_prefer_structured_previews_and_cap_at_budget() {
         use crate::acp::state::DiffPreview;
         let mut row = tool_row(
             "edit",
@@ -2067,6 +2458,22 @@ mod tests {
             assert!(out.contains(want), "{out:?}");
         }
         assert!(!out.contains("stale"), "{out:?}");
+
+        // An args-derived edit diff caps at its budget with a "more" footer.
+        let new_body: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let args =
+            serde_json::json!({ "file_path": "big.txt", "old_string": "", "new_string": new_body });
+        let lines = render_tool_lines(
+            &tool_row("edit", &args.to_string(), None),
+            &Theme::default(),
+            None,
+        );
+        let plus = lines
+            .iter()
+            .filter(|l| line_text(l).trim_start().starts_with("+ "))
+            .count();
+        assert_eq!(plus, TOOL_DIFF_MAX_LINES);
+        assert!(joined(&lines).contains("+10 more diff lines"));
     }
 
     /// (kind, args, completion, must contain, must not contain)
@@ -2151,24 +2558,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn edit_diff_caps_at_budget_with_more_footer() {
-        let new_body: String = (0..30).map(|i| format!("line {i}\n")).collect();
-        let args =
-            serde_json::json!({ "file_path": "big.txt", "old_string": "", "new_string": new_body });
-        let lines = render_tool_lines(
-            &tool_row("edit", &args.to_string(), None),
-            &Theme::default(),
-            None,
-        );
-        let plus = lines
-            .iter()
-            .filter(|l| line_text(l).trim_start().starts_with("+ "))
-            .count();
-        assert_eq!(plus, TOOL_DIFF_MAX_LINES);
-        assert!(joined(&lines).contains("+10 more diff lines"));
     }
 
     #[test]
@@ -2308,7 +2697,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_is_a_prompt_rail_and_preview_stays_calm() {
+    fn full_render_layout() {
         let rows = render_rows(&test_state(), 60, 12, true);
         let prompt = rows
             .iter()
@@ -2320,10 +2709,8 @@ mod tests {
         let rows = render_rows(&test_state(), 60, 12, false);
         assert!(rows[0].contains("○ s-1"), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Press Enter to reply")));
-    }
 
-    #[test]
-    fn metadata_card_is_compact_and_transcript_is_unframed() {
+        // The metadata card stays compact and the transcript is unframed.
         let mut state = test_state();
         state.transcript.session_title = Some("virtual-wardrobe".into());
         state.transcript.agent_name = Some("codex".into());
@@ -2340,6 +2727,7 @@ mod tests {
                 text: "Hello.".into(),
                 attachments: Vec::new(),
                 synthesized: false,
+                origin_plugin: None,
             },
             Event::AgentMessageChunk {
                 text: "What should we build?".into(),
@@ -2368,6 +2756,21 @@ mod tests {
         assert!(
             !prompt.starts_with('│') && !prompt.ends_with('│'),
             "{prompt:?}"
+        );
+
+        // A plugin-sent message names its sender; a typed one does not.
+        state.transcript.server_rows = server_rows(&[Event::UserPromptSent {
+            prompt_id: None,
+            text: "PR merged".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            origin_plugin: Some("cron".into()),
+        }]);
+        let rows = render_rows(&state, 80, 20, true);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("› [plugin cron] PR merged")),
+            "{rows:?}"
         );
     }
 }

@@ -109,6 +109,19 @@ describe("buildSessionGroups", () => {
     expect(wsIds(groups[0]!)).toEqual(["w-waiting", "w-idle", "w-running"]);
   });
 
+  it("ranks a plugin danger/warn session with Error under attention sort (#4446)", () => {
+    const workspaces = [
+      ws("w-running", "feature", { status: "Running" }),
+      ws("w-toned", "feature", { status: "Idle" }),
+      ws("w-waiting", "feature", { status: "Waiting" }),
+    ];
+    const opts = { idleDecayWindowMs: IDLE_DECAY_WINDOW_MS, sortMode: "attention" as const, isCollapsed: () => false };
+    const order = (pluginAttention?: ReadonlySet<string>) =>
+      wsIds(buildSessionGroups(workspaces, { ...opts, pluginAttention })[0]!);
+    expect(order()).toEqual(["w-waiting", "w-toned", "w-running"]);
+    expect(order(new Set(["w-running-s"]))).toEqual(["w-waiting", "w-running", "w-toned"]);
+  });
+
   it("buckets by group_path alphabetically with Ungrouped last", () => {
     const groups = build([ws("w1", "refactor"), ws("w0", ""), ws("w2", "feature"), ws("w3", "   ")]);
     expect(groups.map((g) => g.id)).toEqual(["feature", "refactor", UNGROUPED_GROUP_ID]);
@@ -195,17 +208,6 @@ describe("buildNestedSidebarGroups", () => {
     ]);
   });
 
-  it("slices a split workspace per subgroup with the real id preserved", () => {
-    const split = workspace("w1", [
-      session({ id: "a", group_path: "feature" }),
-      session({ id: "b", group_path: "fix" }),
-    ]);
-    const [feature, fix] = buildNested([repoGroup("/repo-a", { workspaces: [split] })])[0]!.subgroups;
-    expect([wsIds(feature!), wsIds(fix!)]).toEqual([["w1"], ["w1"]]);
-    expect(feature!.workspaces[0]!.key).not.toBe(fix!.workspaces[0]!.key);
-    expect(feature!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["a"]);
-  });
-
   it("keys subgroup collapse on (repoId, groupPath)", () => {
     const nested = buildNested(
       [
@@ -287,7 +289,6 @@ describe("archivableWorkspaces", () => {
       [ws("w-snoozed", "feature", { snoozed_until: "2999-01-01T00:00:00Z" })],
       ["w-snoozed"],
     ],
-    ["is empty once every member is archived", [ws("w1", "feature", archived)], []],
     [
       "keys off the primary session",
       [

@@ -216,13 +216,15 @@ impl HomeView {
             selected_group: None,
             selected_group_profile: None,
             view_mode,
+            show_last_prompt: false,
+            last_prompt_cache: None,
+            last_prompt_slot: last_prompt::new_slot(),
+            last_prompt_in_flight: false,
             sort_order,
             group_by,
             row_tag_mode: resolved.session.row_tag,
-            sidebar_position: user_config
-                .as_ref()
-                .map(|c| c.session.sidebar_position)
-                .unwrap_or_default(),
+            show_activity_age: resolved.session.show_activity_age,
+            sidebar_position: resolved.session.sidebar_position,
             agent_clipboard_forward: resolved.tmux.clipboard
                 != crate::session::config::TmuxSettingMode::Disabled,
             hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks::default(),
@@ -329,10 +331,12 @@ impl HomeView {
             pending_stop_terminal: None,
             pending_stop_tool: None,
             pending_image_pull: None,
+            confirm_checked: Vec::new(),
             pending_switch_view_session: None,
             pending_daemon_start_session: None,
             structured_preview: None,
             structured_preview_pending: false,
+            structured_transcript_painted: false,
             pending_force_remove_session: None,
             pending_trash_session: None,
             pending_dialog_click_action: None,
@@ -344,6 +348,7 @@ impl HomeView {
             status_poller: StatusPoller::new(),
             pending_status_refresh: false,
             show_diagnostics: resolved.session.show_diagnostics_pane,
+            show_shortcut_bar: resolved.session.show_shortcut_bar,
             metrics_poller: crate::tui::metrics_poller::MetricsPoller::new(),
             pending_metrics_refresh: false,
             metrics: crate::process::metrics::MetricsSnapshot::default(),
@@ -366,8 +371,14 @@ impl HomeView {
             daemon_sidebar: resolved.session.daemon_sidebar,
             sidebar_source: crate::tui::session_feed::SidebarSource::Storage,
             deletion_poller: DeletionPoller::new(),
+            deletes_in_flight: HashMap::new(),
+            failed_deletes: HashMap::new(),
             stop_poller: StopPoller::new(),
             trash_poller: crate::tui::trash_poller::TrashPoller::new(),
+            drop_poller: crate::tui::worker::TrackedWorker::spawn(
+                "aoe-drop-poller",
+                super::operations::perform_drop,
+            ),
             reconcile_poller: make_reconcile(),
             startup_recovery_gate: None,
             pending_reconcile_reload: false,
@@ -382,7 +393,7 @@ impl HomeView {
             attach_project_poller: crate::tui::attach_project_poller::AttachProjectPoller::new(),
             attach_project_in_flight: std::collections::HashSet::new(),
             creation_poller: CreationPoller::new(),
-            creation_cancelled: false,
+            creation_cancel: None,
             on_launch_hooks_ran: HashSet::new(),
             creating_hook_progress: HashMap::new(),
             creating_stub_id: None,
@@ -416,6 +427,11 @@ impl HomeView {
             confirm_before_quit,
             host_tab_title,
             active_tui_count: 1,
+            serve_badge: None,
+            serve_probe: crate::tui::worker::Worker::spawn("aoe-serve-probe", |()| {
+                crate::cli::serve::serve_badge()
+            }),
+            serve_probe_in_flight: false,
             idle_decay_window,
             settings_view: None,
             settings_close_confirm: false,
@@ -443,6 +459,8 @@ impl HomeView {
                 .and_then(|c| c.app_state.archived_section_collapsed)
                 .unwrap_or(true),
             trashed_section_collapsed: true,
+            hide_stopped_in_groups: false,
+            group_totals: HashMap::new(),
             recovery_rx: None,
             recovery_lock: None,
             recovery_in_flight: std::collections::HashSet::new(),
@@ -554,7 +572,7 @@ impl HomeView {
         }
 
         view.refresh_registered_projects();
-        view.flat_items = view.build_flat_items();
+        view.refresh_flat_items();
         view.update_selected();
         // Disk subscriptions stay scoped to the loaded storages: in single-profile mode
         // the user opted into that profile's instance state only. Sorted so the
@@ -591,6 +609,7 @@ impl HomeView {
             }
         };
         view.rewire_config_subscriptions(&initial_config_profiles);
+        view.refresh_shortcut_bar_tip();
         Ok(view)
     }
 
@@ -601,6 +620,7 @@ impl HomeView {
     /// `refresh_from_config`.
     pub fn reload(&mut self) -> anyhow::Result<()> {
         self.refresh_status_hook_config_cache();
+        self.refresh_shortcut_bar_tip();
         self.reload_storage_only()
     }
 

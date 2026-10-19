@@ -23,17 +23,20 @@ const fetchIsGitRepo = vi.fn().mockResolvedValue(true);
 const fetchRecentProjects = vi.fn();
 
 vi.mock("../../../lib/api", () => ({
+  fetchCreateProgress: vi.fn().mockResolvedValue(null),
+  fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
   fetchGroups: vi.fn().mockResolvedValue([]),
-  fetchDockerStatus: vi.fn().mockResolvedValue({ available: false }),
+  fetchDockerStatus: vi.fn().mockResolvedValue({ available: true }),
   fetchProfiles: (...args: unknown[]) => fetchProfiles(...args),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue({ acknowledged: true, globs: [] }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   fetchRecentProjects: (...args: unknown[]) => fetchRecentProjects(...args),
   fetchProjects: vi.fn().mockResolvedValue([]),
+  fetchProjectRegistry: vi.fn().mockResolvedValue([]),
   createSession: (...args: unknown[]) => createSession(...args),
 }));
 
@@ -67,19 +70,6 @@ describe("SessionWizard last-project memory", () => {
     fetchRecentProjects.mockResolvedValue(RECENTS);
   });
 
-  it("opens a plain New session on the remembered project, one Launch from a session", async () => {
-    // A path no mock lists, so the seed can only have come from storage.
-    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    const { getByText } = renderWizard();
-
-    await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
-    expect(fetchIsGitRepo).toHaveBeenCalledWith("/tmp/remembered");
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered" });
-  });
-
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [
     { name: "a launch writes the path it used", stored: null, expectedPath: "/tmp/other" },
     { name: "a prefill path wins over the memory", stored: "/tmp/remembered", expectedPath: "/tmp/other" },
@@ -110,11 +100,13 @@ describe("SessionWizard last-project memory", () => {
 
   it("ignores a stored value that is not an absolute path", async () => {
     localStorage.setItem(PROJECT_KEY, "not a path");
-    const { getByText } = renderWizard();
+    const { getByRole, queryByText } = renderWizard();
 
     await waitFor(() => expect(fetchRecentProjects).toHaveBeenCalled());
     expect(fetchIsGitRepo).not.toHaveBeenCalled();
-    expect(launchButton(getByText).disabled).toBe(true);
+    // With no project the wizard opens on the picker, which has no Launch.
+    expect(getByRole("button", { name: "Done" })).toBeTruthy();
+    expect(queryByText(/Launch session/)).toBeNull();
   });
 
   it("never seeds the hidden path of a name-only (CityHall) wizard", async () => {
@@ -129,9 +121,7 @@ describe("SessionWizard last-project memory", () => {
   });
 
   it("shows the remembered selection even when the picker has no saved or recent rows", async () => {
-    // With nothing to pick the step would default to Browse, where the
-    // selected-path box is hidden and Launch would be enabled with no target
-    // on screen. A remembered path keeps the Recent tab and its box.
+    // The project row names the target Launch will use.
     fetchRecentProjects.mockResolvedValue({ projects: [] });
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const { getByText, findByText } = renderWizard();

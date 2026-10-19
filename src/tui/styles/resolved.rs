@@ -257,6 +257,16 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-text-secondary".into(), hex(theme.hint));
     css.insert("--color-text-muted".into(), hex(theme.hint));
     css.insert("--color-text-dim".into(), hex(theme.dimmed));
+    // Dimmed lifted to body-text AA, for small text that cannot use the raw slot.
+    css.insert(
+        "--color-text-subtle".into(),
+        hex(lift_until(
+            theme.dimmed,
+            bg,
+            &[bg, elevated_1],
+            TEXT_CONTRAST_RATIO,
+        )),
+    );
     css.insert("--color-text-bright".into(), hex(theme.title));
 
     // Status colors map directly onto the TUI's semantic fields.
@@ -269,6 +279,16 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-status-idle".into(), hex(theme.idle));
     css.insert("--color-status-unread".into(), hex(theme.unread));
     css.insert("--color-status-error".into(), hex(theme.error));
+    // Some theme reds are a hue, not readable text, on the surfaces below.
+    css.insert(
+        "--color-status-error-text".into(),
+        hex(lift_until(
+            theme.error,
+            bg,
+            &[bg, elevated_1],
+            TEXT_CONTRAST_RATIO,
+        )),
+    );
     css.insert(
         "--color-status-starting".into(),
         hex(mix(theme.waiting, BLACK, 0.1)),
@@ -297,6 +317,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-terminal-active".into(), hex(theme.terminal_active));
     css.insert("--color-branch".into(), hex(theme.branch));
     css.insert("--color-sandbox".into(), hex(theme.sandbox));
+    css.insert("--color-favorite".into(), hex(theme.favorite));
 
     CssVarProjection { css_vars: css }
 }
@@ -403,6 +424,7 @@ fn rgba(c: Color, alpha: f32) -> String {
 
 /// WCAG 1.4.11 floor for non-text UI indicators.
 const NON_TEXT_CONTRAST_RATIO: f32 = 3.0;
+const TEXT_CONTRAST_RATIO: f32 = 4.5;
 
 /// Alpha of the multi-selection tint the sidebar lays under a row that is
 /// open and selected at once (`bg-brand-500/15` in
@@ -416,15 +438,17 @@ const SELECTION_TINT_ALPHA: f32 = 0.15;
 /// measured rather than taken from the declared appearance, so a theme whose
 /// `appearance` disagrees with its background still lifts the right way.
 fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
-    let pole = readable_on(bg);
     let surfaces = [bg, fill, composite(accent, fill, SELECTION_TINT_ALPHA)];
+    lift_until(accent, bg, &surfaces, NON_TEXT_CONTRAST_RATIO)
+}
+
+/// `color` mixed toward `bg`'s readable pole in 10% steps until it clears
+/// `floor` against every surface.
+fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
+    let pole = readable_on(bg);
     (0..=10)
-        .map(|step| mix(accent, pole, step as f32 / 10.0))
-        .find(|c| {
-            surfaces
-                .iter()
-                .all(|s| contrast_ratio(*c, *s) >= NON_TEXT_CONTRAST_RATIO)
-        })
+        .map(|step| mix(color, pole, step as f32 / 10.0))
+        .find(|c| surfaces.iter().all(|s| contrast_ratio(*c, *s) >= floor))
         .unwrap_or(pole)
 }
 
@@ -467,51 +491,14 @@ mod tests {
     use crate::tui::styles::builtin_theme_names;
 
     #[test]
-    fn resolve_all_builtins() {
+    fn resolve_builtins_and_fallback() {
         for name in builtin_theme_names() {
             let r = resolve_theme(name);
             assert_eq!(r.name, name);
             assert_eq!(r.source, ResolvedThemeSource::Builtin);
-            assert!(
-                r.web.css_vars.contains_key("--color-surface-900"),
-                "{name}: web projection missing surface-900"
-            );
-            assert!(
-                r.terminal.css_vars.contains_key("--term-bg"),
-                "{name}: terminal projection missing term-bg"
-            );
-            assert!(
-                !r.syntax.shiki_theme.is_empty(),
-                "{name}: shiki theme empty"
-            );
-        }
-    }
-
-    #[test]
-    fn catppuccin_latte_resolves_as_light() {
-        let r = resolve_theme("catppuccin-latte");
-        assert_eq!(r.appearance, ThemeAppearance::Light);
-        assert_eq!(r.syntax.shiki_theme, "catppuccin-latte");
-    }
-
-    #[test]
-    fn dracula_resolves_as_dark_with_shiki_dracula() {
-        let r = resolve_theme("dracula");
-        assert_eq!(r.appearance, ThemeAppearance::Dark);
-        assert_eq!(r.syntax.shiki_theme, "dracula");
-    }
-
-    #[test]
-    fn unknown_theme_resolves_to_fallback() {
-        let r = resolve_theme("does-not-exist");
-        assert_eq!(r.source, ResolvedThemeSource::Fallback);
-        assert_eq!(r.name, "zinc");
-    }
-
-    #[test]
-    fn css_vars_are_valid_hex() {
-        for name in builtin_theme_names() {
-            let r = resolve_theme(name);
+            assert!(r.web.css_vars.contains_key("--color-surface-900"), "{name}");
+            assert!(r.terminal.css_vars.contains_key("--term-bg"), "{name}");
+            assert!(!r.syntax.shiki_theme.is_empty(), "{name}");
             for (key, value) in r.web.css_vars.iter().chain(r.terminal.css_vars.iter()) {
                 if key == "--term-selection-bg" {
                     assert!(
@@ -521,18 +508,26 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    value.starts_with('#') && value.len() == 7,
-                    "{name}: var {key} = {value} not a #rrggbb"
-                );
-                assert!(
-                    value
-                        .chars()
-                        .skip(1)
-                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                    "{name}: var {key} = {value} contains non-hex or uppercase",
+                    value.len() == 7
+                        && value.starts_with('#')
+                        && value
+                            .chars()
+                            .skip(1)
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "{name}: var {key} = {value} not a lowercase #rrggbb"
                 );
             }
         }
+        let latte = resolve_theme("catppuccin-latte");
+        assert_eq!(latte.appearance, ThemeAppearance::Light);
+        assert_eq!(latte.syntax.shiki_theme, "catppuccin-latte");
+        let dracula = resolve_theme("dracula");
+        assert_eq!(dracula.appearance, ThemeAppearance::Dark);
+        assert_eq!(dracula.syntax.shiki_theme, "dracula");
+
+        let r = resolve_theme("does-not-exist");
+        assert_eq!(r.source, ResolvedThemeSource::Fallback);
+        assert_eq!(r.name, "zinc");
     }
 
     #[test]
@@ -567,54 +562,65 @@ mod tests {
         // / surface-800 lift toward white. Sanity-check the ordering by
         // luminance on Catppuccin Latte vs Empire.
         let light = resolve_theme("catppuccin-latte");
-        let bg_light = parse_hex(light.web.css_vars.get("--color-surface-900").unwrap());
-        let elevated_light = parse_hex(light.web.css_vars.get("--color-surface-850").unwrap());
+        let bg_light = light.web.css_vars.get("--color-surface-900").unwrap();
+        let elevated_light = light.web.css_vars.get("--color-surface-850").unwrap();
         assert!(
-            luminance_of_hex(&elevated_light) >= luminance_of_hex(&bg_light),
+            luminance_of_hex(elevated_light) >= luminance_of_hex(bg_light),
             "light theme: surface-850 ({elevated_light}) should be >= surface-900 ({bg_light})"
         );
 
         let dark = resolve_theme("empire");
-        let bg_dark = parse_hex(dark.web.css_vars.get("--color-surface-900").unwrap());
-        let deeper_dark = parse_hex(dark.web.css_vars.get("--color-surface-950").unwrap());
+        let bg_dark = dark.web.css_vars.get("--color-surface-900").unwrap();
+        let deeper_dark = dark.web.css_vars.get("--color-surface-950").unwrap();
         assert!(
-            luminance_of_hex(&deeper_dark) <= luminance_of_hex(&bg_dark),
+            luminance_of_hex(deeper_dark) <= luminance_of_hex(bg_dark),
             "dark theme: surface-950 ({deeper_dark}) should be <= surface-900 ({bg_dark})"
         );
     }
 
     #[test]
-    fn brand_button_pair_keeps_contrast_in_light_theme() {
-        let theme = resolve_theme("catppuccin-latte");
-        let fg = color_from_hex(theme.web.css_vars.get("--color-brand-100").unwrap());
-        let bg = color_from_hex(theme.web.css_vars.get("--color-brand-900").unwrap());
-        let surface = color_from_hex(theme.web.css_vars.get("--color-surface-900").unwrap());
-        let composited_bg = composite(bg, surface, 0.4);
-
+    fn builtins_clear_contrast_floors() {
+        let latte = resolve_theme("catppuccin-latte");
+        let fg = color_from_hex(latte.web.css_vars.get("--color-brand-100").unwrap());
+        let bg = color_from_hex(latte.web.css_vars.get("--color-brand-900").unwrap());
+        let surface = color_from_hex(latte.web.css_vars.get("--color-surface-900").unwrap());
         assert!(
-            contrast_ratio(fg, composited_bg) >= 4.5,
+            contrast_ratio(fg, composite(bg, surface, 0.4)) >= 4.5,
             "catppuccin-latte: text-brand-100 must remain readable on bg-brand-900/40"
         );
-    }
 
-    #[test]
-    fn session_active_frame_clears_non_text_contrast_for_all_builtins() {
         for name in builtin_theme_names() {
             let theme = resolve_theme(name);
-            let frame = color_from_hex(theme.web.css_vars.get("--color-session-active").unwrap());
-            let fill = color_from_hex(theme.web.css_vars.get("--color-surface-800").unwrap());
-            let accent = color_from_hex(theme.web.css_vars.get("--color-brand-500").unwrap());
+            let var = |k: &str| color_from_hex(theme.web.css_vars.get(k).unwrap());
+            assert!(
+                contrast_ratio(var("--color-text-on-brand"), var("--color-brand-600")) >= 4.5,
+                "{name}: color-text-on-brand must remain readable on brand-600"
+            );
+            // Status error text, and the session notices strip's body text, sit on
+            // these solid surfaces.
+            for fg in [
+                "--color-status-error-text",
+                "--color-text-primary",
+                "--color-text-subtle",
+            ] {
+                for surface in ["--color-surface-900", "--color-surface-850"] {
+                    let ratio = contrast_ratio(var(fg), var(surface));
+                    assert!(
+                        ratio >= TEXT_CONTRAST_RATIO,
+                        "{name}: {fg} on {surface} is {ratio:.2}, below body-text AA"
+                    );
+                }
+            }
+            let frame = var("--color-session-active");
+            let fill = var("--color-surface-800");
             // The third surface is the fill an open row takes while it is also
             // multi-selected: `bg-brand-500/15` over the sidebar's surface-800.
             let surfaces = [
-                (
-                    "surface-900",
-                    color_from_hex(theme.web.css_vars.get("--color-surface-900").unwrap()),
-                ),
+                ("surface-900", var("--color-surface-900")),
                 ("surface-800", fill),
                 (
                     "surface-800 + selection tint",
-                    composite(accent, fill, SELECTION_TINT_ALPHA),
+                    composite(var("--color-brand-500"), fill, SELECTION_TINT_ALPHA),
                 ),
             ];
             for (label, bg) in surfaces {
@@ -669,19 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn on_brand_token_keeps_contrast_for_all_builtins() {
-        for name in builtin_theme_names() {
-            let theme = resolve_theme(name);
-            let fg = color_from_hex(theme.web.css_vars.get("--color-text-on-brand").unwrap());
-            let bg = color_from_hex(theme.web.css_vars.get("--color-brand-600").unwrap());
-            assert!(
-                contrast_ratio(fg, bg) >= 4.5,
-                "{name}: color-text-on-brand must remain readable on brand-600"
-            );
-        }
-    }
-
-    #[test]
     fn on_brand_token_uses_wcag_contrast_for_custom_mid_amber() {
         let theme = Theme {
             accent: Color::Rgb(0xb6, 0x76, 0x08),
@@ -703,9 +696,6 @@ mod tests {
         );
     }
 
-    fn parse_hex(s: &str) -> String {
-        s.to_string()
-    }
     fn luminance_of_hex(hex: &str) -> f32 {
         let s = hex.trim_start_matches('#');
         let r = u8::from_str_radix(&s[0..2], 16).unwrap();
@@ -817,6 +807,7 @@ mod tests {
                     | "terminal-active"
                     | "branch"
                     | "sandbox"
+                    | "favorite"
             )
     }
 }

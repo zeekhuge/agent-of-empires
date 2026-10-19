@@ -19,6 +19,8 @@ export interface AcpSessionMockOptions {
   about?: Record<string, unknown>;
   /** Report the session trashed with a stopped worker (#2529). */
   trashedAt?: string;
+  /** Report the session archived with a stopped worker (#4116). */
+  archivedAt?: string;
 }
 
 export interface AcpSessionMock {
@@ -178,7 +180,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             project_path: `/tmp/${title}`,
             group_path: "/tmp",
             tool: "claude",
-            status: opts.trashedAt ? "Stopped" : "Running",
+            status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
             yolo_mode: false,
             created_at: new Date().toISOString(),
             last_accessed_at: null,
@@ -189,9 +191,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             has_terminal: true,
             profile: "default",
             trashed_at: opts.trashedAt ?? null,
+            archived_at: opts.archivedAt ?? null,
             workspace_repos: [],
             view: "structured",
-            acp_worker_state: opts.trashedAt ? "stopped" : "running",
+            acp_worker_state: opts.trashedAt || opts.archivedAt ? "stopped" : "running",
             claude_fullscreen: false,
           },
         ],
@@ -319,12 +322,6 @@ export function toolCallStarted(tc: { id: string; name: string; kind: string; ar
   };
 }
 
-export function toolCallCompleted(fields: { tool_call_id: string; is_error: boolean; content: string }) {
-  return {
-    ToolCallCompleted: { ...fields, completed_at: new Date().toISOString() },
-  };
-}
-
 export function backgroundAgentLaunched(fields: {
   agent_id: string;
   tool_call_id: string;
@@ -339,10 +336,6 @@ export function backgroundAgentLaunched(fields: {
 
 export function configOptionsUpdated(options: unknown[]) {
   return { ConfigOptionsUpdated: { options } };
-}
-
-export function configOptionSwitchFailed(config_id: string, value: string, reason: string) {
-  return { ConfigOptionSwitchFailed: { config_id, value, reason } };
 }
 
 export function usageUpdated(usage: { used: number; size: number; cost: { amount: number; currency: string } | null }) {

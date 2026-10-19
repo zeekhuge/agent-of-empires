@@ -102,6 +102,34 @@ pub(super) fn captured_rate_limit_resets_at(
         .max()
 }
 
+/// A turn nobody prompted ends without an error, so a still-future rejected
+/// window is the only evidence it ended on the limit. Drains the captures under
+/// one lock so a window recorded meanwhile is never cleared unobserved.
+pub(super) fn take_rate_limit_from_captured_rejection(
+    captures: &std::sync::Mutex<HashMap<String, i64>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<RateLimitInfo> {
+    let drained = std::mem::take(&mut *captures.lock().expect("rate-limit capture mutex poisoned"));
+    drained
+        .values()
+        .filter_map(|secs| chrono::DateTime::from_timestamp(*secs, 0))
+        .filter(|dt| *dt > now)
+        .max()
+        .map(|resets_at| RateLimitInfo {
+            status: "usage limit reached".to_string(),
+            resets_at: Some(resets_at),
+            kind: "rate_limit".to_string(),
+        })
+}
+
+/// Captures belong to the turn that observed them, so each turn boundary drops them.
+pub(super) fn clear_captured_rejections(captures: &std::sync::Mutex<HashMap<String, i64>>) {
+    captures
+        .lock()
+        .expect("rate-limit capture mutex poisoned")
+        .clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,10 +166,8 @@ mod tests {
         assert!(classify_rate_limit_error(&err("closed", Some(internal)), None).is_none());
         let invalid = agent_client_protocol::Error::invalid_params();
         assert!(classify_rate_limit_error(&invalid, None).is_none());
-    }
 
-    #[test]
-    fn classify_rate_limit_from_message_matches_acp_fingerprint() {
+        // The same fingerprint inside a flattened error message.
         let captured = chrono::Utc::now() + chrono::Duration::minutes(20);
         for msg in [
             "ACP connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
@@ -155,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_rejection_from_meta_cases() {
+    fn rate_limit_reset_windows() {
         let secs = 4_102_444_800_i64;
         let meta = |value| {
             Some(serde_json::Map::from_iter([(
@@ -200,29 +226,32 @@ mod tests {
         for (meta, want) in cases {
             assert_eq!(rate_limit_rejection_from_meta(&meta), want, "{meta:?}");
         }
-    }
 
-    #[test]
-    fn captured_rate_limit_resets_at_takes_the_last_future_window() {
-        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let five_hour = now + chrono::Duration::hours(2);
-        let seven_day = now + chrono::Duration::days(3);
-        let past = now - chrono::Duration::minutes(1);
-        let cases = [
-            (vec![five_hour, seven_day], Some(seven_day)),
-            (vec![five_hour, past], Some(five_hour)),
-            (vec![], None),
-            (vec![past], None),
-        ];
-        for (resets, want) in cases {
-            let captures = std::sync::Mutex::new(
-                resets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, dt)| (i.to_string(), dt.timestamp()))
-                    .collect(),
-            );
-            assert_eq!(captured_rate_limit_resets_at(&captures, now), want);
+        {
+            let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+            let five_hour = now + chrono::Duration::hours(2);
+            let seven_day = now + chrono::Duration::days(3);
+            let past = now - chrono::Duration::minutes(1);
+            let cases = [
+                (vec![five_hour, seven_day], Some(seven_day)),
+                (vec![five_hour, past], Some(five_hour)),
+                (vec![], None),
+                (vec![past], None),
+            ];
+            for (resets, want) in cases {
+                let captures = std::sync::Mutex::new(
+                    resets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, dt)| (i.to_string(), dt.timestamp()))
+                        .collect(),
+                );
+                assert_eq!(captured_rate_limit_resets_at(&captures, now), want);
+                let info = take_rate_limit_from_captured_rejection(&captures, now);
+                assert_eq!(info.as_ref().and_then(|i| i.resets_at), want);
+                assert!(info.is_none_or(|i| i.kind == "rate_limit"));
+                assert!(take_rate_limit_from_captured_rejection(&captures, now).is_none());
+            }
         }
     }
 

@@ -5,20 +5,14 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
 /// Cap how many lines we read per file when extracting metadata.
 const MAX_SCAN_LINES: usize = 400;
 
-/// Cap how many sessions the picker shows.
-pub const MAX_SESSIONS: usize = 200;
-
 /// A discovered Claude Code session, summarized for the import picker.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeSessionSummary {
     /// The on-disk session id (filename stem). Fed to `session/load`.
     pub session_id: String,
-    #[serde(skip)]
     pub config_dir: PathBuf,
     /// The working directory recorded in the transcript. The structured
     /// session must run here for `claude --resume` to resolve the file.
@@ -45,67 +39,8 @@ fn claude_config_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude"))
 }
 
-/// Literal directory tokens derived from the worktree path templates, e.g. `"-worktrees"` from
-/// `"../{repo-name}-worktrees/{branch}"` and `"-workspace-"` from
-/// `"../{branch}-workspace-{session-id}"`.
-fn worktree_dir_markers() -> Vec<String> {
-    let cfg = crate::session::Config::load_or_warn();
-    let mut markers = Vec::new();
-    for tmpl in [
-        cfg.worktree.path_template.as_str(),
-        cfg.worktree.workspace_path_template.as_str(),
-    ] {
-        for seg in tmpl.split('/') {
-            let lit = strip_placeholders(seg);
-            if lit.len() >= 3 && lit != ".." && !markers.contains(&lit) {
-                markers.push(lit);
-            }
-        }
-    }
-    markers
-}
-
-/// Remove `{placeholder}` spans from a template path segment, leaving the
-/// literal text (e.g. `"{repo-name}-worktrees"` -> `"-worktrees"`).
-fn strip_placeholders(seg: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0u32;
-    for c in seg.chars() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// True when `cwd` is an AoE scratch directory (`<app_dir>/scratch/<id>`), regardless of namespace.
-fn cwd_is_aoe_scratch(cwd: &str) -> bool {
-    let comps: Vec<&str> = Path::new(cwd)
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-    comps
-        .windows(2)
-        .any(|w| w[0].contains("agent-of-empires") && w[1] == "scratch")
-}
-
-/// True when any directory component of `cwd` contains a worktree marker.
-fn cwd_under_worktree(cwd: &str, markers: &[String]) -> bool {
-    if markers.is_empty() {
-        return false;
-    }
-    Path::new(cwd).components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|name| markers.iter().any(|m| name.contains(m.as_str())))
-    })
-}
-
-/// Scan all discoverable Claude Code sessions, newest first (uncapped; the endpoint applies
-/// `MAX_SESSIONS` after ownership filtering).
+/// Scan all discoverable Claude Code sessions, newest first and unfiltered; callers drop owned
+/// ones with [`crate::session::import::Owned`].
 pub fn scan_sessions() -> Vec<ClaudeSessionSummary> {
     let Some(config_dir) = claude_config_dir() else {
         return Vec::new();
@@ -119,7 +54,6 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
     let Ok(project_dirs) = fs::read_dir(&projects) else {
         return Vec::new();
     };
-    let worktree_markers = worktree_dir_markers();
 
     let mut out = Vec::new();
     for project in project_dirs.flatten() {
@@ -136,15 +70,6 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
                 continue;
             }
             if let Some(summary) = summarize_file(&fpath, config_dir) {
-                // Scratch sessions live under `<app_dir>/scratch/<id>`.
-                if cwd_is_aoe_scratch(&summary.cwd) {
-                    continue;
-                }
-                // AoE creates session worktrees under a directory named by the worktree path
-                // template (e.g. "<repo>-worktrees").
-                if cwd_under_worktree(&summary.cwd, &worktree_markers) {
-                    continue;
-                }
                 out.push(summary);
             }
         }
@@ -166,6 +91,22 @@ pub fn sessions_under_paths(
             roots.iter().any(|r| cwd.starts_with(r))
         })
         .collect()
+}
+
+impl From<ClaudeSessionSummary> for crate::session::import::ImportableSession {
+    fn from(s: ClaudeSessionSummary) -> Self {
+        let updated_at = (s.last_modified_ms > 0)
+            .then(|| chrono::DateTime::from_timestamp_millis(s.last_modified_ms as i64))
+            .flatten()
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        Self {
+            session_id: s.session_id,
+            cwd: s.cwd,
+            title: s.title,
+            updated_at,
+            cwd_exists: s.cwd_exists,
+        }
+    }
 }
 
 /// Build a summary for one `.jsonl` file. Returns `None` when the file has no
@@ -274,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_cwd_and_title_skipping_noise() {
+    fn summarize_file_reads_cwd_and_title_and_flags_missing_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         let real_cwd = tmp.path().join("work");
         fs::create_dir(&real_cwd).unwrap();
@@ -298,27 +239,37 @@ mod tests {
         assert_eq!(s.cwd, cwd_str);
         assert_eq!(s.title.as_deref(), Some("Fix the spinner bug please"));
         assert!(s.cwd_exists);
+
+        let path = write_jsonl(
+            tmp.path(),
+            "abc",
+            &[
+                r#"{"type":"user","cwd":"/nonexistent/path/xyz","message":{"role":"user","content":"hi"}}"#,
+            ],
+        );
+        let s = summarize_file(&path, path.parent().unwrap()).unwrap();
+        assert_eq!(s.cwd, "/nonexistent/path/xyz");
+        assert!(!s.cwd_exists, "a missing cwd is flagged, not dropped");
+        assert_eq!(s.title.as_deref(), Some("hi"));
+
+        let path = write_jsonl(
+            tmp.path(),
+            "nocwd",
+            &[r#"{"type":"last-prompt","sessionId":"nocwd"}"#],
+        );
+        assert!(summarize_file(&path, path.parent().unwrap()).is_none());
     }
 
     #[test]
-    fn title_keeps_angle_bracket_prompts_and_skips_only_wrappers() {
-        assert_eq!(
-            displayable_user_text("<div> is rendering wrong"),
-            Some("<div> is rendering wrong")
-        );
-        assert_eq!(
-            displayable_user_text("<local-command-caveat>x</local-command-caveat>"),
-            None
-        );
-        assert_eq!(
-            displayable_user_text("<command-name>/foo</command-name>"),
-            None
-        );
-        assert_eq!(displayable_user_text("   "), None);
-    }
-
-    #[test]
-    fn title_picks_first_real_text_part_after_wrapper() {
+    fn title_skips_only_command_wrappers() {
+        for (text, expected) in [
+            ("<div> is rendering wrong", Some("<div> is rendering wrong")),
+            ("<local-command-caveat>x</local-command-caveat>", None),
+            ("<command-name>/foo</command-name>", None),
+            ("   ", None),
+        ] {
+            assert_eq!(displayable_user_text(text), expected, "{text:?}");
+        }
         let record = serde_json::json!({
             "type": "user",
             "message": { "role": "user", "content": [
@@ -330,74 +281,6 @@ mod tests {
             extract_user_title(&record).as_deref(),
             Some("Actually fix the bug")
         );
-    }
-
-    #[test]
-    fn missing_cwd_dir_flagged_not_dropped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = write_jsonl(
-            tmp.path(),
-            "abc",
-            &[
-                r#"{"type":"user","cwd":"/nonexistent/path/xyz","message":{"role":"user","content":"hi"}}"#,
-            ],
-        );
-        let s = summarize_file(&path, path.parent().unwrap()).unwrap();
-        assert_eq!(s.cwd, "/nonexistent/path/xyz");
-        assert!(!s.cwd_exists);
-        assert_eq!(s.title.as_deref(), Some("hi"));
-    }
-
-    #[test]
-    fn strip_placeholders_leaves_literal() {
-        assert_eq!(strip_placeholders("{repo-name}-worktrees"), "-worktrees");
-        assert_eq!(strip_placeholders("{branch}"), "");
-        assert_eq!(strip_placeholders(".."), "..");
-    }
-
-    #[test]
-    fn cwd_under_worktree_matches_worktree_and_workspace_dirs() {
-        let markers = vec!["-worktrees".to_string(), "-workspace-".to_string()];
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/agent-of-empires-worktrees/Saracens",
-            &markers
-        ));
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/agent-of-empires-worktrees/Saracens/sub",
-            &markers
-        ));
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/soft-close-grace-window-workspace-55406399",
-            &markers
-        ));
-        assert!(!cwd_under_worktree("/Users/me/projects/alpha", &markers));
-        assert!(!cwd_under_worktree("/Users/me/projects/alpha", &[]));
-    }
-
-    #[test]
-    fn aoe_scratch_detected_in_both_namespaces() {
-        assert!(cwd_is_aoe_scratch(
-            "/Users/me/.agent-of-empires/scratch/5c8d250f60ec4328"
-        ));
-        assert!(cwd_is_aoe_scratch(
-            "/Users/me/.agent-of-empires-dev/scratch/abcd"
-        ));
-        assert!(cwd_is_aoe_scratch(
-            "/home/me/.config/agent-of-empires/scratch/abcd"
-        ));
-        assert!(!cwd_is_aoe_scratch("/Users/me/projects/scratch"));
-        assert!(!cwd_is_aoe_scratch("/Users/me/projects/alpha"));
-    }
-
-    #[test]
-    fn no_cwd_means_unimportable_skipped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = write_jsonl(
-            tmp.path(),
-            "nocwd",
-            &[r#"{"type":"last-prompt","sessionId":"nocwd"}"#],
-        );
-        assert!(summarize_file(&path, path.parent().unwrap()).is_none());
     }
 
     fn summary(id: &str, cwd: &str) -> ClaudeSessionSummary {
@@ -412,34 +295,20 @@ mod tests {
     }
 
     #[test]
-    fn sessions_under_paths_is_component_aware() {
+    fn sessions_under_paths_is_component_aware_and_matches_any_root() {
         let sessions = vec![
             summary("a", "/home/me/app"),
             summary("b", "/home/me/app/sub/deep"),
             summary("c", "/home/me/app-v2"),
             summary("d", "/home/me/other"),
+            summary("e", "/p/three/z"),
         ];
-        let roots = vec![PathBuf::from("/home/me/app")];
+        let roots = vec![PathBuf::from("/home/me/app"), PathBuf::from("/p/three")];
         let kept: Vec<_> = sessions_under_paths(sessions, &roots)
             .into_iter()
             .map(|s| s.session_id)
             .collect();
-        assert_eq!(kept, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn sessions_under_paths_matches_any_root() {
-        let sessions = vec![
-            summary("a", "/p/one/x"),
-            summary("b", "/p/two/y"),
-            summary("c", "/p/three/z"),
-        ];
-        let roots = vec![PathBuf::from("/p/one"), PathBuf::from("/p/three")];
-        let kept: Vec<_> = sessions_under_paths(sessions, &roots)
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
-        assert_eq!(kept, vec!["a", "c"]);
+        assert_eq!(kept, vec!["a", "b", "e"]);
     }
 
     #[test]

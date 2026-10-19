@@ -98,8 +98,12 @@ impl ContainerRuntime {
         self.base.pull_image(image)
     }
 
-    pub fn ensure_image(&self, image: &str) -> Result<()> {
-        self.base.ensure_image(image)
+    pub fn ensure_image(
+        &self,
+        image: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        self.base.ensure_image(image, cancel)
     }
 
     pub fn default_sandbox_image(&self) -> &'static str {
@@ -111,30 +115,30 @@ impl ContainerRuntime {
     }
 
     pub fn does_container_exist(&self, name: &str) -> Result<bool> {
+        self.does_container_exist_with_command(name, &mut self.base.command())
+    }
+
+    pub(crate) fn does_container_exist_with_command(
+        &self,
+        name: &str,
+        command: &mut std::process::Command,
+    ) -> Result<bool> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
-                // `container inspect` stderr is what the `DOCKER_MISSING` fixture pins; changing argv needs new fixtures.
-                let mut cmd = self.base.command();
-                cmd.args(["container", "inspect", name]);
-                let output = self.base.probe_output(&mut cmd)?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return self.base.classify_probe_failure(&stderr);
-                }
-                Ok(true)
+                command.args(["container", "inspect", name]);
             }
             RuntimeKind::AppleContainer => {
-                // Apple's `inspect` succeeds for missing containers; `logs` fails for them.
-                let mut cmd = self.base.command();
-                cmd.args(["logs", name]);
-                let output = self.base.probe_output(&mut cmd)?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return self.base.classify_probe_failure(&stderr);
-                }
-                Ok(true)
+                // Apple's inspect can succeed for missing containers; logs cannot.
+                command.args(["logs", name]);
             }
         }
+        let output = self.base.probe_output(command)?;
+        if !output.status.success() {
+            return self
+                .base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr));
+        }
+        Ok(true)
     }
 
     pub fn is_container_running(&self, name: &str) -> Result<bool> {
@@ -191,7 +195,7 @@ impl ContainerRuntime {
             })
     }
 
-    fn inspect_container_id(&self, name: &str) -> Result<String> {
+    pub(super) fn inspect_container_id(&self, name: &str) -> Result<String> {
         let mut cmd = self.base.command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
@@ -692,29 +696,24 @@ impl ContainerRuntime {
         }
     }
 
-    pub fn exec_command(&self, name: &str, options: Option<&str>, cmd: &str) -> String {
+    pub fn exec_command(
+        &self,
+        name: &str,
+        options: Option<&str>,
+        cmd: &str,
+        interactive: bool,
+    ) -> String {
         match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => self.base.exec_command(name, options, cmd),
+            RuntimeKind::Docker | RuntimeKind::Podman => {
+                self.base.exec_command(name, options, cmd, interactive)
+            }
             RuntimeKind::AppleContainer => {
-                // Apple Container's initial PATH is minimal, so wrap in `/bin/sh -c`.
-                let escaped = cmd.replace('\'', "'\\''");
-                let cmd_str = format!("'{}'", escaped);
-
-                if let Some(opt_str) = options {
-                    [
-                        "container",
-                        "exec",
-                        "-it",
-                        opt_str,
-                        name,
-                        "/bin/sh",
-                        "-c",
-                        &cmd_str,
-                    ]
-                    .join(" ")
-                } else {
-                    ["container", "exec", "-it", name, "/bin/sh", "-c", &cmd_str].join(" ")
-                }
+                // Apple Container starts with a minimal PATH.
+                let command = format!(
+                    "/bin/sh -c {}",
+                    crate::session::environment::shell_escape_script_word(cmd)
+                );
+                self.base.exec_command(name, options, &command, interactive)
             }
         }
     }
@@ -985,22 +984,11 @@ mod tests {
     const MISSING_IMAGE: &str = "nonexistent-image-that-does-not-exist:v999";
 
     #[test]
-    #[ignore = "pulls hello-world from a live registry; run with --ignored"]
-    fn image_exists_locally_and_ensure_image_accept_a_pulled_image() {
-        let (_env, runtimes) = available_runtimes();
-        for rt in runtimes {
-            rt.pull_image("hello-world").unwrap();
-            assert!(rt.image_exists_locally("hello-world"));
-            assert!(rt.ensure_image("hello-world").is_ok());
-        }
-    }
-
-    #[test]
     fn image_exists_locally_and_ensure_image_reject_a_missing_image() {
         let (_env, runtimes) = available_runtimes();
         for rt in runtimes {
             assert!(!rt.image_exists_locally(MISSING_IMAGE));
-            assert!(rt.ensure_image(MISSING_IMAGE).is_err());
+            assert!(rt.ensure_image(MISSING_IMAGE, &Default::default()).is_err());
         }
     }
 
@@ -1080,36 +1068,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn podman_runtime_matches_the_docker_compatible_surface() {
-        let rt = ContainerRuntime::podman();
-        assert_eq!(rt.kind, RuntimeKind::Podman);
-        assert_eq!(rt.base.binary, "podman");
-        assert_eq!(rt.base.name, "Podman");
-        assert!(rt.base.supports_read_only_volumes);
-        assert!(rt.base.supports_remove_volumes);
-        assert!(rt.base.supports_named_volumes);
-        assert_eq!(rt.base.remove_subcommand, "rm");
-        assert_eq!(rt.base.pull_prefix, &["pull"]);
-        assert_eq!(
-            rt.exec_command("aoe-sandbox-test1234", None, "claude"),
-            "podman exec -it aoe-sandbox-test1234 claude"
-        );
-    }
-
-    #[test]
-    fn apple_container_exec_command_uses_absolute_shell() {
-        let cmd = ContainerRuntime::apple_container().exec_command(
-            "aoe-sandbox-test1234",
-            None,
-            "printf ok",
-        );
-        assert_eq!(
-            cmd,
-            "container exec -it aoe-sandbox-test1234 /bin/sh -c 'printf ok'"
-        );
-    }
-
     fn oneshot_argv() -> Vec<String> {
         [
             "claude",
@@ -1124,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn build_exec_argv_docker_is_non_interactive_and_sets_workdir() {
+    fn build_exec_argv_docker_and_podman_are_non_interactive_with_workdir() {
         let rt = ContainerRuntime::docker();
         let argv = rt.build_exec_argv("aoe-sandbox-test1234", "/workspace", &oneshot_argv());
         let mut expected = vec![
@@ -1136,10 +1094,7 @@ mod tests {
         ];
         expected.extend(oneshot_argv());
         assert_eq!(argv, expected);
-    }
 
-    #[test]
-    fn build_exec_argv_podman_matches_docker_shape() {
         let argv = ContainerRuntime::podman().build_exec_argv(
             "aoe-sandbox-test1234",
             "/workspace",

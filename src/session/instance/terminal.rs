@@ -208,8 +208,10 @@ impl Instance {
         if !self.is_sandboxed() {
             anyhow::bail!("Cannot create container terminal for non-sandboxed session");
         }
+        // An archived or trashed session must not bring its container back (#4116).
+        drop(self.lock_for_input()?);
 
-        let container = self.get_container_for_instance()?;
+        let container = self.get_container_admitted()?;
         let sandbox = self
             .sandbox_info
             .as_ref()
@@ -243,10 +245,14 @@ impl Instance {
                 &env_part,
             )),
             &resolver_command,
+            true,
         );
 
         // Values ride the protected env-file, never the host shell or runtime
         // process env. See [`crate::session::environment::DockerExecEnv`].
+        // Recheck under the lock archive takes, so an archive during the container start either
+        // refuses this shell or kills it with the session's other terminals.
+        let _lifecycle_lock = self.lock_for_input()?;
         let session = self.container_terminal_tmux_session_indexed(index)?;
         let is_new = !session.exists();
         if is_new {
@@ -258,6 +264,7 @@ impl Instance {
                 &self.effective_profile(),
                 &[],
                 &env_info.env,
+                None,
             )?;
             self.apply_container_terminal_tmux_options(index);
         }
@@ -517,7 +524,8 @@ exec /usr/bin/env -i PATH="$TARGET_PATH" SHELL="$FALLBACK_SHELL" "$@"
             ),
         ] {
             let args_file = temp.path().join(format!("args-{binary}"));
-            let command = runtime.exec_command("test-container", Some(&options), &resolver_command);
+            let command =
+                runtime.exec_command("test-container", Some(&options), &resolver_command, true);
             let output = Command::new("/bin/sh")
                 .args(["-c", &command])
                 .env_clear()
@@ -541,16 +549,6 @@ exec /usr/bin/env -i PATH="$TARGET_PATH" SHELL="$FALLBACK_SHELL" "$@"
             );
         }
         assert!(!injection_marker.exists());
-    }
-
-    #[test]
-    fn has_terminal_requires_a_created_terminal() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        assert!(!inst.has_terminal(), "no terminal_info");
-        inst.terminal_info = Some(TerminalInfo { created: false });
-        assert!(!inst.has_terminal(), "terminal never created");
-        inst.terminal_info = Some(TerminalInfo { created: true });
-        assert!(inst.has_terminal());
     }
 
     mod kill_terminal_if_dead {

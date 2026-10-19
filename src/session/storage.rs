@@ -64,6 +64,18 @@ fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
 /// traversing a symlink below `root`.
 #[cfg(unix)]
 pub(crate) fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
+    replace_file_no_follow_as(root, rel, content, 0o644)
+}
+
+/// [`replace_file_no_follow`] with an explicit mode, for content that must not
+/// stay world readable.
+#[cfg(unix)]
+pub(crate) fn replace_file_no_follow_as(
+    root: &Path,
+    rel: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<()> {
     use nix::errno::Errno;
     use nix::fcntl::{open, openat, renameat, OFlag};
     use nix::sys::stat::{fchmod, mkdirat, Mode};
@@ -108,14 +120,14 @@ pub(crate) fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) ->
         &dir,
         tmp_name.as_str(),
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o644),
+        Mode::from_bits_truncate(mode as libc::mode_t),
     )
     .with_context(|| format!("creating a temp file under {}", root.display()))?;
 
     let written = (|| -> Result<()> {
         let mut file = fs::File::from(tmp);
         file.write_all(content)?;
-        fchmod(&file, Mode::from_bits_truncate(0o644))?;
+        fchmod(&file, Mode::from_bits_truncate(mode as libc::mode_t))?;
         file.sync_all()?;
         drop(file);
         renameat(&dir, tmp_name.as_str(), &dir, file_name)?;
@@ -440,6 +452,42 @@ pub(crate) fn observe_lock_contention_for_test(
 }
 
 #[cfg(test)]
+type UpdateObserver = Box<dyn FnMut(&Storage)>;
+
+#[cfg(test)]
+thread_local! {
+    static UPDATE_OBSERVER: std::cell::RefCell<Option<UpdateObserver>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Call `observer` at the start of every `Storage::update` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn observe_updates_for_test(observer: impl FnMut(&Storage) + 'static) -> impl Drop {
+    struct Observer(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Observer {
+        fn drop(&mut self) {
+            UPDATE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    UPDATE_OBSERVER.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(observer)).is_none());
+    });
+    Observer(std::marker::PhantomData)
+}
+
+#[cfg(test)]
+fn report_update_for_test(storage: &Storage) {
+    // Taken out while it runs, so an update inside the observer does not re-enter it.
+    let Some(mut observer) = UPDATE_OBSERVER.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    observer(storage);
+    UPDATE_OBSERVER.with(|slot| {
+        slot.borrow_mut().get_or_insert(observer);
+    });
+}
+
+#[cfg(test)]
 fn report_lock_contention_for_test(path: &Path) {
     LOCK_CONTENTION_OBSERVER.with(|slot| {
         if let Some(sender) = slot.borrow_mut().take() {
@@ -453,7 +501,7 @@ fn acquire_open_storage_flock(file: fs::File, path: &Path) -> Result<StorageFloc
         if e.kind() != std::io::ErrorKind::WouldBlock {
             return Err(e.into());
         }
-        #[cfg(feature = "test-support")]
+        #[cfg(debug_assertions)]
         if let Some(marker) = std::env::var_os("AOE_E2E_STORAGE_LOCK_CONTENDED") {
             fs::write(marker, path.as_os_str().as_encoded_bytes())?;
         }
@@ -863,6 +911,18 @@ impl Storage {
         )
     }
 
+    /// Whether some holder currently has `instance_id`'s lifecycle lock.
+    #[cfg(test)]
+    pub(crate) fn instance_lifecycle_lock_is_held_for_test(&self, instance_id: &str) -> bool {
+        let profile_dir = self.sessions_path.parent().expect("profile directory");
+        try_acquire_storage_flock(
+            profile_dir,
+            &format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock"),
+        )
+        .expect("probe lifecycle lock")
+        .is_none()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_fail_writes_for_test(&mut self, fail: bool) {
         self.fail_writes_for_test = fail;
@@ -894,6 +954,10 @@ impl Storage {
         for (idx, row) in rows.into_iter().enumerate() {
             match <Instance as serde::Deserialize>::deserialize(&row) {
                 Ok(mut inst) => {
+                    // `source_profile` is never persisted, so a loaded row
+                    // would otherwise resolve its agent against the default
+                    // profile rather than the store it came from.
+                    inst.source_profile = self.profile.clone();
                     inst.set_file_watch(self.file_watch.clone());
                     instances.push(inst);
                 }
@@ -1006,6 +1070,8 @@ impl Storage {
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
     {
+        #[cfg(test)]
+        report_update_for_test(self);
         #[cfg(test)]
         let _mu = crate::session::test_support::lock_reporting_contention(&self.save_lock, || {
             report_lock_contention_for_test(&self.sessions_path)
@@ -2346,70 +2412,181 @@ fn resolve_journal_store<'a>(
     }
 }
 
-const RECOVERY_BACKUPS_TO_KEEP: usize = 3;
+/// Ring budget per marker, counting the copy the call just made.
+const BACKUPS_TO_KEEP: usize = 3;
+const _: () = assert!(
+    BACKUPS_TO_KEEP > 1,
+    "a ring must hold a copy and its predecessor"
+);
 
-/// Back up one repaired file and keep only the newest bounded set for that filename.
+/// Marker of the copies the move-journal repair takes. Renaming it would
+/// orphan every `.pre-recovery-` already on disk, which no longer counts as a
+/// copy to keep or to prune.
+const REPAIR_BACKUP_MARKER: &str = ".pre-recovery-";
+
+/// Marker of the copies a retype migration takes. A downgrade is served from
+/// these and from nothing else, so they keep a ring of their own: a repair's
+/// own copies are interchangeable with each other, these are not.
+const MIGRATION_BACKUP_MARKER: &str = ".pre-migration-";
+
+/// Back up a file the move-journal repair is about to rewrite. `Err` means no
+/// durable copy landed, and the caller is mid-repair, so it must stop. A `path`
+/// holding nothing to copy is not a failure: the repair backs up a
+/// `groups.json` that many profiles never had.
 fn backup_before_repair(path: &Path) -> Result<()> {
+    let Some(backup) = backup_beside(path, REPAIR_BACKUP_MARKER)? else {
+        return Ok(());
+    };
+    sync_parent_directory(&backup)
+        .with_context(|| format!("backup {} was not made durable", backup.display()))
+}
+
+/// Back up a file a retype migration is about to rewrite, so a build that
+/// predates the new shape still has bytes it can read. `Err` means no copy
+/// landed, and the migration chooses the rewrite anyway rather than leave the
+/// data half-migrated. A copy that landed without its directory entry made
+/// durable is logged rather than returned, for the same reason. Nothing at
+/// `path` is not a failure either: there is no rewrite to protect.
+pub(crate) fn backup_before_migration(path: &Path) -> Result<()> {
+    let Some(backup) = backup_beside(path, MIGRATION_BACKUP_MARKER)? else {
+        return Ok(());
+    };
+    if let Err(error) = sync_parent_directory(&backup)
+        .with_context(|| format!("backup {} was not made durable", backup.display()))
+    {
+        tracing::warn!(target: "session.store", %error, path = %backup.display(), "migration backup not synced into its directory");
+    }
+    Ok(())
+}
+
+/// Write one copy beside `path` under `marker`, then prune the set that was
+/// there before, never the copy just made. `None` means `path` held nothing to
+/// copy.
+fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).context(format!("failed reading {} for backup", path.display()))
         }
     };
-    let stamp = std::time::SystemTime::now()
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
+    let backups = backups_beside(path, marker)
+        .with_context(|| format!("failed listing backups beside {}", path.display()))?;
+    // Above every sibling while the stamp space leaves room, so a copy taken in
+    // the same millisecond as the last one cannot land on it. Only `u128::MAX`
+    // leaves no room above; the search then takes a free stamp at the clock,
+    // which sorts below that sibling.
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
-    let mut name = path
+    let newest = backups.last().map_or(0, |(stamp, _)| *stamp);
+    let mut stamp = now.max(newest.saturating_add(1));
+    if stamp <= newest {
+        stamp = now;
+        // n entries can cover the n candidates now..now+n, so the next one is
+        // free, unless the counter saturates and stops making progress.
+        for _ in 0..backups.len() {
+            if !backups.iter().any(|(taken, _)| *taken == stamp) {
+                break;
+            }
+            let Some(next) = stamp.checked_add(1) else {
+                return Err(anyhow!("recovery backup stamp space exhausted"));
+            };
+            stamp = next;
+        }
+    }
+    // Not `atomic_write_verified`: that resolves the name first, so a link
+    // planted at it between the scan and the write sends the copy outside the
+    // profile directory. This renames inside the directory it already opened.
+    let mut name = file_name.to_os_string();
+    name.push(format!("{marker}{stamp}"));
+    let backup = path.with_file_name(&name);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("a file to back up needs a parent: {}", path.display()))?;
+    replace_file_no_follow_as(parent, Path::new(&name), &bytes, 0o600)?;
+    // The copy is on disk, so what remains only tidies the siblings. A prune
+    // that cannot run is worth a line, not a failed backup.
+    if let Err(error) = prune_backups_beside(path, &backups, sync_resolved_parent_directory) {
+        tracing::warn!(target: "session.store", %error, path = %path.display(), "backups not pruned");
+    }
+    Ok(Some(backup))
+}
+
+/// The timestamped backups `backup_beside` would write beside `path`, oldest
+/// first. Entries that are not regular files stay in: their name must stay
+/// unchoosable, and the prune skips what it cannot remove.
+fn backups_beside(path: &Path, marker: &str) -> Result<Vec<(u128, PathBuf)>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("a file to back up needs a parent: {}", path.display()))?;
+    let file_name = path
         .file_name()
-        .expect("sessions path has a file name")
-        .to_os_string();
-    name.push(format!(".pre-recovery-{stamp}"));
-    let backup = path.with_file_name(name);
-    atomic_write_verified(&backup, &bytes)?;
-    sync_parent_directory(&backup)
-        .context(format!("backup {} was not made durable", backup.display()))?;
-    prune_old_recovery_backups(path, RECOVERY_BACKUPS_TO_KEEP)
-}
-
-fn prune_old_recovery_backups(path: &Path, keep: usize) -> Result<()> {
-    prune_old_recovery_backups_with_sync(path, keep, sync_resolved_parent_directory)
-}
-
-fn prune_old_recovery_backups_with_sync<S>(path: &Path, keep: usize, mut sync: S) -> Result<()>
-where
-    S: FnMut(&Path) -> Result<()>,
-{
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return Ok(());
-    };
-    let prefix = format!("{file_name}.pre-recovery-");
+        .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
+    // Matched on the raw bytes the writer will use, so a non-UTF-8 name scans
+    // the copies it actually made instead of silently finding none.
+    let mut prefix = file_name.to_os_string();
+    prefix.push(marker);
     let mut backups: Vec<(u128, PathBuf)> = fs::read_dir(parent)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter_map(|candidate| {
-            let timestamp = candidate
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix(&prefix))
-                .and_then(|stamp| stamp.parse::<u128>().ok())?;
+            let name = candidate.file_name()?;
+            let stamp = name
+                .as_encoded_bytes()
+                .strip_prefix(prefix.as_encoded_bytes())?;
+            let timestamp = std::str::from_utf8(stamp).ok()?.parse::<u128>().ok()?;
             Some((timestamp, candidate))
         })
         .collect();
     backups.sort_by_key(|(timestamp, _)| *timestamp);
-    let remove_count = backups.len().saturating_sub(keep);
-    if remove_count == 0 {
-        return Ok(());
+    Ok(backups)
+}
+
+/// Drop the oldest of `backups` that do not fit [`BACKUPS_TO_KEEP`] counting
+/// the copy the caller is about to make, which is why `backups` must be the
+/// pre-write scan. An entry that cannot be removed spends one of those slots
+/// and is stepped over, so the loop stays bounded; the directory then holds
+/// one file more per entry it could not remove.
+fn prune_backups_beside<S>(path: &Path, backups: &[(u128, PathBuf)], mut sync: S) -> Result<()>
+where
+    S: FnMut(&Path) -> Result<()>,
+{
+    let mut remaining = backups.len();
+    let mut pruned = 0usize;
+    for (_, oldest) in backups {
+        if remaining < BACKUPS_TO_KEEP {
+            break;
+        }
+        remaining -= 1;
+        match fs::remove_file(oldest) {
+            Ok(()) => pruned += 1,
+            Err(error) => {
+                tracing::warn!(target: "session.store", %error, path = %oldest.display(), "old backup not pruned")
+            }
+        }
     }
-    for (_, old) in backups.into_iter().take(remove_count) {
-        fs::remove_file(&old)
-            .with_context(|| format!("failed pruning old recovery backup {}", old.display()))?;
+    if pruned > 0 {
+        // A migration ring's oldest copy is the one a downgrade is served from,
+        // and a repair ring's is the one it is not, so name the ring rather than
+        // claim a reason: nothing else in the app reports that a prune happened.
+        tracing::info!(target: "session.store", pruned, path = %path.display(), "old backups pruned");
     }
     // Backup files are lexical siblings of path even when path itself is a symlink.
-    sync(path).context("recovery backup pruning was not made durable")
+    sync(path).context("backup pruning was not made durable")
+}
+
+#[cfg(test)]
+fn repair_backups(path: &Path) -> Result<Vec<(u128, PathBuf)>> {
+    backups_beside(path, REPAIR_BACKUP_MARKER)
+}
+
+#[cfg(test)]
+pub(crate) fn migration_backups(path: &Path) -> Result<Vec<(u128, PathBuf)>> {
+    backups_beside(path, MIGRATION_BACKUP_MARKER)
 }
 
 /// Keep the repaired profile's groups sidecar consistent with what an uninterrupted
@@ -2473,6 +2650,37 @@ mod tests {
 
     fn setup_test_home(temp: &std::path::Path) -> AppDirGuard {
         isolate_app_dir_at(temp)
+    }
+
+    /// A row resolves its agent against the profile it was loaded from, and
+    /// that profile is never persisted, so both load paths must stamp it.
+    #[tokio::test]
+    #[serial]
+    async fn load_stamps_the_profile_each_row_came_from() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let svc = FileWatchService::new().expect("live svc");
+        for profile in ["stamp-alpha", "stamp-beta"] {
+            Storage::new(profile, svc.clone())?.update(|instances, _groups| {
+                let mut row = Instance::new(&format!("row in {profile}"), "/tmp/seed");
+                row.agent_session_id = Some("conversation-uuid".to_string());
+                *instances = vec![row];
+                Ok(())
+            })?;
+        }
+
+        let (loaded, groups) = Storage::new("stamp-beta", svc.clone())?.load_with_groups()?;
+        assert!(
+            groups.is_empty(),
+            "the fixture writes no groups, so a group here would mean the test read the wrong rows"
+        );
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].source_profile, "stamp-beta");
+        assert_eq!(loaded[0].effective_profile(), "stamp-beta");
+
+        let plain = Storage::new("stamp-alpha", svc)?.load()?;
+        assert_eq!(plain[0].source_profile, "stamp-alpha");
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -2975,38 +3183,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn update_serializes_concurrent_writers_same_profile() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-        let storage = Storage::new_unwatched("test-update-concurrent")?;
-        let other = Storage::new_unwatched("test-update-concurrent")?;
-        assert!(Arc::ptr_eq(&storage.save_lock, &other.save_lock));
-        assert!(!Arc::ptr_eq(
-            &storage.save_lock,
-            &Storage::new_unwatched("test-registry-distinct")?.save_lock
-        ));
-
-        std::thread::scope(|scope| {
-            for tid in 0..32 {
-                scope.spawn(move || {
-                    Storage::new_unwatched("test-update-concurrent")
-                        .unwrap()
-                        .update(|instances, _| {
-                            instances.push(Instance::new(&format!("inst-{tid}"), "/tmp/inst"));
-                            Ok(())
-                        })
-                        .unwrap();
-                });
-            }
-        });
-        let titles: Vec<_> = storage.load()?.into_iter().map(|i| i.title).collect();
-        assert_eq!(titles.len(), 32, "lost updates");
-        assert!((0..32).all(|tid| titles.contains(&format!("inst-{tid}"))));
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
     fn instance_lifecycle_lock_serializes_same_profile_and_instance() -> Result<()> {
         let temp = tempdir()?;
         let _guard = setup_test_home(temp.path());
@@ -3215,6 +3391,11 @@ mod tests {
         fs::set_permissions(&profile_dir, restore)?;
 
         assert!(update_res.is_err(), "write failure must surface as Err");
+        assert_eq!(
+            storage.load()?.len(),
+            2,
+            "a failed write leaves disk unchanged"
+        );
 
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -3755,33 +3936,6 @@ mod tests {
         );
         Ok(())
     }
-    #[test]
-    #[serial]
-    fn profile_move_crash_after_target_publication_leaves_duplicate_id() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("repro")?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = source.move_instances_to_inner(
-                &target,
-                &[(before.clone(), before.clone())],
-                MoveTransactionPlan {
-                    group_move: &GroupMovePlan::single("work", "moved"),
-                    merge_complete_post: true,
-                    account_swap: false,
-                },
-                |_existing, _candidates| Ok(()),
-                |_| Ok(()),
-                |_path| panic!("simulated crash after target publication"),
-            );
-        }));
-        assert!(result.is_err(), "the simulated crash must abort the move");
-        let (source_rows, target_rows) = (source.load()?, target.load()?);
-        assert_eq!((source_rows.len(), target_rows.len()), (1, 1));
-        assert_eq!(
-            source_rows[0].id, target_rows[0].id,
-            "ambiguous duplicate id"
-        );
-        Ok(())
-    }
 
     fn setup_recovery_env(
         tag: &str,
@@ -3850,8 +4004,13 @@ mod tests {
                 setup_recovery_env(point.replace('-', "_").as_str())?;
             run_crashing_move(&source, &target, point);
 
-            assert_eq!(source.load()?.len(), 1, "{point}: source row remains");
-            assert_eq!(target.load()?.len(), 1, "{point}: target copy durable");
+            let (source_rows, target_rows) = (source.load()?, target.load()?);
+            assert_eq!(source_rows.len(), 1, "{point}: source row remains");
+            assert_eq!(target_rows.len(), 1, "{point}: target copy durable");
+            assert_eq!(
+                source_rows[0].id, target_rows[0].id,
+                "{point}: duplicate id"
+            );
             assert_eq!(
                 journal_entry_count(&source),
                 1,
@@ -3945,82 +4104,184 @@ mod tests {
         Ok(())
     }
 
+    /// Journal evidence that cannot prove a winner (#3527) never arbitrates: every copy stays on
+    /// disk and the duplicate stays surfaced. Rows collect failures so each guard reports alone.
     #[test]
-    fn legacy_duplicate_without_journal_is_surfaced_never_arbitrated() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("legacy")?;
-        let id = before.id.clone();
-        push_copy(&target, &before)?;
-
-        let outcome = reconcile_loaded(&[&source, &target]);
-
-        assert!(!outcome.repaired);
-        assert_eq!(
-            outcome.reports.len(),
-            1,
-            "exactly the duplicated id surfaces"
-        );
-        let report = &outcome.reports[0];
-        assert_eq!(report.id, id);
-        assert_eq!(report.copies.len(), 2);
-        let message = report.actionable_message();
-        assert!(message.contains(&id), "message names the session id");
-        assert!(
-            message.contains("sessions.json"),
-            "message names store files"
-        );
-        for storage in [&source, &target] {
-            assert!(
-                message.contains(storage.profile()),
-                "message names profile {}: {message}",
-                storage.profile()
-            );
-            assert_eq!(storage.load()?.len(), 1, "no automatic arbitration");
+    fn unprovable_journal_evidence_keeps_duplicates_surfaced() -> Result<()> {
+        type Arrange = fn(&Storage, &Storage, &Instance) -> Result<()>;
+        fn record(entry: &move_journal::MoveJournalEntry, at: &Storage) -> Result<()> {
+            move_journal::record(entry, at.sessions_path()).map(drop)
         }
-        assert_eq!(journal_entry_count(&source), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn insufficient_evidence_journal_is_surfaced_never_consumed() -> Result<()> {
-        let week_ago_ms = now_ms() - 8 * 24 * 3600 * 1000;
-        let cases = [
+        fn copy_and_record(
+            edit: fn(&mut move_journal::MoveJournalEntry),
+        ) -> impl Fn(&Storage, &Storage, &Instance) -> Result<()> {
+            move |a, b, before| {
+                push_copy(b, before)?;
+                let mut entry = fresh_journal_entry(a, b, &before.id);
+                edit(&mut entry);
+                record(&entry, a)
+            }
+        }
+        let legacy: Arrange = |_, b, before| push_copy(b, before);
+        let wrong_version: Arrange = |a, b, before| {
+            copy_and_record(|e| e.version = move_journal::MOVE_JOURNAL_VERSION + 1)(a, b, before)
+        };
+        // Stores untouched since before the entry, so only its age disqualifies it.
+        let expired: Arrange = |a, b, before| {
+            copy_and_record(|e| e.created_at_epoch_ms = now_ms() - 8 * 24 * 3600 * 1000)(
+                a, b, before,
+            )?;
+            let stale =
+                std::time::UNIX_EPOCH + Duration::from_millis(now_ms() - 9 * 24 * 3600 * 1000);
+            for storage in [a, b] {
+                fs::File::options()
+                    .write(true)
+                    .open(storage.sessions_path())?
+                    .set_modified(stale)?;
+            }
+            Ok(())
+        };
+        let edited_after: Arrange = |a, b, before| {
+            copy_and_record(|e| e.created_at_epoch_ms = now_ms() - 10 * 60 * 1000)(a, b, before)
+        };
+        let invalid_id: Arrange =
+            |a, b, before| copy_and_record(|e| e.ids = vec!["../escape".into()])(a, b, before);
+        let duplicate_ids: Arrange = |a, b, before| {
+            let mut entry = fresh_journal_entry(a, b, &before.id);
+            entry.ids.push(before.id.clone());
+            record(&entry, a)
+        };
+        let aliased: Arrange = |a, b, before| {
+            let mut entry = fresh_journal_entry(a, b, &before.id);
+            entry.target_profile = a.profile().to_string();
+            entry.target_sessions_path = a.sessions_path().to_path_buf();
+            record(&entry, a)
+        };
+        let target_duplicate: Arrange = |a, b, before| {
+            push_copy(b, before)?;
+            push_copy(b, before)?;
+            record(&fresh_journal_entry(a, b, &before.id), a)
+        };
+        let same_profile: Arrange = |a, _, before| push_copy(a, before);
+        let newer_unresolved: Arrange = |a, b, before| {
+            push_copy(b, before)?;
+            let mut older = fresh_journal_entry(a, b, &before.id);
+            older.created_at_epoch_ms = now_ms() - 60_000;
+            record(&older, a)?;
+            let mut newer = fresh_journal_entry(b, a, &before.id);
+            newer.target_profile = "missing-profile".to_string();
+            newer.target_sessions_path = a.sessions_path().with_file_name("missing.json");
+            record(&newer, b)
+        };
+        let newer_opaque: Arrange = |a, b, before| {
+            push_copy(b, before)?;
+            let mut older = fresh_journal_entry(a, b, &before.id);
+            older.created_at_epoch_ms = now_ms() - 60_000;
+            record(&older, a)?;
+            let journal_dir = b.sessions_path().parent().unwrap().join(".move-journal");
+            fs::create_dir_all(&journal_dir)?;
+            fs::write(
+                journal_dir.join("move-99999999999999999999-1.json"),
+                b"not-json",
+            )?;
+            Ok(())
+        };
+        // A newer unresolvable X journal shadows the X+Y batch, which must in turn shadow the
+        // older Y-only journal.
+        let shadowed_batch: Arrange = |a, b, x| {
+            let mut y = Instance::new("y", "/repo/y");
+            y.source_profile = a.profile().to_string();
+            a.update(|instances, _| {
+                instances.push(y.clone());
+                Ok(())
+            })?;
+            push_copy(b, x)?;
+            push_copy(b, &y)?;
+            let now = now_ms();
+            let mut j1 = fresh_journal_entry(a, b, &y.id);
+            j1.created_at_epoch_ms = now - 120_000;
+            let mut j2 = fresh_journal_entry(b, a, &x.id);
+            j2.ids.push(y.id.clone());
+            j2.ids.sort();
+            j2.created_at_epoch_ms = now - 60_000;
+            let mut j3 = fresh_journal_entry(a, b, &x.id);
+            j3.target_profile = "missing".to_string();
+            j3.target_sessions_path = a.sessions_path().with_file_name("missing.json");
+            j3.created_at_epoch_ms = now;
+            record(&j1, a)?;
+            record(&j2, b)?;
+            record(&j3, a)
+        };
+        // (tag, arrange, reconcile source only, reports, rows (a, b), journals left in a,
+        // entry permanently blacklisted)
+        let cases: [(&str, Arrange, bool, usize, (usize, usize), usize, bool); 12] = [
+            ("legacy", legacy, false, 1, (1, 1), 0, false),
+            ("wrong-version", wrong_version, false, 1, (1, 1), 1, false),
+            ("expired", expired, false, 1, (1, 1), 1, false),
+            ("edited-after", edited_after, false, 1, (1, 1), 1, true),
+            ("invalid-id", invalid_id, false, 1, (1, 1), 1, true),
+            ("duplicate-ids", duplicate_ids, false, 0, (1, 0), 1, true),
+            ("aliased", aliased, true, 0, (1, 0), 1, true),
             (
-                "insuff-wrong-version",
-                move_journal::MOVE_JOURNAL_VERSION + 1,
-                0,
-            ),
-            (
-                "insuff-expired",
-                move_journal::MOVE_JOURNAL_VERSION,
-                week_ago_ms,
-            ),
-        ];
-        for (tag, version, created_at) in cases {
-            let (_temp, _guard, source, target, before, _after) = setup_recovery_env(tag)?;
-            push_copy(&target, &before)?;
-            let entry = move_journal::MoveJournalEntry {
-                version,
-                created_at_epoch_ms: created_at,
-                ..fresh_journal_entry(&source, &target, &before.id)
-            };
-            move_journal::record(&entry, source.sessions_path())?;
-            assert_eq!(journal_entry_count(&source), 1, "{tag}");
-
-            let outcome = reconcile_loaded(&[&source, &target]);
-
-            assert!(
-                !outcome.repaired,
-                "{tag}: insufficient evidence must not arbitrate"
-            );
-            assert_eq!(outcome.reports.len(), 1, "{tag}: duplicate stays surfaced");
-            assert_eq!(source.load()?.len(), 1, "{tag}");
-            assert_eq!(target.load()?.len(), 1, "{tag}");
-            assert_eq!(
-                journal_entry_count(&source),
+                "target-duplicate",
+                target_duplicate,
+                false,
                 1,
-                "{tag}: entry stays on disk"
-            );
+                (1, 2),
+                1,
+                false,
+            ),
+            ("same-profile", same_profile, true, 1, (2, 0), 0, false),
+            (
+                "newer-unresolved",
+                newer_unresolved,
+                false,
+                1,
+                (1, 1),
+                1,
+                false,
+            ),
+            ("newer-opaque", newer_opaque, false, 1, (1, 1), 1, false),
+            ("shadowed-batch", shadowed_batch, false, 2, (2, 2), 2, false),
+        ];
+        let mut failures = Vec::new();
+        for (tag, arrange, source_only, reports, rows, journals, blacklisted) in cases {
+            let check = || -> Result<()> {
+                let (_temp, _guard, a, b, before, _after) = setup_recovery_env(tag)?;
+                arrange(&a, &b, &before)?;
+                let outcome = if source_only {
+                    reconcile_loaded(&[&a])
+                } else {
+                    reconcile_loaded(&[&a, &b])
+                };
+                anyhow::ensure!(!outcome.repaired, "arbitrated");
+                anyhow::ensure!(outcome.reports.len() == reports, "{:?}", outcome.reports);
+                anyhow::ensure!((a.load()?.len(), b.load()?.len()) == rows, "rows changed");
+                anyhow::ensure!(journal_entry_count(&a) == journals, "journal consumed");
+                if blacklisted {
+                    anyhow::ensure!(
+                        unusable_journal_entries_contains(&first_journal_path(&a)),
+                        "entry not blacklisted"
+                    );
+                }
+                if let Some(report) = outcome.reports.first().filter(|_| tag == "legacy") {
+                    let message = report.actionable_message();
+                    anyhow::ensure!(report.id == before.id && report.copies.len() == 2);
+                    anyhow::ensure!(
+                        message.contains(&before.id)
+                            && message.contains("sessions.json")
+                            && message.contains(a.profile())
+                            && message.contains(b.profile()),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            };
+            if let Err(error) = check() {
+                failures.push(format!("{tag}: {error:#}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     }
 
@@ -4080,58 +4341,6 @@ mod tests {
     }
 
     #[test]
-    fn post_journal_store_edits_degrade_to_legacy() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("edited")?;
-        push_copy(&target, &before)?;
-        let mut entry = fresh_journal_entry(&source, &target, &before.id);
-        entry.created_at_epoch_ms = now_ms() - 10 * 60 * 1000;
-        move_journal::record(&entry, source.sessions_path())?;
-
-        let outcome = reconcile_loaded(&[&source, &target]);
-
-        assert!(
-            !outcome.repaired,
-            "post-journal edits must block arbitration"
-        );
-        assert_eq!(outcome.reports.len(), 1);
-        assert_eq!(source.load()?.len(), 1);
-        assert_eq!(target.load()?.len(), 1);
-        assert_eq!(journal_entry_count(&source), 1);
-        let journal_path = first_journal_path(&source);
-        assert!(
-            unusable_journal_entries_contains(&journal_path),
-            "mtime-degraded entry is blacklisted like other permanent causes"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn duplicate_ids_and_aliased_endpoints_are_rejected_before_locks() -> Result<()> {
-        for case in ["duplicate-ids", "aliased-endpoints"] {
-            let (_temp, _guard, source, target, before, _after) = setup_recovery_env(case)?;
-            let mut entry = fresh_journal_entry(&source, &target, &before.id);
-            let storages: &[&Storage] = if case == "duplicate-ids" {
-                entry.ids.push(before.id.clone());
-                &[&source, &target]
-            } else {
-                entry.target_profile = source.profile().to_string();
-                entry.target_sessions_path = source.sessions_path().to_path_buf();
-                &[&source]
-            };
-            let journal_path = move_journal::record(&entry, source.sessions_path())?;
-            let outcome = reconcile_loaded(storages);
-
-            assert!(!outcome.repaired, "{case}");
-            assert_eq!(journal_entry_count(&source), 1, "{case}: evidence remains");
-            assert!(
-                unusable_journal_entries_contains(&journal_path),
-                "{case}: semantic invalidity is permanently recorded"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn dual_storage_lock_blocks_target_only_writer() -> Result<()> {
         let (_temp, _guard, source, target, _before, _after) = setup_recovery_env("dual-lock")?;
         let target_path = target.sessions_path().to_path_buf();
@@ -4167,134 +4376,6 @@ mod tests {
         assert!(
             !entered_early,
             "target writer entered before dual lock release"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unresolved_newer_intent_blocks_older_overlapping_journal() -> Result<()> {
-        for case in ["resolve-miss", "opaque"] {
-            let (_temp, _guard, a, b, before, _after) = setup_recovery_env(case)?;
-            push_copy(&b, &before)?;
-            let now = now_ms();
-            let mut older = fresh_journal_entry(&a, &b, &before.id);
-            older.created_at_epoch_ms = now - 60_000;
-            move_journal::record(&older, a.sessions_path())?;
-            if case == "resolve-miss" {
-                let mut newer = fresh_journal_entry(&b, &a, &before.id);
-                newer.created_at_epoch_ms = now;
-                newer.target_profile = "missing-profile".to_string();
-                newer.target_sessions_path = a.sessions_path().with_file_name("missing.json");
-                move_journal::record(&newer, b.sessions_path())?;
-            } else {
-                let journal_dir = b.sessions_path().parent().unwrap().join(".move-journal");
-                fs::create_dir_all(&journal_dir)?;
-                fs::write(
-                    journal_dir.join("move-99999999999999999999-1.json"),
-                    b"not-json",
-                )?;
-            }
-            let outcome = reconcile_loaded(&[&a, &b]);
-
-            assert!(!outcome.repaired, "{case}: older intent must not apply");
-            assert_eq!(outcome.reports.len(), 1, "{case}: duplicate stays surfaced");
-            assert_eq!(a.load()?.len(), 1, "{case}: newer target copy remains");
-            assert_eq!(b.load()?.len(), 1, "{case}: no copy is removed");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn shadowed_batch_propagates_block_to_every_id() -> Result<()> {
-        let (_temp, _guard, a, b, x, _after) = setup_recovery_env("transitive")?;
-        let mut y = Instance::new("y", "/repo/y");
-        y.source_profile = a.profile().to_string();
-        a.update(|instances, _| {
-            instances.push(y.clone());
-            Ok(())
-        })?;
-        b.update(|instances, _| {
-            let mut x_copy = x.clone();
-            x_copy.source_profile = b.profile().to_string();
-            let mut y_copy = y.clone();
-            y_copy.source_profile = b.profile().to_string();
-            instances.extend([x_copy, y_copy]);
-            Ok(())
-        })?;
-        let now = now_ms();
-
-        let mut j1 = fresh_journal_entry(&a, &b, &y.id);
-        j1.created_at_epoch_ms = now - 120_000;
-        let mut j2 = fresh_journal_entry(&b, &a, &x.id);
-        j2.ids.push(y.id.clone());
-        j2.ids.sort();
-        j2.created_at_epoch_ms = now - 60_000;
-        let mut j3 = fresh_journal_entry(&a, &b, &x.id);
-        j3.target_profile = "missing".to_string();
-        j3.target_sessions_path = a.sessions_path().with_file_name("missing.json");
-        j3.created_at_epoch_ms = now;
-        move_journal::record(&j1, a.sessions_path())?;
-        move_journal::record(&j2, b.sessions_path())?;
-        move_journal::record(&j3, a.sessions_path())?;
-        let outcome = reconcile_loaded(&[&a, &b]);
-
-        assert!(!outcome.repaired);
-        assert_eq!(outcome.reports.len(), 2);
-        assert_eq!(a.load()?.len(), 2, "newer X+Y target remains intact");
-        assert_eq!(b.load()?.len(), 2, "no stale journal deletes either copy");
-        Ok(())
-    }
-
-    #[test]
-    fn duplicate_target_rows_never_become_an_automatic_winner() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("target-dup")?;
-        target.update(|instances, _| {
-            for _ in 0..2 {
-                let mut copy = before.clone();
-                copy.source_profile = target.profile().to_string();
-                instances.push(copy);
-            }
-            Ok(())
-        })?;
-        let entry = fresh_journal_entry(&source, &target, &before.id);
-        move_journal::record(&entry, source.sessions_path())?;
-        let outcome = reconcile_loaded(&[&source, &target]);
-
-        assert!(!outcome.repaired);
-        assert_eq!(outcome.reports.len(), 1);
-        assert_eq!(source.load()?.len(), 1, "source copy is preserved");
-        assert_eq!(
-            target.load()?.len(),
-            2,
-            "ambiguous target copies remain surfaced"
-        );
-        assert_eq!(
-            journal_entry_count(&source),
-            1,
-            "evidence remains for manual resolution"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_id_entry_is_permanently_insufficient() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("badid")?;
-        push_copy(&target, &before)?;
-        let entry = move_journal::MoveJournalEntry {
-            ids: vec!["../escape".to_string()],
-            ..fresh_journal_entry(&source, &target, &before.id)
-        };
-        move_journal::record(&entry, source.sessions_path())?;
-        assert_eq!(journal_entry_count(&source), 1);
-
-        let outcome = reconcile_loaded(&[&source, &target]);
-
-        assert!(!outcome.repaired);
-        assert_eq!(journal_entry_count(&source), 1, "entry stays on disk");
-        let journal_path = first_journal_path(&source);
-        assert!(
-            unusable_journal_entries_contains(&journal_path),
-            "invalid-id entry is blacklisted"
         );
         Ok(())
     }
@@ -4347,25 +4428,6 @@ mod tests {
 
         fs::remove_file(&path)?;
         assert!(!target_still_holds(&path, &[winner.id])?);
-        Ok(())
-    }
-
-    #[test]
-    fn same_profile_duplicate_id_is_surfaced() -> Result<()> {
-        let (_temp, _guard, source, _target, before, _after) = setup_recovery_env("intraprofile")?;
-        source.update(|instances, _| {
-            instances.push(before.clone());
-            Ok(())
-        })?;
-
-        let outcome = reconcile_loaded(&[&source]);
-
-        assert!(!outcome.repaired);
-        assert_eq!(outcome.reports.len(), 1, "the repeated id surfaces");
-        let report = &outcome.reports[0];
-        assert_eq!(report.id, before.id);
-        assert!(report.actionable_message().contains(&before.id));
-        assert_eq!(source.load()?.len(), 2, "nothing is deleted automatically");
         Ok(())
     }
 
@@ -4576,82 +4638,214 @@ mod tests {
     }
 
     #[test]
-    fn backup_pruning_syncs_the_lexical_backup_directory() -> Result<()> {
+    fn recovery_backups_keep_the_newest_three_and_sync_their_directory() -> Result<()> {
         let temp = tempdir()?;
         let path = temp.path().join("profile/sessions.json");
         fs::create_dir_all(path.parent().unwrap())?;
-        for stamp in 1..=4 {
+        fs::write(&path, b"[]")?;
+        for stamp in 1..=5 {
             fs::write(
                 path.with_file_name(format!("sessions.json.pre-recovery-{stamp}")),
                 stamp.to_string(),
             )?;
         }
+        let stamps = || -> Result<Vec<u128>> {
+            let mut stamps: Vec<u128> = fs::read_dir(path.parent().unwrap())?
+                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                .filter_map(|name| {
+                    name.to_string_lossy()
+                        .strip_prefix("sessions.json.pre-recovery-")
+                        .and_then(|value| value.parse().ok())
+                })
+                .collect();
+            stamps.sort();
+            Ok(stamps)
+        };
         let mut synced = Vec::new();
+        let backups = repair_backups(&path)?;
 
-        prune_old_recovery_backups_with_sync(&path, 3, |candidate| {
+        prune_backups_beside(&path, &backups, |candidate| {
             synced.push(candidate.to_path_buf());
             Ok(())
         })?;
+        assert_eq!(
+            synced,
+            vec![path.clone()],
+            "prune syncs the backup directory"
+        );
+        assert_eq!(
+            stamps()?,
+            [4, 5],
+            "the prune leaves room for the caller's own copy"
+        );
 
-        assert_eq!(synced, vec![path]);
-        Ok(())
-    }
-
-    #[test]
-    fn recovery_backup_retention_keeps_newest_three() -> Result<()> {
-        let temp = tempdir()?;
-        let path = temp.path().join("sessions.json");
-        fs::write(&path, b"[]")?;
-        for stamp in 1..=5 {
-            fs::write(
-                temp.path()
-                    .join(format!("sessions.json.pre-recovery-{stamp}")),
-                stamp.to_string(),
-            )?;
-        }
         backup_before_repair(&path)?;
-        let mut stamps: Vec<u128> = fs::read_dir(temp.path())?
-            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-            .filter_map(|name| {
-                name.to_string_lossy()
-                    .strip_prefix("sessions.json.pre-recovery-")
-                    .and_then(|value| value.parse().ok())
-            })
-            .collect();
-        stamps.sort();
-        assert_eq!(stamps.len(), RECOVERY_BACKUPS_TO_KEEP);
+        let stamps = stamps()?;
+        assert_eq!(stamps.len(), BACKUPS_TO_KEEP);
         assert_eq!(&stamps[..2], &[4, 5], "oldest backups are pruned");
         Ok(())
     }
 
+    /// Below the saturated end of the stamp space, a backup is named strictly
+    /// above every sibling, so a second one cannot land on the first. The
+    /// planted sibling carries a far-future stamp, so this fails against a
+    /// `SystemTime::now()` naming rule whatever the clock and the filesystem do.
+    /// The saturated case sorts the other way, and its test says so.
     #[test]
-    fn post_repair_load_error_preserves_pre_repair_report() -> Result<()> {
+    fn a_backup_is_named_above_a_sibling_below_the_saturated_space() -> Result<()> {
         let temp = tempdir()?;
-        let good_dir = temp.path().join("good");
-        let bad_dir = temp.path().join("bad");
-        fs::create_dir_all(&good_dir)?;
-        fs::create_dir_all(&bad_dir)?;
-        let good = Storage::new_for_test_path("good", good_dir.join("sessions.json"));
-        let bad = Storage::new_for_test_path("bad", bad_dir.join("sessions.json"));
-        let row = Instance::new("duplicate", "/repo/duplicate");
-        good.update(|instances, _| {
-            instances.push(row.clone());
-            Ok(())
-        })?;
-        fs::write(bad.sessions_path(), b"not-json")?;
-        let good_rows = good.load()?;
-        let fallback_bad = vec![row.clone()];
-        let fallback: Vec<(&str, &[Instance])> = vec![
-            ("good", good_rows.as_slice()),
-            ("bad", fallback_bad.as_slice()),
-        ];
-        let stores: Vec<(&str, &Storage)> = vec![("good", &good), ("bad", &bad)];
+        let path = temp.path().join("sessions.json");
+        let planted = u128::MAX / 2;
+        fs::write(
+            path.with_file_name(format!("sessions.json.pre-migration-{planted}")),
+            b"planted",
+        )?;
+        fs::write(&path, b"live")?;
 
-        let (reports, reload_succeeded) = reports_after_repair(&fallback, &stores);
+        backup_before_migration(&path)?;
 
-        assert!(!reload_succeeded, "Home must keep its pre-repair loads");
-        assert_eq!(reports.len(), 1, "load error keeps ambiguity surfaced");
-        assert_eq!(reports[0].id, row.id);
+        let backups = migration_backups(&path)?;
+        assert_eq!(backups.len(), 2, "the planted sibling must survive");
+        assert_eq!(backups[0].0, planted);
+        assert!(
+            backups[1].0 > planted,
+            "new copy must sort last: {backups:?}"
+        );
+        assert_eq!(fs::read(&backups[1].1)?, b"live");
+        fs::write(&path, b"later")?;
+        backup_before_migration(&path)?;
+        let backups = migration_backups(&path)?;
+        assert_eq!(backups.len(), 3, "an earlier copy must never be reused");
+        assert_eq!(fs::read(&backups[1].1)?, b"live");
+        assert_eq!(fs::read(&backups[2].1)?, b"later");
+        Ok(())
+    }
+
+    /// An entry the prune cannot remove must not stop it. The fixture puts a
+    /// directory at the oldest name and a removable file right after it, so a
+    /// prune that broke on the failure would leave the second one behind: the
+    /// continuation is what the assertions below distinguish.
+    #[test]
+    fn a_prune_that_cannot_remove_the_oldest_still_removes_the_next() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("sessions.json");
+        let blocked = path.with_file_name("sessions.json.pre-migration-1");
+        let removable = path.with_file_name("sessions.json.pre-migration-2");
+        fs::create_dir(&blocked)?;
+        fs::write(&removable, b"two")?;
+        fs::write(
+            path.with_file_name("sessions.json.pre-migration-3"),
+            b"three",
+        )?;
+        fs::write(
+            path.with_file_name(format!("sessions.json.pre-migration-{}", u128::MAX)),
+            b"top",
+        )?;
+        fs::write(&path, b"live")?;
+
+        backup_before_migration(&path)?;
+
+        assert!(blocked.is_dir(), "the entry it could not remove stays");
+        assert!(!removable.exists(), "the prune carried on past the failure");
+        assert!(
+            migration_backups(&path)?
+                .iter()
+                .any(|(_, candidate)| fs::read(candidate).is_ok_and(|bytes| bytes == b"live")),
+            "the copy this call made must survive"
+        );
+        Ok(())
+    }
+
+    /// Foreign entries past any clock this build can read fill the retention
+    /// window. The copy this call makes must survive the prune it triggers, so
+    /// the test plants enough of them that the prune has work to do.
+    #[test]
+    fn a_saturated_stamp_space_keeps_the_copy_its_own_prune_would_take() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("sessions.json");
+        for planted in [
+            1_000_000_000_000_000_000_000_000_000_000u128,
+            2_000_000_000_000_000_000_000_000_000_000u128,
+            u128::MAX,
+        ] {
+            fs::write(
+                path.with_file_name(format!("sessions.json.pre-migration-{planted}")),
+                format!("planted-{planted}"),
+            )?;
+        }
+        fs::write(&path, b"first")?;
+
+        backup_before_migration(&path)?;
+
+        let backups = migration_backups(&path)?;
+        assert_eq!(
+            backups.len(),
+            BACKUPS_TO_KEEP,
+            "the window stays bounded: {backups:?}"
+        );
+        assert_eq!(
+            fs::read(&backups[0].1)?,
+            b"first",
+            "the copy this call made must outlive its own prune"
+        );
+        Ok(())
+    }
+
+    /// Two copies in a row against one saturated sibling: each call must keep
+    /// its own copy and neither may reuse a name already on disk.
+    #[test]
+    fn a_saturated_stamp_space_never_reuses_a_taken_name() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("sessions.json");
+        fs::write(
+            path.with_file_name(format!("sessions.json.pre-migration-{}", u128::MAX)),
+            b"planted",
+        )?;
+
+        fs::write(&path, b"first")?;
+        backup_before_migration(&path)?;
+        fs::write(&path, b"second")?;
+        backup_before_migration(&path)?;
+
+        let backups = migration_backups(&path)?;
+        assert_eq!(backups.len(), 3, "both copies must land: {backups:?}");
+        let landed: Vec<Vec<u8>> = backups
+            .iter()
+            .map(|(_, candidate)| fs::read(candidate).unwrap())
+            .collect();
+        assert!(landed.contains(&b"planted".to_vec()));
+        assert!(landed.contains(&b"first".to_vec()));
+        assert!(landed.contains(&b"second".to_vec()));
+        Ok(())
+    }
+
+    /// A downgrade is served from the migration ring, and a repair's own copies
+    /// are interchangeable while these are not, so the two must not share a
+    /// budget: two repairs used to evict the one copy an older build can read.
+    #[test]
+    fn repairs_never_evict_the_migration_ring() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("sessions.json");
+        for content in [b"pre-v029".as_slice(), b"post-v029"] {
+            fs::write(&path, content)?;
+            backup_before_migration(&path)?;
+        }
+        let downgrade_copy = fs::read(&migration_backups(&path)?[0].1)?;
+
+        for _ in 0..4 {
+            backup_before_repair(&path)?;
+        }
+
+        assert_eq!(
+            migration_backups(&path)?.len(),
+            2,
+            "the migration ring must be untouched by repairs"
+        );
+        assert_eq!(
+            fs::read(&migration_backups(&path)?[0].1)?,
+            downgrade_copy,
+            "the copy an older build can read must still be the oldest"
+        );
         Ok(())
     }
 

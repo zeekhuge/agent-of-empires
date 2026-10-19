@@ -35,11 +35,16 @@ export const HOST_STATE_VARS = new Set([
   // Discovery must not prefer a host endpoint over the private daemon.
   "AOE_DAEMON_TOKEN",
   "AOE_DAEMON_URL",
+  // A host passphrase would let discovery log in against a host daemon's
+  // session store instead of the private one the harness spawned.
+  "AOE_DAEMON_PASSPHRASE",
   // Private fixture files and subprocess controls cannot come from the host.
   "AOE_E2E_INPUT_BARRIER",
   "AOE_E2E_PARTIAL_FRAME_FILE",
   "AOE_E2E_PROMPT_COMPLETED_FILE",
   "AOE_E2E_STORAGE_LOCK_CONTENDED",
+  "AOE_PRIME_CENSUS_CHILD",
+  "AOE_RUNNER_EXPIRY_CHILD",
   "AOE_TUI_TEST_CHILD",
   "AOE_TUI_TEST_ENTERED",
   "AOE_GITHUB_CLONE_BASE", // redirects plugin clones at a host path or tree
@@ -57,6 +62,7 @@ export const HOST_STATE_VARS = new Set([
   // The session the runner was launched from, and its agent process and capture markers.
   "AOE_AGENT_BIN",
   "AOE_AGENT_PID",
+  "AOE_AGENT_PROGRAM",
   "AOE_CAPTURED_SESSION_ID",
   "AOE_INSTANCE_ID",
   "AOE_OMP_CAPTURE_META",

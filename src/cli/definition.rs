@@ -8,6 +8,7 @@ use super::add::AddArgs;
 use super::cityhall::CityHallCommands;
 use super::extract_session_id::ExtractSessionIdArgs;
 use super::group::GroupCommands;
+use super::hooks::HooksCommands;
 use super::init::InitArgs;
 use super::killall::KillallArgs;
 use super::list::ListArgs;
@@ -57,9 +58,11 @@ pub struct Cli {
 
     /// Attach to a remote agent daemon instead of using the local
     /// session list. Equivalent to setting `AOE_DAEMON_URL`; pair with
-    /// `AOE_DAEMON_TOKEN` for the bearer token. Only meaningful at the
-    /// no-subcommand `aoe` invocation (the TUI dashboard); ignored
-    /// otherwise.
+    /// `AOE_DAEMON_TOKEN` for the bearer token. The session list goes
+    /// through a bearer-only client, so `AOE_DAEMON_PASSPHRASE` does not
+    /// work here yet; it works for `aoe acp <verb>` against the same
+    /// `AOE_DAEMON_URL`. Only meaningful at the no-subcommand `aoe`
+    /// invocation (the TUI dashboard); ignored otherwise.
     #[arg(long, global = true, env = "AOE_DAEMON_URL")]
     pub daemon_url: Option<String>,
 
@@ -210,6 +213,13 @@ pub enum Commands {
         command: SkillCommands,
     },
 
+    /// Let AoE write agent hooks into each agent's own config, for every
+    /// agent and every profile
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommands,
+    },
+
     /// Start the aoe daemon: REST/WebSocket API, plus the web dashboard in
     /// builds that embed it
     Serve(ServeArgs),
@@ -228,6 +238,10 @@ pub enum Commands {
     /// `aoe serve --stop`. Hidden from help.
     #[command(name = "__acp-runner", hide = true)]
     AcpRunner(Box<crate::process::runner::AcpRunnerArgs>),
+
+    /// Internal: own the native Prime daemon and its frontend.
+    #[command(name = "__prime-agent", hide = true)]
+    PrimeRunner(crate::process::prime::PrimeRunnerArgs),
 
     /// Internal: extract Claude's `session_id` from a hook stdin payload
     /// and write it to the sidecar file. Spawned by the host-side
@@ -283,6 +297,7 @@ pub const CLI_COMMAND_NAMES: &[&str] = &[
     "telemetry",
     "mcp",
     "skill",
+    "hooks",
     "serve",
     "url",
     "acp",
@@ -321,10 +336,11 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Telemetry { .. } => "telemetry",
         Commands::Mcp { .. } => "mcp",
         Commands::Skill { .. } => "skill",
+        Commands::Hooks { .. } => "hooks",
         Commands::Serve(_) => "serve",
         Commands::Url(_) => "url",
         Commands::Acp { .. } => "acp",
-        Commands::AcpRunner(_) => return None,
+        Commands::AcpRunner(_) | Commands::PrimeRunner(_) => return None,
         Commands::ExtractSessionId(_) => return None,
         Commands::Uninstall(_) => "uninstall",
         Commands::Update(_) => "update",
@@ -364,10 +380,6 @@ mod tests {
                 "`{name}` is not an identifier-safe token"
             );
         }
-    }
-
-    #[test]
-    fn hidden_commands_are_not_named() {
         let cli = Cli::try_parse_from(["aoe", "__extract-session-id"]).expect("parse");
         assert_eq!(command_name(cli.command.as_ref().expect("command")), None);
     }

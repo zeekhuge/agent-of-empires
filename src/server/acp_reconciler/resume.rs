@@ -95,9 +95,10 @@ fn publish_orphaned_turn_stop<S: BroadcastSink>(
     supervisor.synthesize_stopped_for_orphan(session_id, reason);
 }
 
-/// A `Monitor` watch lives inside the agent process, so a replacement process
-/// has lost it; the reminder gives the agent a turn to re-arm it.
-const MONITOR_RESTART_REMINDER: &str = "Note: this session's agent process restarted, so any background Monitor watch that was armed is no longer running. Re-arm it if it's still needed.";
+/// A `Monitor` watch or background command lives inside the agent process, so
+/// a replacement process has lost it; the reminder gives the agent a turn to
+/// re-arm it.
+const MONITOR_RESTART_REMINDER: &str = "Note: this session's agent process restarted, so any background Monitor watch or background command that was running is no longer running. Re-arm or re-run it if it's still needed.";
 
 /// Queues the re-arm reminder once a fresh process replaces the session's worker.
 pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &str) {
@@ -119,7 +120,15 @@ async fn admit(
     id: &str,
     kind: ResumeKind,
 ) -> Result<crate::acp::supervisor::ResumeReservation, ResumeOutcome> {
-    match state.acp_supervisor.begin_resume(id, kind).await {
+    match state
+        .acp_supervisor
+        .begin_resume(
+            id,
+            kind,
+            crate::process::worker_registry::ResumeAuthority::Automatic,
+        )
+        .await
+    {
         Ok(ResumeReservationOutcome::Reserved(r)) => Ok(r),
         Ok(ResumeReservationOutcome::AlreadyPresent) => Err(ResumeOutcome::SpawnFinished),
         Err(e @ SupervisorError::CapacityFull { .. }) => Err(ResumeOutcome::CapacityDeferred {
@@ -213,11 +222,21 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(target: "acp.supervisor", session = %id, "attach failed; terminating the worker and falling back to fresh spawn: {e}");
-                        worker_registry::terminate_and_wait(&id).await;
+                        if worker_registry::terminate_record_and_wait(record, ())
+                            .await
+                            .is_err()
+                        {
+                            return ResumeOutcome::RetryAfterAttachTimeout;
+                        }
                     }
                     Err(_) => {
                         tracing::warn!(target: "acp.supervisor", session = %id, "attach timed out after 3s; terminating the worker and falling back to fresh spawn");
-                        worker_registry::terminate_and_wait(&id).await;
+                        if worker_registry::terminate_record_and_wait(record, ())
+                            .await
+                            .is_err()
+                        {
+                            return ResumeOutcome::RetryAfterAttachTimeout;
+                        }
                         return ResumeOutcome::RetryAfterAttachTimeout;
                     }
                 }
@@ -235,7 +254,12 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     new_runner_version = worker_registry::RUNNER_VERSION,
                     "replacing incompatible structured view runner"
                 );
-                worker_registry::terminate_and_wait(&id).await;
+                if worker_registry::terminate_record_and_wait(record, ())
+                    .await
+                    .is_err()
+                {
+                    return ResumeOutcome::RetryAfterAttachTimeout;
+                }
             }
             AdoptDecision::RespawnStaleIdle => {
                 tracing::info!(
@@ -245,10 +269,22 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     new_build = crate::build_info::BUILD_VERSION,
                     "respawning idle build-stale structured view worker on current binary"
                 );
-                worker_registry::terminate_and_wait(&id).await;
+                if worker_registry::terminate_record_and_wait(record, ())
+                    .await
+                    .is_err()
+                {
+                    return ResumeOutcome::RetryAfterAttachTimeout;
+                }
             }
             // A dead record can still hold a live pid whose socket vanished.
-            AdoptDecision::FreshSpawn => worker_registry::terminate_and_wait(&id).await,
+            AdoptDecision::FreshSpawn => {
+                if worker_registry::terminate_record_and_wait(record, ())
+                    .await
+                    .is_err()
+                {
+                    return ResumeOutcome::RetryAfterAttachTimeout;
+                }
+            }
         }
     }
 
@@ -325,6 +361,7 @@ async fn build_spawn_request(
         acp_mode_id,
         acp_effort,
         agent_model,
+        agent_provider,
         claude_store_pin,
     ) = {
         let _guard = inst_lock.lock().await;
@@ -339,8 +376,8 @@ async fn build_spawn_request(
             inst.acp_mode_id.clone(),
             inst.acp_effort.clone(),
             inst.agent_model.clone(),
-            inst.selected_claude_conversation()
-                .and_then(|(_, execution)| crate::session::capture::ClaudeStorePin::of(execution)),
+            inst.agent_provider.clone(),
+            inst.selected_claude_store_pin(),
         )
     };
     let agent = supervisor
@@ -353,6 +390,7 @@ async fn build_spawn_request(
         .await;
     let sandbox_info = match crate::acp::sandbox::ensure_container_for_session(
         &service.instances,
+        &service.mutation_epoch,
         &inst_lock,
         &target.id,
         false,
@@ -375,6 +413,7 @@ async fn build_spawn_request(
         cwd,
         additional_dirs: vec![],
         provider_env: vec![],
+        provider: agent_provider,
         model: agent_model,
         // `acp_effort` only holds a user-set effort, so presence is its provenance.
         effort_explicit: acp_effort.is_some(),
@@ -427,11 +466,11 @@ pub(crate) enum ResumeTrigger {
 pub(crate) async fn trigger_resume_background(
     service: &Arc<SessionService>,
     id: &str,
+    authority: crate::process::worker_registry::ResumeAuthority,
 ) -> Result<ResumeTrigger, SupervisorError> {
-    service.acp_supervisor.forget_stale_cancel(id);
     let reservation = match service
         .acp_supervisor
-        .begin_resume(id, ResumeKind::Spawn)
+        .begin_resume(id, ResumeKind::Spawn, authority)
         .await?
     {
         ResumeReservationOutcome::Reserved(r) => r,
@@ -507,7 +546,10 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         if let Some(generation) = generation {
             worker_registry::mark_restart_pending(&id, generation);
         }
-        worker_registry::terminate_and_wait(&id).await;
+        if let Err(error) = worker_registry::terminate_and_wait(&id).await {
+            tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
+            continue;
+        }
         state.acp_supervisor.clear_respawn_pending(&id);
     }
 }
@@ -564,6 +606,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5"));
+    }
+
+    /// #4127: a request is not an observation. Building one derives the route
+    /// it will carry, but only a launch that attests one may write the marker,
+    /// so the row keeps deriving it and a later alias declaration still reaches
+    /// the next launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resume_request_derives_the_route_without_persisting_a_guess() {
+        let (home, state, project) = test_state("s-legacy-routing");
+        let profile = "legacy-acp-routing";
+        let store = home.path().join(".claude");
+        let sid = "11111111-1111-4111-8111-111111111111";
+        let mut instance = Instance::new("legacy", project.path().to_str().unwrap());
+        instance.id = "s-legacy-routing".into();
+        instance.view = crate::session::View::Structured;
+        instance.source_profile = profile.into();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![store],
+                configuration: Vec::new(),
+                cwd: project.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        let storage = crate::session::Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![instance.clone()];
+                Ok(())
+            })
+            .unwrap();
+        state.instances.write().await[0] = instance;
+
+        let target = {
+            let instances = state.instances.read().await;
+            ResumeTarget::from_instance(&instances[0])
+        };
+        let request = build_spawn_request(&state.session_service, &target)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            request
+                .claude_store_pin
+                .as_ref()
+                .unwrap()
+                .exported_default_store,
+            Some(false)
+        );
+        // The resume request carries the derived route, and neither the
+        // in-memory row nor the persisted one is rewritten with a guess about
+        // the configuration as it stands: a later alias declaration still
+        // reaches the next launch.
+        let marker = |row: &Instance| {
+            row.agent_session_binding
+                .as_ref()
+                .unwrap()
+                .execution
+                .as_ref()
+                .unwrap()
+                .exported_default_store
+        };
+        assert_eq!(marker(&state.instances.read().await[0]), None);
+        let persisted = storage.load().unwrap();
+        assert_eq!(marker(&persisted[0]), None);
     }
 
     /// A live stale worker must never be classified dead, which would lose its PID.
@@ -623,10 +738,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_drained_stale_respawn_keeps_the_restart_marker_of_its_generation() {
         let (_home, state, _project) = test_state("s-drain");
-        let identity = crate::acp::runner_lifecycle::RunnerIdentity {
-            pid: 4242,
-            generation: 4,
-        };
+        let identity = crate::acp::runner_lifecycle::RunnerIdentity::unattested(4242, 4);
         state
             .acp_supervisor
             .test_install_attached("s-drain", identity)
@@ -654,13 +766,18 @@ mod tests {
             attachments: Vec::new(),
             prompt_id: None,
             synthesized: false,
+            origin_plugin: None,
         };
         state.acp_event_store.record(id, 1, &prompt).unwrap();
         state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
 
-        let trigger = trigger_resume_background(&state.session_service, id)
-            .await
-            .expect("resume is admitted");
+        let trigger = trigger_resume_background(
+            &state.session_service,
+            id,
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+        )
+        .await
+        .expect("resume is admitted");
         assert!(matches!(trigger, ResumeTrigger::Started));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -697,13 +814,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn requeue_interrupted_monitor_queues_only_over_an_armed_monitor() {
-        for armed in [true, false] {
+        // (armed, description): `None` is how a background command arms.
+        for (armed, description) in [
+            (true, Some("watch for X".to_string())),
+            (true, None),
+            (false, None),
+        ] {
             let id = "sess-monitor";
             let (_home, state, _project) = test_state(id);
             if armed {
-                let event = crate::acp::state::Event::MonitorArmed {
-                    description: Some("watch for X".to_string()),
-                };
+                let event = crate::acp::state::Event::MonitorArmed { description };
                 state.acp_event_store.record(id, 1, &event).unwrap();
             }
 

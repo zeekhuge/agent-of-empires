@@ -21,9 +21,10 @@ mod prime;
 
 #[cfg(test)]
 pub(crate) use claude::encode_claude_project_path;
+pub(crate) use claude::exports_claude_store;
 pub(crate) use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
-    is_default_claude_store, ClaudeStorePin,
+    is_default_claude_store, is_explicit_claude_store_route, ClaudeStorePin,
 };
 pub(crate) use codex::codex_poll_fn_sandboxed_store;
 pub(crate) use gemini::{
@@ -33,7 +34,7 @@ pub(crate) use gemini::{
 pub(crate) use hermes::hermes_poll_fn_sandboxed_store;
 pub(crate) use kimi::{kimi_poll_fn_sandboxed_store, selected_index_record, KIMI_INDEX_MAX_BYTES};
 pub(crate) use omp::*;
-pub(crate) use opencode::preassign_opencode_session_id;
+pub(crate) use opencode::{fork_opencode_session_id, preassign_opencode_session_id};
 pub(crate) use pi::{extract_pi_header_fields, pi_sidecar_poll_fn, read_pi_session_observation};
 pub(crate) use prime::{
     prime_agent_poll_fn_sandboxed, root_session_header, PrimeRootPublication,
@@ -256,7 +257,7 @@ pub(crate) fn owner_excludes(
 }
 
 /// Runs `cmd` to completion with a deadline and a stdout byte cap, killing it on timeout.
-pub(super) fn run_with_timeout_limit(
+pub(crate) fn run_with_timeout_limit(
     mut cmd: std::process::Command,
     timeout: Duration,
     label: &str,

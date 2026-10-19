@@ -3,7 +3,7 @@
 use crate::acp::agent_profiles;
 use crate::acp::state::Event;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
+    CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::mpsc;
@@ -64,9 +64,18 @@ pub(super) fn classify_lifecycle_signal(update: &SessionUpdate) -> Option<Lifecy
             }
             Some(LifecycleSignal::Progress)
         }
-        SessionUpdate::AgentThoughtChunk(_) | SessionUpdate::Plan(_) => {
-            Some(LifecycleSignal::Progress)
-        }
+        SessionUpdate::CompactionUpdate(u) => Some(match u.status {
+            CompactionStatus::InProgress => LifecycleSignal::CompactionStarted,
+            CompactionStatus::Completed => LifecycleSignal::CompactionCompleted,
+            CompactionStatus::Failed | CompactionStatus::Cancelled => {
+                LifecycleSignal::CompactionFailed
+            }
+            // Custom and future statuses (`paused`) keep the compaction open.
+            _ => LifecycleSignal::Progress,
+        }),
+        SessionUpdate::AgentThoughtChunk(_)
+        | SessionUpdate::Plan(_)
+        | SessionUpdate::CompactionSummaryChunk(_) => Some(LifecycleSignal::Progress),
         SessionUpdate::ToolCall(tc) => Some(LifecycleSignal::ToolStarted {
             id: tc.tool_call_id.0.to_string(),
             is_background_task: tc
@@ -231,8 +240,10 @@ pub(super) fn detect_off_protocol_work_completed(
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial
 /// `ToolCall` is excluded because the tool may still fail; `InProgress` is
 /// accepted because the adapter strips `raw_input` from `Completed`.
+/// `restored_title` names an update that arrived without a title.
 pub(super) fn wakeup_lifecycle_signal_from_update(
     update: &SessionUpdate,
+    restored_title: Option<&str>,
     profile: &agent_profiles::AgentProfile,
 ) -> Option<LifecycleSignal> {
     if !profile.supports_wakeup_tools {
@@ -242,7 +253,7 @@ pub(super) fn wakeup_lifecycle_signal_from_update(
         return None;
     };
     if matches!(u.fields.status, Some(ToolCallStatus::Failed))
-        || u.fields.title.as_deref() != Some("ScheduleWakeup")
+        || u.fields.title.as_deref().or(restored_title) != Some("ScheduleWakeup")
     {
         return None;
     }
@@ -255,7 +266,7 @@ pub(super) fn wakeup_lifecycle_signal_from_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::acp_client::test_helpers::text_chunk;
+    use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
     use agent_client_protocol::schema::v1::{
         Content, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
     };
@@ -319,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_lifecycle_signal_routes_compaction_markers() {
+    fn classify_lifecycle_signal_cases() {
         let cases = [
             ("Compacting...", "CompactionStarted"),
             ("Compacting completed.", "CompactionCompleted"),
@@ -338,6 +349,143 @@ mod tests {
         for (text, expected) in cases {
             let sig = classify_lifecycle_signal(&text_chunk(text, Some("m"))).unwrap();
             assert_eq!(format!("{sig:?}"), expected, "{text:?}");
+        }
+
+        let none = serde_json::json!({});
+        let typed = [
+            (
+                compaction_update("c", "in_progress", none.clone()),
+                "CompactionStarted",
+            ),
+            (
+                compaction_update("c", "completed", none.clone()),
+                "CompactionCompleted",
+            ),
+            (
+                compaction_update("c", "failed", none.clone()),
+                "CompactionFailed",
+            ),
+            (
+                compaction_update("c", "cancelled", none.clone()),
+                "CompactionFailed",
+            ),
+            (compaction_update("c", "paused", none), "Progress"),
+            (compaction_chunk("c", "summary"), "Progress"),
+        ];
+        for (update, expected) in typed {
+            let sig = classify_lifecycle_signal(&update).unwrap();
+            assert_eq!(format!("{sig:?}"), expected, "{update:?}");
+        }
+
+        let tool_cases = [
+            (
+                ToolCallStatus::Completed,
+                "Async agent launched successfully. agentId: a1",
+                true,
+                Some(OffProtocolWorkKind::AsyncAgent),
+            ),
+            (
+                ToolCallStatus::Completed,
+                "Command running in background with ID: bg. Output: /tmp/x",
+                true,
+                Some(OffProtocolWorkKind::BackgroundCommand),
+            ),
+            (ToolCallStatus::Completed, "ls /tmp/foo done", true, None),
+            (
+                ToolCallStatus::Failed,
+                "Async agent launched successfully. agentId: not-real",
+                false,
+                None,
+            ),
+        ];
+        for (status, text, want_ok, want_work) in tool_cases {
+            match classify_lifecycle_signal(&tool_update(status, text)) {
+                Some(LifecycleSignal::ToolCompleted {
+                    id,
+                    succeeded,
+                    off_protocol_work,
+                }) => {
+                    assert_eq!(id, "tc-1");
+                    assert_eq!(succeeded, want_ok, "{text}");
+                    assert_eq!(off_protocol_work, want_work, "{text}");
+                }
+                other => panic!("expected ToolCompleted, got {other:?}"),
+            }
+        }
+
+        for (input, expected) in [
+            (
+                serde_json::json!({ "command": "npm i", "run_in_background": true }),
+                true,
+            ),
+            (serde_json::json!({ "command": "ls" }), false),
+        ] {
+            let mut tc = ToolCall::new("tc-bg", "Bash");
+            tc.raw_input = Some(input);
+            match classify_lifecycle_signal(&SessionUpdate::ToolCall(tc)) {
+                Some(LifecycleSignal::ToolStarted {
+                    id,
+                    is_background_task,
+                }) => {
+                    assert_eq!(id, "tc-bg");
+                    assert_eq!(is_background_task, expected);
+                }
+                other => panic!("expected ToolStarted, got {other:?}"),
+            }
+        }
+
+        {
+            let wake = |status| {
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    "tc-wake",
+                    ToolCallUpdateFields::new()
+                        .status(status)
+                        .title("ScheduleWakeup".to_string())
+                        .raw_input(serde_json::json!({ "delaySeconds": 60 })),
+                ))
+            };
+            for (status, expected) in [
+                (ToolCallStatus::Completed, true),
+                (ToolCallStatus::InProgress, true),
+                (ToolCallStatus::Failed, false),
+            ] {
+                let sig = wakeup_lifecycle_signal_from_update(
+                    &wake(status),
+                    None,
+                    &agent_profiles::CLAUDE,
+                );
+                assert_eq!(
+                    matches!(sig, Some(LifecycleSignal::WakeupPending { .. })),
+                    expected,
+                    "{status:?}"
+                );
+            }
+            let mut tc = ToolCall::new("tc-wake-2", "ScheduleWakeup");
+            tc.raw_input = Some(serde_json::json!({ "delaySeconds": 60 }));
+            assert!(wakeup_lifecycle_signal_from_update(
+                &SessionUpdate::ToolCall(tc),
+                None,
+                &agent_profiles::CLAUDE
+            )
+            .is_none());
+            let untitled = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "tc-wake-3",
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::InProgress)
+                    .raw_input(serde_json::json!({ "delaySeconds": 60 })),
+            ));
+            for (restored, expected) in [(Some("ScheduleWakeup"), true), (None, false)] {
+                let sig = wakeup_lifecycle_signal_from_update(
+                    &untitled,
+                    restored,
+                    &agent_profiles::CLAUDE,
+                );
+                assert_eq!(
+                    matches!(sig, Some(LifecycleSignal::WakeupPending { .. })),
+                    expected,
+                    "{restored:?}"
+                );
+            }
         }
     }
 
@@ -376,101 +524,6 @@ mod tests {
             );
         }
         assert!(detect_off_protocol_work_completed(&Some(vec![])).is_none());
-    }
-
-    #[test]
-    fn wakeup_signal_requires_non_failed_tool_call_update() {
-        let wake = |status| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-wake",
-                ToolCallUpdateFields::new()
-                    .status(status)
-                    .title("ScheduleWakeup".to_string())
-                    .raw_input(serde_json::json!({ "delaySeconds": 60 })),
-            ))
-        };
-        for (status, expected) in [
-            (ToolCallStatus::Completed, true),
-            (ToolCallStatus::InProgress, true),
-            (ToolCallStatus::Failed, false),
-        ] {
-            let sig = wakeup_lifecycle_signal_from_update(&wake(status), &agent_profiles::CLAUDE);
-            assert_eq!(
-                matches!(sig, Some(LifecycleSignal::WakeupPending { .. })),
-                expected,
-                "{status:?}"
-            );
-        }
-        let mut tc = ToolCall::new("tc-wake-2", "ScheduleWakeup");
-        tc.raw_input = Some(serde_json::json!({ "delaySeconds": 60 }));
-        assert!(wakeup_lifecycle_signal_from_update(
-            &SessionUpdate::ToolCall(tc),
-            &agent_profiles::CLAUDE
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn classify_tool_completion_off_protocol_work() {
-        let cases = [
-            (
-                ToolCallStatus::Completed,
-                "Async agent launched successfully. agentId: a1",
-                true,
-                Some(OffProtocolWorkKind::AsyncAgent),
-            ),
-            (
-                ToolCallStatus::Completed,
-                "Command running in background with ID: bg. Output: /tmp/x",
-                true,
-                Some(OffProtocolWorkKind::BackgroundCommand),
-            ),
-            (ToolCallStatus::Completed, "ls /tmp/foo done", true, None),
-            (
-                ToolCallStatus::Failed,
-                "Async agent launched successfully. agentId: not-real",
-                false,
-                None,
-            ),
-        ];
-        for (status, text, want_ok, want_work) in cases {
-            match classify_lifecycle_signal(&tool_update(status, text)) {
-                Some(LifecycleSignal::ToolCompleted {
-                    id,
-                    succeeded,
-                    off_protocol_work,
-                }) => {
-                    assert_eq!(id, "tc-1");
-                    assert_eq!(succeeded, want_ok, "{text}");
-                    assert_eq!(off_protocol_work, want_work, "{text}");
-                }
-                other => panic!("expected ToolCompleted, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn classify_tool_call_carries_run_in_background_flag() {
-        for (input, expected) in [
-            (
-                serde_json::json!({ "command": "npm i", "run_in_background": true }),
-                true,
-            ),
-            (serde_json::json!({ "command": "ls" }), false),
-        ] {
-            let mut tc = ToolCall::new("tc-bg", "Bash");
-            tc.raw_input = Some(input);
-            match classify_lifecycle_signal(&SessionUpdate::ToolCall(tc)) {
-                Some(LifecycleSignal::ToolStarted {
-                    id,
-                    is_background_task,
-                }) => {
-                    assert_eq!(id, "tc-bg");
-                    assert_eq!(is_background_task, expected);
-                }
-                other => panic!("expected ToolStarted, got {other:?}"),
-            }
-        }
     }
 
     /// #3190: a per-connection claim left a second turn with no terminal.

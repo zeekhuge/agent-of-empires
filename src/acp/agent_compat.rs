@@ -6,8 +6,8 @@ use agent_client_protocol::schema::ProtocolVersion;
 use super::state::StartupErrorDetail;
 
 /// Single source of truth for the `claude-agent-acp` minimum-version floor.
-pub const CLAUDE_AGENT_ACP_MIN_VERSION: &str = "0.55.0";
-pub const CLAUDE_AGENT_ACP_STEERING_MIN_VERSION: &str = "0.64.0";
+pub const CLAUDE_AGENT_ACP_MIN_VERSION: &str = "0.82.0";
+pub const CLAUDE_AGENT_ACP_STEERING_MIN_VERSION: &str = "0.82.0";
 /// Single source of truth for the `opencode` minimum-version floor.
 pub const OPENCODE_MIN_VERSION: &str = "1.16.0";
 
@@ -356,8 +356,20 @@ mod tests {
 
     const CLAUDE: &str = "@agentclientprotocol/claude-agent-acp";
 
+    /// The semver in the first `key"..."` of `source` at or after `anchor`.
+    fn quoted_after(source: &str, anchor: &str, key: &str) -> semver::Version {
+        let (_, tail) = source
+            .split_once(anchor)
+            .unwrap_or_else(|| panic!("no {anchor:?}"));
+        let (_, tail) = tail
+            .split_once(key)
+            .unwrap_or_else(|| panic!("no {key:?} after {anchor:?}"));
+        let raw = tail.split('"').next().expect("unterminated string");
+        semver::Version::parse(raw).unwrap_or_else(|e| panic!("{raw:?} is not semver: {e}"))
+    }
+
     #[test]
-    fn validate_gates_name_and_version_per_agent() {
+    fn validate_and_steering_gates_per_agent() {
         use ExpectedAgent::*;
         let below_floor = format!("{CLAUDE_AGENT_ACP_MIN_VERSION}-alpha.1");
         // (agent, reported name and version, expected error kind or None for accepted)
@@ -446,6 +458,46 @@ mod tests {
         assert!(legacy_codex
             .user_message()
             .contains("npm install -g @agentclientprotocol/codex-acp@latest"));
+
+        // The steering gate needs both the advert and the version floor.
+        assert!(
+            floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION) >= floor(CLAUDE_AGENT_ACP_MIN_VERSION),
+            "the steering floor must not sit below the startup floor",
+        );
+        // (agent, advertised bit, version, expected)
+        let cases = [
+            (
+                ClaudeAgentAcp,
+                Some(true),
+                CLAUDE_AGENT_ACP_STEERING_MIN_VERSION,
+                true,
+            ),
+            (ClaudeAgentAcp, Some(true), "999.0.0", true),
+            // Advertised but pre-opt-in: the case the floor exists for.
+            (ClaudeAgentAcp, Some(true), "0.81.9", false),
+            (ClaudeAgentAcp, Some(true), "0.82.0-alpha.1", false),
+            (ClaudeAgentAcp, Some(false), "999.0.0", false),
+            (ClaudeAgentAcp, None, "999.0.0", false),
+            (ClaudeAgentAcp, Some(true), "nightly", false),
+            // Other adapters have no floor, only the bit.
+            (CodexAcp, Some(true), "0.0.1", true),
+        ];
+        for (agent, advertised, version, expected) in cases {
+            let mut init = init(Some((CLAUDE, version)));
+            if let Some(supported) = advertised {
+                init = init.meta(
+                    serde_json::json!({ "steering": { "supported": supported } })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            }
+            assert_eq!(
+                supports_steering(agent, &init),
+                expected,
+                "{agent:?} advertised={advertised:?} version={version}"
+            );
+        }
     }
 
     #[test]
@@ -506,53 +558,34 @@ mod tests {
             [CLAUDE_AGENT_ACP_MIN_VERSION],
             "docker/Dockerfile claude-agent-acp pin must match CLAUDE_AGENT_ACP_MIN_VERSION",
         );
-    }
 
-    #[test]
-    fn steering_gate_requires_advert_and_floor() {
-        use ExpectedAgent::*;
-        assert!(
-            floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION) >= floor(CLAUDE_AGENT_ACP_MIN_VERSION),
-            "the steering floor must not sit below the startup floor",
-        );
-        // (agent, advertised bit, version, expected)
-        let cases = [
-            (
-                ClaudeAgentAcp,
-                Some(true),
-                CLAUDE_AGENT_ACP_STEERING_MIN_VERSION,
-                true,
-            ),
-            (ClaudeAgentAcp, Some(true), "999.0.0", true),
-            // Advertised but pre-opt-in: the case the floor exists for.
-            (ClaudeAgentAcp, Some(true), "0.63.9", false),
-            (ClaudeAgentAcp, Some(true), "0.64.0-alpha.1", false),
-            (ClaudeAgentAcp, Some(false), "999.0.0", false),
-            (ClaudeAgentAcp, None, "999.0.0", false),
-            (ClaudeAgentAcp, Some(true), "nightly", false),
-            // Other adapters have no floor, only the bit.
-            (CodexAcp, Some(true), "0.0.1", true),
-        ];
-        for (agent, advertised, version, expected) in cases {
-            let mut init = init(Some((CLAUDE, version)));
-            if let Some(supported) = advertised {
-                init = init.meta(
-                    serde_json::json!({ "steering": { "supported": supported } })
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                );
-            }
-            assert_eq!(
-                supports_steering(agent, &init),
-                expected,
-                "{agent:?} advertised={advertised:?} version={version}"
+        // The fake adapters answer the real handshake, so a floor bump that
+        // leaves them behind fails every test spawn, not just a version case.
+        let fake_agent = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/web/tests/helpers/fakeAcpAgent.mjs"
+        ));
+        let shim = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/acp-worker/test-shim/shim.mjs"
+        ));
+        for (path, source) in [
+            ("web/tests/helpers/fakeAcpAgent.mjs", fake_agent),
+            ("acp-worker/test-shim/shim.mjs", shim),
+        ] {
+            let advertised = quoted_after(source, &format!("name: \"{CLAUDE}\""), "version: \"");
+            assert!(
+                advertised >= floor(CLAUDE_AGENT_ACP_MIN_VERSION),
+                "{path} advertises {advertised}, below CLAUDE_AGENT_ACP_MIN_VERSION",
             );
         }
-    }
+        let fake_steering = quoted_after(fake_agent, "", "STEERING_MIN_VERSION = \"");
+        assert!(
+            fake_steering >= floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION),
+            "fakeAcpAgent.mjs steers at {fake_steering}, below the steering floor",
+        );
 
-    #[test]
-    fn from_command_finds_the_adapter_binary_in_any_launch_shape() {
+        // `from_command` finds the adapter binary in any launch shape.
         for command in [
             "claude-agent-acp",
             "/usr/local/bin/claude-agent-acp",

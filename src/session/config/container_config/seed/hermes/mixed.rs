@@ -327,6 +327,90 @@ pub(super) fn usage_controls(value: &Value, retained: &HashSet<String>, created_
     Value::Object(projected)
 }
 
+pub(in super::super) fn seed_skill_controls(
+    boundary: &NativeStateBoundary,
+    scope: usize,
+    source: &guard::SourceRoot,
+    destination: &AnchoredDir,
+    retained: &HashSet<String>,
+) -> Result<()> {
+    let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    for (relative, marker) in [
+        ("skills/.usage.json", state::SKILLS_USAGE_MARKER),
+        ("skills/.curator_state", state::SKILLS_CURATOR_MARKER),
+    ] {
+        let relative = Path::new(relative);
+        let local = optional_child(destination, Path::new("skills"))?;
+        let leaf = Path::new(relative.file_name().context("skill metadata has no name")?);
+        if let Some(local) = &local {
+            if local.regular_lookup(leaf)?.is_some() {
+                continue;
+            }
+        }
+        let lookup = source.path().join(relative);
+        let canonical = match fs::canonicalize(&lookup) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(target: "session.profile", path = %lookup.display(), %error,
+                    "Skipping unreadable configuration source");
+                continue;
+            }
+        };
+        let leaves = [canonical];
+        let access = ReadAccess {
+            root: Some(source),
+            exception: Exception::Mixed {
+                origin: StateOrigin::Hermes { scope, marker },
+                leaves: &leaves,
+            },
+        };
+        let Some(canonical) = canonical_source(&lookup, boundary, false, access)? else {
+            continue;
+        };
+        let Some(mut file) = open_canonical_file(&canonical, access)? else {
+            continue;
+        };
+        let mut guard = guard::ReadGuard::new(boundary, access)?;
+        guard.record_route(&lookup, &canonical)?;
+        if !guard.record_file(&canonical, &file)? {
+            continue;
+        }
+
+        let value: Value = match serde_json::from_reader(&mut file) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let value = if marker == state::SKILLS_USAGE_MARKER {
+            usage_controls(&value, retained, &created_at)
+        } else {
+            let Some(paused) = value.get("paused").and_then(Value::as_bool) else {
+                continue;
+            };
+            serde_json::json!({ "paused": paused })
+        };
+        if value.as_object().is_none_or(Map::is_empty) {
+            continue;
+        }
+        let local = match local {
+            Some(local) => local,
+            None => destination.create_child(Path::new("skills"))?,
+        };
+        let bytes = serde_json::to_vec_pretty(&value)?;
+        let validate = || guard.validate();
+        local.publish_file(
+            leaf,
+            &mut bytes.as_slice(),
+            Permissions::from_mode(0o600),
+            false,
+            Some(FilePublication {
+                staging: &boundary.private_stage.anchor,
+                validate: &validate,
+            }),
+        )?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::super::super::super::AGENT_CONFIG_MOUNTS;
@@ -470,14 +554,26 @@ mod tests {
         );
     }
 
+    /// A native symlink inside the store onto a single-link nodes file denies its projection;
+    /// a symlink authored outside the store does not.
     #[test]
     #[serial_test::serial]
-    fn single_link_nodes_referenced_by_native_symlinks_are_not_projected() {
+    fn single_link_nodes_are_projected_only_without_a_native_alias() {
         use std::os::unix::fs::MetadataExt;
 
-        for (alias, target) in [
-            ("sessions/ref", "../workspace/meetings/nodes.json"),
-            ("workspace/meetings/other", "nodes.json"),
+        // (link relative to the temp root, link target, projected)
+        for (link, target, projected) in [
+            (
+                "source/sessions/ref",
+                "../workspace/meetings/nodes.json",
+                false,
+            ),
+            ("source/workspace/meetings/other", "nodes.json", false),
+            (
+                "authored-node-config",
+                "source/workspace/meetings/nodes.json",
+                true,
+            ),
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
@@ -487,7 +583,13 @@ mod tests {
             let nodes = source.join("workspace/meetings/nodes.json");
             let content = br#"{"nodes":[{"id":"remote","token":"native-context"}]}"#;
             fs::write(&nodes, content).unwrap();
-            symlink(target, source.join(alias)).unwrap();
+            let link = temporary.path().join(link);
+            let target = if projected {
+                temporary.path().join(target)
+            } else {
+                PathBuf::from(target)
+            };
+            symlink(&target, &link).unwrap();
             assert_eq!(fs::metadata(&nodes).unwrap().nlink(), 1);
             let destination = temporary.path().join("active");
             let boundary = boundary(&source, &destination);
@@ -498,51 +600,22 @@ mod tests {
                 &AnchoredDir::open(&destination).unwrap(),
             )
             .unwrap();
-            assert!(
-                !destination.join("workspace").exists(),
-                "native alias {alias} must deny the projection"
+            assert_eq!(
+                destination.join("workspace").exists(),
+                projected,
+                "{link:?}"
+            );
+            let seeded = fs::read(destination.join("workspace/meetings/nodes.json")).ok();
+            assert_eq!(
+                seeded.as_deref(),
+                projected.then_some(&content[..]),
+                "{link:?}"
             );
             assert_eq!(fs::read(&nodes).unwrap(), content);
-            assert_eq!(fs::read(source.join(alias)).unwrap(), content);
-            assert_eq!(
-                fs::read_link(source.join(alias)).unwrap(),
-                Path::new(target)
-            );
+            assert_eq!(fs::read(&link).unwrap(), content);
+            assert_eq!(fs::read_link(&link).unwrap(), target);
         }
     }
-
-    #[test]
-    #[serial_test::serial]
-    fn single_link_nodes_with_only_an_authored_symlink_are_projected() {
-        use std::os::unix::fs::MetadataExt;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let source = temporary.path().join("source");
-        fs::create_dir_all(source.join("workspace/meetings")).unwrap();
-        let nodes = source.join("workspace/meetings/nodes.json");
-        let content = br#"{"nodes":[{"id":"remote","token":"portable"}]}"#;
-        fs::write(&nodes, content).unwrap();
-        let authored = temporary.path().join("authored-node-config");
-        symlink(&nodes, &authored).unwrap();
-        assert_eq!(fs::metadata(&nodes).unwrap().nlink(), 1);
-        let destination = temporary.path().join("active");
-        let boundary = boundary(&source, &destination);
-        seed_nodes(
-            &boundary,
-            boundary.hermes.source.unwrap(),
-            &boundary.source_root,
-            &AnchoredDir::open(&destination).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(destination.join("workspace/meetings/nodes.json")).unwrap(),
-            content
-        );
-        assert_eq!(fs::read(&nodes).unwrap(), content);
-        assert_eq!(fs::read_link(&authored).unwrap(), nodes);
-    }
-
     #[test]
     fn canonical_profile_aliases_cannot_borrow_each_others_mixed_exception() {
         let temporary = tempfile::tempdir().unwrap();
@@ -862,6 +935,34 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_skill_control_does_not_skip_the_next_marker() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        fs::create_dir_all(source.join("skills")).unwrap();
+        symlink(".usage.json", source.join("skills/.usage.json")).unwrap();
+        fs::write(source.join("skills/.curator_state"), br#"{"paused":true}"#).unwrap();
+        let destination = temporary.path().join("active");
+        let boundary = boundary(&source, &destination);
+
+        seed_skill_controls(
+            &boundary,
+            boundary.hermes.source.unwrap(),
+            &boundary.source_root,
+            &AnchoredDir::open(&destination).unwrap(),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert!(!destination.join("skills/.usage.json").exists());
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &fs::read(destination.join("skills/.curator_state")).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "paused": true })
+        );
+    }
+    #[test]
     fn skill_controls_drop_activity_and_orphan_names_and_do_not_waive_atomic_remnants() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -938,85 +1039,4 @@ mod tests {
             serde_json::json!({ "paused": true })
         );
     }
-}
-
-pub(in super::super) fn seed_skill_controls(
-    boundary: &NativeStateBoundary,
-    scope: usize,
-    source: &guard::SourceRoot,
-    destination: &AnchoredDir,
-    retained: &HashSet<String>,
-) -> Result<()> {
-    let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
-    for (relative, marker) in [
-        ("skills/.usage.json", state::SKILLS_USAGE_MARKER),
-        ("skills/.curator_state", state::SKILLS_CURATOR_MARKER),
-    ] {
-        let relative = Path::new(relative);
-        let local = optional_child(destination, Path::new("skills"))?;
-        let leaf = Path::new(relative.file_name().context("skill metadata has no name")?);
-        if let Some(local) = &local {
-            if local.regular_lookup(leaf)?.is_some() {
-                continue;
-            }
-        }
-        let lookup = source.path().join(relative);
-        let canonical = match fs::canonicalize(&lookup) {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).context("resolving native skill controls"),
-        };
-        let leaves = [canonical];
-        let access = ReadAccess {
-            root: Some(source),
-            exception: Exception::Mixed {
-                origin: StateOrigin::Hermes { scope, marker },
-                leaves: &leaves,
-            },
-        };
-        let Some(canonical) = canonical_source(&lookup, boundary, false, access)? else {
-            continue;
-        };
-        let Some(mut file) = open_canonical_file(&canonical, access)? else {
-            continue;
-        };
-        let mut guard = guard::ReadGuard::new(boundary, access)?;
-        guard.record_route(&lookup, &canonical)?;
-        if !guard.record_file(&canonical, &file)? {
-            continue;
-        }
-
-        let value: Value = match serde_json::from_reader(&mut file) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let value = if marker == state::SKILLS_USAGE_MARKER {
-            usage_controls(&value, retained, &created_at)
-        } else {
-            let Some(paused) = value.get("paused").and_then(Value::as_bool) else {
-                continue;
-            };
-            serde_json::json!({ "paused": paused })
-        };
-        if value.as_object().is_none_or(Map::is_empty) {
-            continue;
-        }
-        let local = match local {
-            Some(local) => local,
-            None => destination.create_child(Path::new("skills"))?,
-        };
-        let bytes = serde_json::to_vec_pretty(&value)?;
-        let validate = || guard.validate();
-        local.publish_file(
-            leaf,
-            &mut bytes.as_slice(),
-            Permissions::from_mode(0o600),
-            false,
-            Some(FilePublication {
-                staging: &boundary.private_stage.anchor,
-                validate: &validate,
-            }),
-        )?;
-    }
-    Ok(())
 }

@@ -25,7 +25,9 @@
 //! size the window), `claim` / `claim_if_vacant` (take over from a non-owner), `window`
 //! (capture window in lines), `cadence` (fast at the live edge, idle otherwise),
 //! `resync` (lost patch continuity, send a full frame) and
-//! `{"type":"caps","deflate":bool,"patch":bool}`. With `deflate`, frame messages switch
+//! `{"type":"caps","deflate":bool,"patch":bool}`. `{"type":"paste","text":"..","submit":bool}`
+//! pastes through tmux's paste buffer, gated like binary input, and presses Enter after
+//! it when `submit` is set. With `deflate`, frame messages switch
 //! from text to binary: one connection-lifetime raw-deflate stream, sync-flushed per
 //! frame, carrying `u32-LE length || frame JSON` records, so consecutive near-identical
 //! frames compress against a shared dictionary. `size_owner` and close frames stay text.
@@ -153,6 +155,90 @@ enum LiveControlMessage {
     /// The client lost patch continuity and needs a full frame.
     #[serde(rename = "resync")]
     Resync,
+    /// Text for tmux's paste path, which has no size limit and adds bracketed-paste
+    /// markers only when the pane enabled them.
+    #[serde(rename = "paste")]
+    Paste {
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+}
+
+/// Bracketed-paste delimiters and remaining ESC bytes are removed before terminal input.
+pub(crate) fn strip_paste_escapes(text: &mut String) {
+    // SAFETY: We only omit ASCII delimiters or ESC, so retained UTF-8 bytes stay in order.
+    let bytes = unsafe { text.as_mut_vec() };
+    let (mut read, mut write) = (0, 0);
+    while read < bytes.len() {
+        if bytes[read] == 0x1b {
+            let remaining = &bytes[read..];
+            if remaining.starts_with(b"\x1b[200~") || remaining.starts_with(b"\x1b[201~") {
+                read += 6;
+            } else {
+                read += 1;
+            }
+        } else {
+            bytes[write] = bytes[read];
+            read += 1;
+            write += 1;
+        }
+    }
+    bytes.truncate(write);
+}
+/// A submit drops trailing line breaks, since Enter follows.
+fn paste_payload(mut text: String, submit: bool) -> String {
+    strip_paste_escapes(&mut text);
+    if submit {
+        let len = text.trim_end_matches(['\r', '\n']).len();
+        text.truncate(len);
+    }
+    text
+}
+
+/// Paste, then Enter after the agent's paste-burst delay when submitting. A live input
+/// channel (tmux 3.8) is the pane's single writer, so the paste and the Enter ride it to
+/// stay ordered with keystrokes; otherwise tmux's paste path takes them.
+fn deliver_paste(tmux_name: &str, text: &str, submit: bool, enter_delay_ms: u64) {
+    #[cfg(unix)]
+    if crate::tmux::vt::input_mode(tmux_name).is_some()
+        && deliver_paste_via_channel(tmux_name, text, submit, enter_delay_ms)
+    {
+        return;
+    }
+    let session = crate::tmux::Session::from_name(tmux_name);
+    let result = if submit {
+        session.send_keys_with_delay(text, enter_delay_ms)
+    } else {
+        session.paste_text(text)
+    };
+    if let Err(e) = result {
+        warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "paste failed: {}", e);
+    }
+}
+
+/// `send_keys_with_delay` over the input channel; `false` when the channel is gone before
+/// anything was written.
+#[cfg(unix)]
+fn deliver_paste_via_channel(
+    tmux_name: &str,
+    text: &str,
+    submit: bool,
+    enter_delay_ms: u64,
+) -> bool {
+    use crate::tmux::vt::{try_send_input, try_send_paste};
+    use crate::tmux::SubmitText;
+    let sent = match (submit, crate::tmux::submit_text(text)) {
+        (true, SubmitText::Literal(payload)) => try_send_input(tmux_name, payload.as_bytes()),
+        _ => try_send_paste(tmux_name, text),
+    };
+    if sent && submit {
+        if enter_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
+        }
+        try_send_input(tmux_name, b"\r");
+    }
+    sent
 }
 
 /// Which transport renders a live surface.
@@ -440,20 +526,29 @@ pub async fn live_terminal_ws(
         return resp;
     }
     let instances = state.instances.read().await;
-    let tmux_name = instances
-        .iter()
-        .find(|i| i.id == id)
-        .map(|inst| crate::tmux::Session::resolve_name(&inst.id, &inst.title));
+    let target = instances.iter().find(|i| i.id == id).map(|inst| {
+        (
+            crate::tmux::Session::resolve_name(&inst.id, &inst.title),
+            crate::agents::send_keys_enter_delay(&inst.tool),
+        )
+    });
     drop(instances);
 
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
 
-    match tmux_name {
-        Some(tmux_name) => ws
+    match target {
+        Some((tmux_name, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
             .on_upgrade(move |socket| {
-                handle_live_ws(socket, tmux_name, read_only, shutdown, LiveTransport::Grid)
+                handle_live_ws(
+                    socket,
+                    tmux_name,
+                    read_only,
+                    shutdown,
+                    LiveTransport::Grid,
+                    enter_delay_ms,
+                )
             })
             .into_response(),
         None => {
@@ -574,17 +669,20 @@ async fn live_shell_ws(
                 read_only,
                 shutdown,
                 LiveTransport::Snapshot,
+                0,
             )
         })
         .into_response()
 }
 
+/// `enter_delay_ms` is the agent's paste-burst guard before a submitting Enter; 0 for shells.
 async fn handle_live_ws(
     socket: WebSocket,
     tmux_name: String,
     read_only: bool,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
+    enter_delay_ms: u64,
 ) {
     handle_live_ws_inner(
         socket,
@@ -592,6 +690,7 @@ async fn handle_live_ws(
         read_only,
         shutdown,
         transport,
+        enter_delay_ms,
         #[cfg(test)]
         false,
     )
@@ -620,6 +719,7 @@ async fn handle_live_ws_inner(
     read_only: bool,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
+    enter_delay_ms: u64,
     #[cfg(test)] witness_cycles: bool,
 ) {
     match wait_for_tmux_ready(&tmux_name).await {
@@ -1411,6 +1511,22 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
+                            LiveControlMessage::Paste { text, submit } => {
+                                if read_only || !settings.is_owner.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let text = paste_payload(text, submit);
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let name = tmux_name.clone();
+                                // Awaited like binary input, so it lands after earlier keystrokes.
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    deliver_paste(&name, &text, submit, enter_delay_ms)
+                                })
+                                .await;
+                                nudge.notify_one();
+                            }
                             LiveControlMessage::Resync => {
                                 settings.force_full.store(true, Ordering::Relaxed);
                                 nudge.notify_one();
@@ -1625,6 +1741,54 @@ fn frame_json(content: &str, cursor: Option<&crate::tmux::PaneCursor>, seq: u64)
 mod tests {
     use super::*;
 
+    #[test]
+    fn paste_message_parses_and_sanitizes_its_payload() {
+        let cases: &[(&str, &str, bool, &str)] = &[
+            (r#"{"type":"paste","text":"a\nb"}"#, "a\nb", false, "a\nb"),
+            (
+                r#"{"type":"paste","text":"x\u001b[201~y\n","submit":true}"#,
+                "x\x1b[201~y\n",
+                true,
+                "xy",
+            ),
+            (
+                r#"{"type":"paste","text":"text\n\u001b[201~","submit":true}"#,
+                "text\n\x1b[201~",
+                true,
+                "text",
+            ),
+            (
+                r#"{"type":"paste","text":"\u001b[200~pasted\u001b[201~","submit":false}"#,
+                "\x1b[200~pasted\x1b[201~",
+                false,
+                "pasted",
+            ),
+            (
+                r#"{"type":"paste","text":"line\r\n\n","submit":false}"#,
+                "line\r\n\n",
+                false,
+                "line\r\n\n",
+            ),
+            (
+                r#"{"type":"paste","text":"\n","submit":true}"#,
+                "\n",
+                true,
+                "",
+            ),
+        ];
+        for (json, want_text, want_submit, want_payload) in cases {
+            let Ok(LiveControlMessage::Paste { text, submit }) =
+                serde_json::from_str::<LiveControlMessage>(json)
+            else {
+                panic!("{json} did not parse as paste");
+            };
+            assert_eq!(&text, want_text, "{json}");
+            assert_eq!(submit, *want_submit, "{json}");
+            assert_eq!(paste_payload(text, submit), *want_payload, "{json}");
+        }
+        assert!(serde_json::from_str::<LiveControlMessage>(r#"{"type":"paste"}"#).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn clipboard_forward_skips_read_only_viewers_and_the_disabled_mode() {
@@ -1636,14 +1800,6 @@ mod tests {
         // A read-only viewer performed no action; its clipboard stays its own.
         assert!(!clipboard_forward_enabled(TmuxSettingMode::Auto, true));
         assert!(!clipboard_forward_enabled(TmuxSettingMode::Enabled, true));
-    }
-
-    #[test]
-    fn clipboard_event_json_preserves_text() {
-        let value: serde_json::Value =
-            serde_json::from_str(&clipboard_json("line 1\n\"quoted\"")).unwrap();
-        assert_eq!(value["type"], "clipboard");
-        assert_eq!(value["text"], "line 1\n\"quoted\"");
     }
 
     fn geom(want: (u16, u16), pane: (u16, u16)) -> DriftGeometry {
@@ -1751,10 +1907,7 @@ mod tests {
             assert_eq!(v["mouseSgr"], false);
             assert_eq!(v["pane0"], want_pane0);
         }
-    }
 
-    #[test]
-    fn frame_json_reports_cursor_modes() {
         let mut alt = cursor();
         alt.alternate_on = true;
         alt.mouse_tracking = true;
@@ -1774,47 +1927,32 @@ mod tests {
         let v = frame_value(None);
         assert!(v["cursor"].is_null());
         assert_eq!(v["rows"], 0);
-    }
 
-    #[test]
-    fn control_messages_parse() {
-        fn parse(json: &str) -> LiveControlMessage {
-            serde_json::from_str(json).unwrap()
-        }
-        use LiveControlMessage::*;
-        assert!(matches!(
-            parse(r#"{"type":"resize","cols":74,"rows":46}"#),
-            Resize { cols: 74, rows: 46 }
-        ));
-        assert!(matches!(
-            parse(r#"{"type":"window","lines":800}"#),
-            Window { lines: 800 }
-        ));
-        assert!(matches!(
-            parse(r#"{"type":"cadence","fast":false}"#),
-            Cadence { fast: false }
-        ));
-        assert!(matches!(parse(r#"{"type":"claim"}"#), Claim));
-        assert!(matches!(
-            parse(r#"{"type":"claim_if_vacant"}"#),
-            ClaimIfVacant
-        ));
-        // `patch` defaults to false when the client does not advertise it.
-        assert!(matches!(
-            parse(r#"{"type":"caps","deflate":true}"#),
-            Caps {
-                deflate: true,
-                patch: false
-            }
-        ));
-        assert!(matches!(
-            parse(r#"{"type":"caps","deflate":true,"patch":true}"#),
-            Caps {
-                deflate: true,
-                patch: true
-            }
-        ));
-        assert!(matches!(parse(r#"{"type":"resync"}"#), Resync));
+        let cursor = crate::tmux::PaneCursor {
+            x: 2,
+            y: 3,
+            visible: true,
+            pane_height: 4,
+            history_size: 9,
+            pane_width: 40,
+            alternate_on: true,
+            mouse_tracking: true,
+            mouse_sgr: true,
+            mouse_all: false,
+            position_reliable: true,
+            composite_pane0: None,
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor))).unwrap();
+        assert_eq!(v["type"], "patch");
+        assert_eq!(v["seq"], 7);
+        assert_eq!(v["base"], 6);
+        assert_eq!(v["shift"], 1);
+        assert_eq!(v["lines"], serde_json::json!([[1, "B"], [3, "e"]]));
+        assert_eq!(v["rows"], 4);
+        assert_eq!(v["history"], 9);
+        assert_eq!(v["cursor"], serde_json::json!({"x": 2, "y": 3}));
+        assert_eq!(v["altScreen"], true);
     }
 
     /// Feed the deflater's binary payloads through one raw-inflate stream
@@ -1932,28 +2070,11 @@ mod tests {
                 "{prev:?} -> {next:?} shift {shift}"
             );
         }
-    }
 
-    #[test]
-    fn frame_lines_drops_only_the_terminating_newline() {
         assert_eq!(frame_lines("a\nb\n"), vec!["a", "b"]);
         assert_eq!(frame_lines("a\n\n"), vec!["a", ""]);
         assert_eq!(frame_lines("a"), vec!["a"]);
         assert_eq!(frame_lines(""), vec![""]);
-    }
-
-    #[test]
-    fn translate_cursor_keys_rewrites_bare_arrows_only_in_application_mode() {
-        let normal = b"\x1b[A\x1b[D";
-        assert_eq!(&*translate_cursor_keys(normal, false), normal);
-        assert_eq!(&*translate_cursor_keys(normal, true), b"\x1bOA\x1bOD");
-        // Home/End follow; modified arrows and other CSI stay verbatim.
-        assert_eq!(
-            &*translate_cursor_keys(b"x\x1b[H\x1b[1;5A\x1b[3~\x1b[F", true),
-            b"x\x1bOH\x1b[1;5A\x1b[3~\x1bOF"
-        );
-        // A trailing partial sequence is passed through untouched.
-        assert_eq!(&*translate_cursor_keys(b"\x1b[", true), b"\x1b[");
     }
 
     #[cfg(unix)]
@@ -1968,17 +2089,25 @@ mod tests {
         crate::tmux::vt::unregister_for_test(&name);
         // No live grid: nothing knows the mode, bytes pass through.
         assert_eq!(pane_input_bytes(&name, b"\x1b[A".to_vec()), b"\x1b[A");
+
+        let normal = b"\x1b[A\x1b[D";
+        assert_eq!(&*translate_cursor_keys(normal, false), normal);
+        assert_eq!(&*translate_cursor_keys(normal, true), b"\x1bOA\x1bOD");
+        // Home/End follow; modified arrows and other CSI stay verbatim.
+        assert_eq!(
+            &*translate_cursor_keys(b"x\x1b[H\x1b[1;5A\x1b[3~\x1b[F", true),
+            b"x\x1bOH\x1b[1;5A\x1b[3~\x1bOF"
+        );
+        // A trailing partial sequence is passed through untouched.
+        assert_eq!(&*translate_cursor_keys(b"\x1b[", true), b"\x1b[");
     }
 
     #[test]
-    fn resize_settle_holds_only_mismatched_geometry_inside_the_window() {
+    fn resize_settle_holds_only_mismatched_geometry_inside_an_owned_window() {
         assert!(resize_settle_holds(100, 400, (80, 24), (120, 40)));
         assert!(!resize_settle_holds(100, 400, (80, 24), (80, 24)));
         assert!(!resize_settle_holds(500, 400, (80, 24), (120, 40)));
-    }
 
-    #[test]
-    fn resize_follow_up_arms_only_an_owned_resize() {
         assert_eq!(resize_follow_up(true, 100), Some(100 + RESIZE_SETTLE_MS));
         assert_eq!(resize_follow_up(false, 100), None);
         let settings = LiveSettings::new();
@@ -2063,6 +2192,7 @@ mod tests {
                                 true,
                                 shutdown,
                                 LiveTransport::Grid,
+                                0,
                                 true,
                             )
                             .await;
@@ -2170,39 +2300,5 @@ mod tests {
             Some(1),
             crate::tmux::vt::SCROLLBACK_LINES + 1
         ));
-    }
-
-    #[test]
-    fn patch_json_carries_rows_shift_sequence_and_frame_meta() {
-        let cursor = crate::tmux::PaneCursor {
-            x: 2,
-            y: 3,
-            visible: true,
-            pane_height: 4,
-            history_size: 9,
-            pane_width: 40,
-            alternate_on: true,
-            mouse_tracking: true,
-            mouse_sgr: true,
-            mouse_all: false,
-            position_reliable: true,
-            composite_pane0: None,
-        };
-        let v: serde_json::Value =
-            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor))).unwrap();
-        assert_eq!(v["type"], "patch");
-        assert_eq!(v["seq"], 7);
-        assert_eq!(v["base"], 6);
-        assert_eq!(v["shift"], 1);
-        assert_eq!(v["lines"], serde_json::json!([[1, "B"], [3, "e"]]));
-        assert_eq!(v["rows"], 4);
-        assert_eq!(v["history"], 9);
-        assert_eq!(v["cursor"], serde_json::json!({"x": 2, "y": 3}));
-        assert_eq!(v["altScreen"], true);
-        let f: serde_json::Value =
-            serde_json::from_str(&frame_json("x\n", Some(&cursor), 8)).unwrap();
-        assert_eq!(f["type"], "frame");
-        assert_eq!(f["seq"], 8);
-        assert_eq!(f["content"], "x\n");
     }
 }

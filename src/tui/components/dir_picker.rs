@@ -8,7 +8,10 @@ use ratatui::widgets::*;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
+use super::hint_buttons::{Hint, HintButtons};
+use super::scroll::calculate_scroll;
 use super::text_input::set_prefixed_input_cursor_position;
+use crate::tui::dialogs::{contains, hover_select, row_index};
 use crate::tui::styles::Theme;
 
 pub enum DirPickerResult {
@@ -17,16 +20,34 @@ pub enum DirPickerResult {
     Selected(String),
 }
 
+const HINTS: [Hint; 4] = [
+    ("Enter", "open/select", KeyCode::Null),
+    ("\u{2190}", "back", KeyCode::Left),
+    ("?", "help", KeyCode::Char('?')),
+    ("Esc", "cancel", KeyCode::Esc),
+];
+
 pub struct DirPicker {
     active: bool,
     filter: Input,
     selected: usize,
+    /// The row the list scrolls to keep visible. Follows `selected` except
+    /// on hover, so the rows never shift under a still pointer.
+    scroll_cursor: usize,
     cwd: PathBuf,
     dirs: Vec<String>,
     /// True when read_dir failed (e.g. permission denied)
     read_error: bool,
     show_hidden: bool,
     show_help: bool,
+    /// Hit areas from the last render; the list rows cover only the rendered
+    /// items, starting at `scroll_offset`.
+    dialog_area: Rect,
+    rows_area: Rect,
+    scroll_offset: usize,
+    more_above_area: Rect,
+    more_below_area: Rect,
+    footer: HintButtons,
 }
 
 impl Default for DirPicker {
@@ -41,11 +62,18 @@ impl DirPicker {
             active: false,
             filter: Input::default(),
             selected: 0,
+            scroll_cursor: 0,
             cwd: PathBuf::new(),
             dirs: Vec::new(),
             read_error: false,
             show_hidden: false,
             show_help: false,
+            dialog_area: Rect::default(),
+            rows_area: Rect::default(),
+            scroll_offset: 0,
+            more_above_area: Rect::default(),
+            more_below_area: Rect::default(),
+            footer: HintButtons::default(),
         }
     }
 
@@ -69,6 +97,7 @@ impl DirPicker {
         self.cwd = path;
         self.filter = Input::default();
         self.selected = 0;
+        self.scroll_cursor = 0;
         self.show_help = false;
         self.refresh_dirs();
         self.active = true;
@@ -143,7 +172,85 @@ impl DirPicker {
         self.refresh_dirs();
     }
 
+    /// Act on the highlighted row: `./` selects the current directory and
+    /// closes, any other row navigates into it.
+    fn open_selected(&mut self) -> DirPickerResult {
+        let filtered = self.filtered_dirs();
+        if filtered.is_empty() {
+            return DirPickerResult::Continue;
+        }
+        let name = &filtered[self.selected.min(filtered.len() - 1)];
+        if name == "./" {
+            self.active = false;
+            DirPickerResult::Selected(self.cwd.to_string_lossy().to_string())
+        } else {
+            let path = self.resolve_path(name);
+            self.navigate_to(path);
+            DirPickerResult::Continue
+        }
+    }
+
+    fn go_up(&mut self) {
+        if let Some(parent) = self.cwd.parent() {
+            self.navigate_to(parent.to_path_buf());
+        }
+    }
+
+    /// Filtered-list index of the rendered row under `(col, row)`.
+    fn row_at(&self, col: u16, row: u16) -> Option<usize> {
+        let visible = self.rows_area.height as usize;
+        row_index(self.rows_area, col, row, visible).map(|i| self.scroll_offset + i)
+    }
+
+    /// A row acts like Enter on it and an overflow marker steps toward the
+    /// hidden rows; a click outside cancels.
+    pub fn handle_click(&mut self, col: u16, row: u16) -> DirPickerResult {
+        let result = self.click(col, row);
+        self.scroll_cursor = self.selected;
+        result
+    }
+
+    fn click(&mut self, col: u16, row: u16) -> DirPickerResult {
+        if self.show_help {
+            self.show_help = false;
+            return DirPickerResult::Continue;
+        }
+        if !contains(self.dialog_area, col, row) {
+            self.active = false;
+            return DirPickerResult::Cancelled;
+        }
+        if let Some(idx) = self.row_at(col, row) {
+            self.selected = idx;
+            return self.open_selected();
+        }
+        if contains(self.more_above_area, col, row) {
+            self.selected = self.scroll_offset.saturating_sub(1);
+        } else if contains(self.more_below_area, col, row) {
+            self.selected = self.scroll_offset + self.rows_area.height as usize;
+        } else if let Some(key) = self.footer.key_at(col, row) {
+            return self.apply_key(key);
+        }
+        DirPickerResult::Continue
+    }
+
+    /// Move the row highlight under the pointer and track the hovered hint.
+    /// Leaves the scroll alone. Returns whether anything changed.
+    pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
+        if self.show_help {
+            return false;
+        }
+        let hint_changed = self.footer.handle_hover(col, row);
+        let hovered = self.row_at(col, row);
+        hover_select(&mut self.selected, hovered) | hint_changed
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DirPickerResult {
+        let result = self.apply_key(key);
+        self.scroll_cursor = self.selected;
+        result
+    }
+
+    fn apply_key(&mut self, key: KeyEvent) -> DirPickerResult {
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
@@ -158,35 +265,16 @@ impl DirPicker {
             return DirPickerResult::Continue;
         }
 
-        let filtered = self.filtered_dirs();
-        let filtered_len = filtered.len();
+        let filtered_len = self.filtered_dirs().len();
 
         match key.code {
             KeyCode::Esc => {
                 self.active = false;
                 DirPickerResult::Cancelled
             }
-            KeyCode::Enter | KeyCode::Right => {
-                if filtered_len == 0 {
-                    return DirPickerResult::Continue;
-                }
-                let idx = self.selected.min(filtered_len - 1);
-                let name = &filtered[idx];
-                if name == "./" {
-                    // Select current directory and close picker
-                    self.active = false;
-                    DirPickerResult::Selected(self.cwd.to_string_lossy().to_string())
-                } else {
-                    // Navigate into directory (including ../)
-                    let path = self.resolve_path(name);
-                    self.navigate_to(path);
-                    DirPickerResult::Continue
-                }
-            }
+            KeyCode::Enter | KeyCode::Right => self.open_selected(),
             KeyCode::Left => {
-                if let Some(parent) = self.cwd.parent() {
-                    self.navigate_to(parent.to_path_buf());
-                }
+                self.go_up();
                 DirPickerResult::Continue
             }
             KeyCode::Up => {
@@ -203,9 +291,7 @@ impl DirPicker {
             }
             KeyCode::Backspace => {
                 if self.filter.value().is_empty() {
-                    if let Some(parent) = self.cwd.parent() {
-                        self.navigate_to(parent.to_path_buf());
-                    }
+                    self.go_up();
                 } else {
                     self.filter.handle_event(&crossterm::event::Event::Key(key));
                     self.selected = 0;
@@ -244,7 +330,7 @@ impl DirPicker {
         format!("{}{}", ellipsis, tail)
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let filtered = self.filtered_dirs();
         let max_visible: usize = 10;
         let list_height = filtered.len().min(max_visible) as u16;
@@ -253,6 +339,7 @@ impl DirPicker {
         let dialog_width: u16 = 60.min(area.width.saturating_sub(4));
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
+        self.dialog_area = dialog_area;
         frame.render_widget(Clear, dialog_area);
 
         // " Browse: <path> " with border chars leaves dialog_width - 2 for content,
@@ -292,7 +379,36 @@ impl DirPicker {
         set_prefixed_input_cursor_position(frame, chunks[0], "Filter: ", &self.filter);
 
         let visible_height = chunks[2].height as usize;
-        let scroll = super::scroll::calculate_scroll(filtered.len(), self.selected, visible_height);
+        let scroll = calculate_scroll(filtered.len(), self.scroll_cursor, visible_height);
+        let list = chunks[2];
+        let line_at = |offset: u16, height: u16| {
+            let y = list.y + offset;
+            Rect::new(
+                list.x,
+                y,
+                list.width,
+                height.min(list.bottom().saturating_sub(y)),
+            )
+        };
+        let above = u16::from(scroll.has_more_above);
+        let has_rows = !self.read_error && !filtered.is_empty();
+        let visible = if has_rows {
+            scroll.list_visible as u16
+        } else {
+            0
+        };
+        self.scroll_offset = scroll.scroll_offset;
+        self.rows_area = line_at(above, visible);
+        self.more_above_area = if has_rows && scroll.has_more_above {
+            line_at(0, 1)
+        } else {
+            Rect::default()
+        };
+        self.more_below_area = if has_rows && scroll.has_more_below {
+            line_at(above + visible, 1)
+        } else {
+            Rect::default()
+        };
 
         let mut lines: Vec<Line> = Vec::new();
         if self.read_error {
@@ -348,18 +464,8 @@ impl DirPicker {
         }
         frame.render_widget(Paragraph::new(lines), chunks[2]);
 
-        // Hint line
-        let hint_line = Line::from(vec![
-            Span::styled("Enter", Style::default().fg(theme.hint)),
-            Span::raw(" open/select  "),
-            Span::styled("\u{2190}", Style::default().fg(theme.hint)),
-            Span::raw(" back  "),
-            Span::styled("?", Style::default().fg(theme.hint)),
-            Span::raw(" help  "),
-            Span::styled("Esc", Style::default().fg(theme.hint)),
-            Span::raw(" cancel"),
-        ]);
-        frame.render_widget(Paragraph::new(hint_line), chunks[3]);
+        self.footer
+            .render(frame, chunks[3], theme, &HINTS, Alignment::Left);
 
         if self.show_help {
             self.render_help_overlay(frame, area, theme);
@@ -427,6 +533,7 @@ impl DirPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::dialogs::test_render::find;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -482,34 +589,29 @@ mod tests {
         assert_eq!(picker.selected, 0);
         assert_eq!(picker.dirs, vec!["alpha", "beta", "gamma"]);
         assert_eq!(picker.filtered_dirs()[..2], ["./", "../"]);
-    }
 
-    #[test]
-    fn activate_with_an_empty_path_still_lands_on_a_real_directory() {
+        // An empty path still lands on a real directory.
         let mut picker = DirPicker::new();
         picker.activate("");
         assert!(picker.is_active());
         assert!(picker.cwd.is_dir());
     }
 
+    /// Case-insensitive order, symlinked directories included, and hidden
+    /// directories only after an explicit Ctrl+H, which toggles both ways.
     #[test]
-    fn listing_sorts_case_insensitively() {
+    fn listing_sorts_follows_symlinks_and_toggles_hidden() {
         let (_tmp, _base, picker) = picker_over(&["Zebra", "apple", "Banana"]);
         assert_eq!(picker.dirs, vec!["apple", "Banana", "Zebra"]);
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn listing_includes_symlinked_directories() {
-        let (_tmp, base, mut picker) = picker_over(&["real"]);
-        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-        picker.refresh_dirs();
-        assert!(picker.dirs.contains(&"link".to_string()));
-    }
+        #[cfg(unix)]
+        {
+            let (_tmp, base, mut picker) = picker_over(&["real"]);
+            std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+            picker.refresh_dirs();
+            assert!(picker.dirs.contains(&"link".to_string()));
+        }
 
-    /// Hidden directories need an explicit Ctrl+H, which toggles both ways.
-    #[test]
-    fn ctrl_h_toggles_hidden_directories() {
         let (_tmp, _base, mut picker) = picker_over(&[".hidden", "visible"]);
         assert_eq!(picker.dirs, vec!["visible"]);
         let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
@@ -521,21 +623,19 @@ mod tests {
         assert_eq!(picker.dirs, vec!["visible"]);
     }
 
+    /// `Enter` and `Right` both act on the highlighted row: `./` selects the
+    /// current directory and closes, a subdirectory navigates into it and resets
+    /// the filter and selection, after which `./` selects the new directory.
+    /// `Esc` cancels.
     #[test]
-    fn esc_cancels_and_closes() {
+    fn accept_keys_select_the_dot_row_or_navigate_into_a_subdir() {
         let (_tmp, _base, mut picker) = fixture();
         assert!(matches!(
             press(&mut picker, &[KeyCode::Esc]),
             DirPickerResult::Cancelled
         ));
         assert!(!picker.is_active());
-    }
 
-    /// `Enter` and `Right` both act on the highlighted row: `./` selects the
-    /// current directory and closes, a subdirectory navigates into it and resets
-    /// the filter and selection.
-    #[test]
-    fn enter_and_right_select_the_dot_row_or_navigate_into_a_subdir() {
         for accept in [KeyCode::Enter, KeyCode::Right] {
             let (_tmp, base, mut picker) = fixture();
             let path = selected_path(press(&mut picker, &[accept]), "./");
@@ -550,6 +650,8 @@ mod tests {
             assert_eq!(picker.cwd, base.join("alpha"));
             assert_eq!(picker.filter.value(), "");
             assert_eq!(picker.selected, 0);
+            let path = selected_path(press(&mut picker, &[accept]), "./ in alpha");
+            assert_eq!(path, base.join("alpha").to_string_lossy());
         }
     }
 
@@ -572,19 +674,10 @@ mod tests {
         }
     }
 
-    /// After navigating in, `./` selects the directory just entered.
+    /// Up and Down clamp; keys with nothing to act on (Enter on an empty
+    /// match list, Tab) leave the picker as it was.
     #[test]
-    fn entering_a_subdir_then_accepting_dot_selects_it() {
-        let (_tmp, base, mut picker) = fixture();
-        press(&mut picker, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
-        assert_eq!(picker.cwd, base.join("alpha"));
-        let path = selected_path(press(&mut picker, &[KeyCode::Enter]), "./");
-        assert_eq!(path, base.join("alpha").to_string_lossy());
-        assert!(!picker.is_active());
-    }
-
-    #[test]
-    fn up_and_down_clamp_at_both_ends() {
+    fn selection_clamps_and_idle_keys_are_no_ops() {
         let (_tmp, _base, mut picker) = fixture();
         press(&mut picker, &[KeyCode::Up]);
         assert_eq!(picker.selected, 0);
@@ -593,65 +686,7 @@ mod tests {
         // Five rows: ./, ../, alpha, beta, gamma.
         press(&mut picker, &[KeyCode::Down; 10]);
         assert_eq!(picker.selected, 4);
-    }
 
-    /// Filtering matches directory names, drops the `./` and `../` rows unless
-    /// the filter itself looks like them, and resets the highlight.
-    #[test]
-    fn filter_narrows_the_list_and_resets_the_selection() {
-        let (_tmp, _base, mut picker) = fixture();
-        press(&mut picker, &[KeyCode::Down, KeyCode::Down]);
-        assert_eq!(picker.selected, 2);
-
-        typed(&mut picker, "a");
-        assert_eq!(picker.selected, 0);
-        assert_eq!(picker.filtered_dirs(), vec!["alpha", "beta", "gamma"]);
-
-        typed(&mut picker, "l");
-        assert_eq!(picker.filtered_dirs(), vec!["alpha"]);
-
-        // Backspace with a filter edits it rather than navigating up.
-        press(&mut picker, &[KeyCode::Backspace]);
-        assert_eq!(picker.filter.value(), "a");
-    }
-
-    #[test]
-    fn dot_filter_keeps_the_navigation_rows_only_while_it_matches_them() {
-        let (_tmp, _base, mut picker) = fixture();
-        typed(&mut picker, ".");
-        let filtered = picker.filtered_dirs();
-        assert!(filtered.contains(&"./".to_string()));
-        assert!(filtered.contains(&"../".to_string()));
-
-        typed(&mut picker, "/");
-        let filtered = picker.filtered_dirs();
-        assert!(!filtered.contains(&"./".to_string()));
-        assert!(!filtered.contains(&"../".to_string()));
-    }
-
-    /// The filter owns every printable key, so `j`/`k` type rather than move.
-    #[test]
-    fn printable_keys_type_into_the_filter() {
-        let (_tmp, _base, mut picker) = fixture();
-        typed(&mut picker, "jk");
-        assert_eq!(picker.filter.value(), "jk");
-        assert_eq!(picker.selected, 0);
-    }
-
-    #[test]
-    fn enter_on_a_single_filtered_match_navigates_into_it() {
-        let (_tmp, base, mut picker) = fixture();
-        typed(&mut picker, "al");
-        press(&mut picker, &[KeyCode::Enter]);
-        assert_eq!(picker.cwd, base.join("alpha"));
-        assert_eq!(picker.filter.value(), "");
-        assert_eq!(picker.selected, 0);
-        assert!(picker.is_active());
-    }
-
-    /// Keys with nothing to act on leave the picker exactly as it was.
-    #[test]
-    fn enter_on_an_empty_match_list_and_tab_are_no_ops() {
         let (_tmp, _base, mut picker) = fixture();
         typed(&mut picker, "zzz");
         assert!(picker.filtered_dirs().is_empty());
@@ -670,6 +705,54 @@ mod tests {
         assert_eq!(picker.selected, 0);
     }
 
+    /// Filtering owns every printable key (`j`/`k` type rather than move),
+    /// matches directory names, and resets the highlight; Enter on a single
+    /// match navigates into it.
+    #[test]
+    fn filter_narrows_the_list_and_resets_the_selection() {
+        let (_tmp, base, mut picker) = fixture();
+        press(&mut picker, &[KeyCode::Down, KeyCode::Down]);
+        assert_eq!(picker.selected, 2);
+
+        typed(&mut picker, "a");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.filtered_dirs(), vec!["alpha", "beta", "gamma"]);
+
+        typed(&mut picker, "l");
+        assert_eq!(picker.filtered_dirs(), vec!["alpha"]);
+
+        // Backspace with a filter edits it rather than navigating up.
+        press(&mut picker, &[KeyCode::Backspace]);
+        assert_eq!(picker.filter.value(), "a");
+
+        typed(&mut picker, "l");
+        press(&mut picker, &[KeyCode::Enter]);
+        assert_eq!(picker.cwd, base.join("alpha"));
+        assert_eq!(picker.filter.value(), "");
+        assert_eq!(picker.selected, 0);
+        assert!(picker.is_active());
+
+        let (_tmp, _base, mut picker) = fixture();
+        typed(&mut picker, "jk");
+        assert_eq!(picker.filter.value(), "jk");
+        assert_eq!(picker.selected, 0);
+    }
+
+    /// The `./` and `../` rows survive a filter only while it looks like them.
+    #[test]
+    fn dot_filter_keeps_the_navigation_rows_only_while_it_matches_them() {
+        let (_tmp, _base, mut picker) = fixture();
+        typed(&mut picker, ".");
+        let filtered = picker.filtered_dirs();
+        assert!(filtered.contains(&"./".to_string()));
+        assert!(filtered.contains(&"../".to_string()));
+
+        typed(&mut picker, "/");
+        let filtered = picker.filtered_dirs();
+        assert!(!filtered.contains(&"./".to_string()));
+        assert!(!filtered.contains(&"../".to_string()));
+    }
+
     #[test]
     fn root_has_no_parent_row_but_keeps_the_dot_row() {
         let mut picker = DirPicker::new();
@@ -686,6 +769,112 @@ mod tests {
         picker.refresh_dirs();
         assert!(picker.read_error);
         assert!(picker.dirs.is_empty());
+    }
+
+    fn draw(picker: &mut DirPicker) -> ratatui::buffer::Buffer {
+        crate::tui::dialogs::test_render::draw(80, 30, |f, theme| picker.render(f, f.area(), theme))
+    }
+
+    /// A click on a row does what Enter on it would, each hint segment does
+    /// what its key would, and a click outside the dialog cancels.
+    #[test]
+    fn clicks_mirror_the_keys_for_rows_and_hints() {
+        enum Want {
+            Selected,
+            Cwd(&'static str),
+            Cancelled,
+            Help,
+        }
+        let cases = [
+            // Prefixed so a `...`-truncated path in the title cannot match.
+            ("> ./", Want::Selected),
+            ("  ../", Want::Cwd("..")),
+            ("alpha/", Want::Cwd("alpha")),
+            // Inert: hover moves the selection, so a row click picks instead.
+            ("open/select", Want::Cwd("")),
+            ("back", Want::Cwd("..")),
+            ("help", Want::Help),
+            ("cancel", Want::Cancelled),
+            ("Filter:", Want::Cwd("")),
+        ];
+        for (target, want) in cases {
+            let (_tmp, base, mut picker) = fixture();
+            let (col, row) = find(&draw(&mut picker), target);
+            let result = picker.handle_click(col, row);
+            match want {
+                Want::Selected => {
+                    assert_eq!(selected_path(result, target), base.to_string_lossy());
+                    assert!(!picker.is_active(), "{target}");
+                }
+                Want::Cwd(rel) => {
+                    assert!(matches!(result, DirPickerResult::Continue), "{target}");
+                    let expected = match rel {
+                        ".." => base.parent().unwrap().to_path_buf(),
+                        _ => base.join(rel),
+                    };
+                    assert_eq!(picker.cwd, expected, "{target}");
+                }
+                Want::Cancelled => {
+                    assert!(matches!(result, DirPickerResult::Cancelled), "{target}");
+                    assert!(!picker.is_active(), "{target}");
+                }
+                Want::Help => {
+                    assert!(picker.show_help, "{target}");
+                    // Any click closes the overlay and nothing else.
+                    assert!(matches!(
+                        picker.handle_click(0, 0),
+                        DirPickerResult::Continue
+                    ));
+                    assert!(!picker.show_help && picker.is_active());
+                }
+            }
+        }
+
+        let (_tmp, _base, mut picker) = fixture();
+        draw(&mut picker);
+        assert!(matches!(
+            picker.handle_click(0, 0),
+            DirPickerResult::Cancelled
+        ));
+        assert!(!picker.is_active());
+    }
+
+    /// Hover moves the row highlight without scrolling and tints hints
+    /// without acting; each reports a change only when its target changes.
+    #[test]
+    fn hover_tracks_rows_without_scrolling() {
+        let (_tmp, _base, mut picker) = fixture();
+        let buffer = draw(&mut picker);
+        let (col, row) = find(&buffer, "beta/");
+        assert!(picker.handle_hover(col, row));
+        assert_eq!(picker.selected, 3);
+        assert!(!picker.handle_hover(col + 1, row));
+
+        // Scrolled past the top: hovering a row near the top highlights it
+        // but keeps the rows where they are.
+        let names: Vec<String> = (0..20).map(|i| format!("d{i:02}")).collect();
+        let (_tmp, _base, mut picker) =
+            picker_over(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        press(&mut picker, &[KeyCode::Down; 15]);
+        let buffer = draw(&mut picker);
+        let offset = picker.scroll_offset;
+        assert!(offset > 0);
+        let first = &picker.filtered_dirs()[offset];
+        let (col, row) = find(&buffer, &format!("{first}/"));
+        assert!(picker.handle_hover(col, row));
+        assert_eq!(picker.selected, offset);
+        draw(&mut picker);
+        assert_eq!(picker.scroll_offset, offset);
+
+        // The overflow markers step onto the hidden rows, scrolling to them.
+        let (col, row) = find(&buffer, "more below]");
+        picker.handle_click(col, row);
+        let below = picker.selected;
+        draw(&mut picker);
+        assert!(picker.scroll_offset + (picker.rows_area.height as usize) > below);
+        let (col, row) = find(&draw(&mut picker), "more above]");
+        picker.handle_click(col, row);
+        assert_eq!(picker.selected, picker.scroll_offset - 1);
     }
 
     /// Long paths are cut from the left, keeping the tail, and never split a

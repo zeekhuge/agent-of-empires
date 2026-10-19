@@ -1,22 +1,9 @@
-//! Identity extension launches and the Pi/Prime sidecars and transcripts they publish.
+//! Pi identity publication and transcript validation.
 
 use super::*;
 use crate::agents::SessionCaptureBackend;
-use crate::session::config::container_config::PRIME_AGENT_DIR_IN_CONTAINER;
 
 pub(super) const SESSION_SIDECAR_MAX_BYTES: usize = 4096;
-
-pub(super) fn read_sandbox_sidecar_file(
-    store: &Path,
-    instance_id: &str,
-    leaf: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    crate::session::validate_instance_id(instance_id).ok()?;
-    let root = crate::session::AnchoredDir::open(store).ok()?;
-    let relative = Path::new("aoe-session").join(instance_id).join(leaf);
-    root.read_regular(&relative, max_bytes).ok()?
-}
 
 /// `Unreadable` is a statement about our view of the store, never about the
 /// conversation; only `Absent` may justify dropping a resume.
@@ -39,6 +26,28 @@ fn host_transcript_state(host_path: &Path) -> PiTranscriptState {
             }
         }
         _ => PiTranscriptState::Unreadable,
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) struct FailNextPiPathWriteGuard {
+    previous_armed: bool,
+    previous_consumed: bool,
+}
+
+#[cfg(test)]
+impl FailNextPiPathWriteGuard {
+    pub(crate) fn was_consumed(&self) -> bool {
+        FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailNextPiPathWriteGuard {
+    fn drop(&mut self) {
+        FAIL_NEXT_PI_PATH_WRITE.with(|armed| armed.set(self.previous_armed));
+        FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(|consumed| consumed.set(self.previous_consumed));
     }
 }
 
@@ -86,20 +95,7 @@ impl Instance {
                     container_config::PI_SIDECAR_DIR_IN_CONTAINER.to_string(),
                 )
             }
-            SessionCaptureBackend::PrimeAgent => {
-                self.prime_agent_capture_plan_with(&config, bind_dir.clone())?;
-                container_config::install_prime_sandbox_extension_at(&bind_dir).ok()?;
-                (
-                    PRIME_AGENT_DIR_IN_CONTAINER,
-                    format!(
-                        " -e {}",
-                        shell_escape(&format!(
-                            "{PRIME_AGENT_DIR_IN_CONTAINER}/extensions/aoe-session-id.js"
-                        ))
-                    ),
-                    format!("{PRIME_AGENT_DIR_IN_CONTAINER}/aoe-session"),
-                )
-            }
+
             _ => return None,
         };
         if !config.uses_default_container_home()
@@ -144,7 +140,7 @@ impl Instance {
         if let Some(active) = &self.active_execution {
             return match &active.capture {
                 Some(CaptureContext::Pi { source, .. }) => Some(source.clone()),
-                Some(CaptureContext::Prime { sidecar, .. }) => sidecar.clone(),
+
                 _ => None,
             };
         }
@@ -253,7 +249,9 @@ impl Instance {
             &self.resolve_file_watch(),
         ) {
             SidWrite::Applied => self.apply_conversation_observation(&observation),
-            SidWrite::Skipped | SidWrite::PinnedForeign => self.reconcile_from_disk(),
+            SidWrite::Skipped | SidWrite::OwnershipConflict | SidWrite::PinnedForeign => {
+                self.reconcile_from_disk();
+            }
             SidWrite::Failed => {}
         }
     }
@@ -265,6 +263,41 @@ impl Instance {
                     .read_file(&self.id, "session_id", SESSION_SIDECAR_MAX_BYTES, None)
                     .is_some()
         })
+    }
+
+    /// Whether this conversation still owns the observation's Pi transcript path.
+    pub(crate) fn observation_is_current_pi_path(
+        &self,
+        observation: &crate::session::poller::SessionIdObservation,
+    ) -> bool {
+        let crate::session::poller::SessionIdGuard::InstanceSidecar {
+            transcript: Some(path),
+        } = &observation.guard
+        else {
+            return false;
+        };
+        pi_transcript_names(path, &observation.sid)
+            && self.agent_session_id.as_deref() == Some(observation.sid.as_str())
+            && self.active_execution.as_ref() == observation.execution.as_ref()
+            && self.agent_session_binding.as_ref().map_or(
+                observation.source().is_none(),
+                |binding| {
+                    binding.session_id == observation.sid
+                        && binding.execution.as_ref() == observation.source()
+                },
+            )
+            && !self.is_capture_excluded(&observation.sid, observation.source())
+            && match &self.resume_intent {
+                ResumeIntent::Fork { .. } | ResumeIntent::Cleared => false,
+                ResumeIntent::Use(pinned) => {
+                    pinned == &observation.sid
+                        && self
+                            .resume_binding
+                            .as_ref()
+                            .is_none_or(|target| target.execution.as_ref() == observation.source())
+                }
+                ResumeIntent::Default => true,
+            }
     }
 
     /// Persist the transcript path a poller observation carried. False only while the write keeps
@@ -318,32 +351,19 @@ impl Instance {
         match storage.update(|instances, _| {
             #[cfg(test)]
             anyhow::ensure!(
-                !FAIL_PI_PATH_WRITES.with(std::cell::Cell::get),
+                !FAIL_PI_PATH_WRITES.with(std::cell::Cell::get)
+                    && !FAIL_NEXT_PI_PATH_WRITE.with(|fail| {
+                        let armed = fail.replace(false);
+                        if armed {
+                            FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(|consumed| consumed.set(true));
+                        }
+                        armed
+                    }),
                 "injected transcript path write failure"
             );
-            let row = instances.iter_mut().find(|row| {
-                row.id == self.id
-                    && row.agent_session_id.as_deref() == Some(observation.sid.as_str())
-                    && row.active_execution.as_ref() == observation.execution.as_ref()
-                    && row.agent_session_binding.as_ref().map_or(
-                        observation.source.is_none(),
-                        |binding| {
-                            binding.session_id == observation.sid
-                                && binding.execution.as_ref() == observation.source.as_ref()
-                        },
-                    )
-                    && !row.is_capture_excluded(&observation.sid, observation.source.as_ref())
-                    && match &row.resume_intent {
-                        ResumeIntent::Fork { .. } | ResumeIntent::Cleared => false,
-                        ResumeIntent::Use(pinned) => {
-                            pinned == &observation.sid
-                                && row.resume_binding.as_ref().is_none_or(|target| {
-                                    target.execution.as_ref() == observation.source.as_ref()
-                                })
-                        }
-                        ResumeIntent::Default => true,
-                    }
-            });
+            let row = instances
+                .iter_mut()
+                .find(|row| row.id == self.id && row.observation_is_current_pi_path(observation));
             Ok(row
                 .map(|row| row.pi_session_path = Some(path.to_string()))
                 .is_some())
@@ -363,7 +383,7 @@ impl Instance {
     pub(super) fn clear_pane_identity_sidecar(&self) {
         // Prime's root_session survives failed launches and is replaced only by a root.
         let host_sidecar = match self.resolved_capture_backend() {
-            Some(SessionCaptureBackend::Claude | SessionCaptureBackend::HookSidecar) => true,
+            _ if self.capture_reads_hook_sidecar() => true,
             Some(SessionCaptureBackend::Pi) => match self.extension_sidecar_source() {
                 Some(source @ SessionSidecarSource::HostHooks(_)) => {
                     source.matches_host_hooks(&self.id)
@@ -385,6 +405,27 @@ impl Instance {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_pi_path_write_for_test() -> FailNextPiPathWriteGuard {
+        let previous_armed = FAIL_NEXT_PI_PATH_WRITE.with(std::cell::Cell::get);
+        let previous_consumed = FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(std::cell::Cell::get);
+        assert!(
+            !previous_armed && !previous_consumed,
+            "a previous Pi path write failure is still active"
+        );
+        FAIL_NEXT_PI_PATH_WRITE.with(|armed| armed.set(true));
+        FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(|consumed| consumed.set(false));
+        FailNextPiPathWriteGuard {
+            previous_armed,
+            previous_consumed,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_pi_path_write_consumed_for_test() -> bool {
+        FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(std::cell::Cell::get)
+    }
+
     /// A host Pi launch that can carry selectors may pin `--session-id`.
     pub(super) fn pi_session_id_pinnable(&self) -> bool {
         self.is_pi()
@@ -398,6 +439,10 @@ impl Instance {
 thread_local! {
     /// Fails this thread's transcript-path writes while set.
     pub(crate) static FAIL_PI_PATH_WRITES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_PI_PATH_WRITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_PI_PATH_WRITE_CONSUMED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -632,7 +677,20 @@ pi = "~/.pi-personal"
 
         let mut cmd = String::from("pi");
         declared
-            .apply_session_flags(&mut cmd, "test", crate::agents::get_agent("pi"), None)
+            .apply_session_flags(
+                &mut cmd,
+                "test",
+                crate::agents::get_agent("pi"),
+                None,
+                &super::execution::AgentLaunchContext::host(
+                    crate::agents::get_agent("pi"),
+                    declared
+                        .default_selector_agent()
+                        .and_then(|agent| declared.host_agent_command(agent, None))
+                        .as_ref(),
+                ),
+                &mut declared.conversation_state(),
+            )
             .unwrap();
         assert!(
             !cmd.contains(STALE_ID) && !cmd.contains("--session"),
@@ -781,7 +839,19 @@ pi = "~/.pi-personal"
 
         let mut cmd = "pi".to_string();
         let resumed = inst
-            .apply_session_flags(&mut cmd, "test", crate::agents::get_agent("pi"), None)
+            .apply_session_flags(
+                &mut cmd,
+                "test",
+                crate::agents::get_agent("pi"),
+                None,
+                &super::execution::AgentLaunchContext::host(
+                    crate::agents::get_agent("pi"),
+                    inst.default_selector_agent()
+                        .and_then(|agent| inst.host_agent_command(agent, None))
+                        .as_ref(),
+                ),
+                &mut inst.conversation_state(),
+            )
             .unwrap();
         assert_eq!(cmd, "pi", "no selector may be handed to a doomed resume");
         assert!(!resumed, "nothing was resumed");
@@ -794,7 +864,19 @@ pi = "~/.pi-personal"
         std::fs::write(&transcript, "{}\n").unwrap();
         let mut cmd = "pi".to_string();
         assert!(inst
-            .apply_session_flags(&mut cmd, "test", crate::agents::get_agent("pi"), None)
+            .apply_session_flags(
+                &mut cmd,
+                "test",
+                crate::agents::get_agent("pi"),
+                None,
+                &super::execution::AgentLaunchContext::host(
+                    inst.default_selector_agent(),
+                    inst.default_selector_agent()
+                        .and_then(|agent| inst.host_agent_command(agent, None))
+                        .as_ref()
+                ),
+                &mut inst.conversation_state()
+            )
             .unwrap());
         assert_eq!(cmd, format!("pi --session '{}'", transcript.display()));
     }

@@ -126,6 +126,7 @@ export function MobileMainPane({
                 rateLimitAutoResume={activeSession.rate_limit_auto_resume}
                 tool={activeSession.tool}
                 acpAgent={activeSession.acp_agent ?? null}
+                acpProvider={activeSession.acp_provider ?? null}
                 clearAliases={activeSession.clear_aliases}
                 archivedAt={activeSession.archived_at ?? null}
                 snoozedUntil={activeSession.snoozed_until ?? null}
@@ -138,10 +139,7 @@ export function MobileMainPane({
             </Suspense>
           ) : (
             // Clear the home indicator without changing the keyboard-open lift.
-            <div
-              className="flex-1 flex flex-col min-h-0 overflow-hidden"
-              style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
-            >
+            <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
@@ -156,10 +154,9 @@ export function MobileMainPane({
         {pairedMounted && (
           // Match the agent terminal’s home-indicator clearance.
           <div
-            className={layerClass(view === "paired")}
+            className={`home-indicator-clearance ${layerClass(view === "paired")}`}
             inert={view !== "paired"}
             data-testid="mobile-paired-layer"
-            style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
             <PairedShellPane session={activeSession} sessionId={activeSessionId} active={view === "paired"} />
           </div>
@@ -245,6 +242,7 @@ export function MobileMainPane({
       {sendDialogOpen && commentsEnabled && activeSessionId && (
         <SendCommentsDialog
           sessionId={activeSessionId}
+          delivery={activeSession?.view === "structured" ? "structured" : "terminal"}
           comments={diffComments.comments}
           isMultiRepo={commentsIsMultiRepo}
           sendEnabled={commentSendEnabled}
@@ -264,6 +262,7 @@ export function MobileMainPane({
             }
             onCloseSendDialog();
             onClearSelectedFile();
+            if (activeSession?.view !== "structured") onBackToAgent();
           }}
         />
       )}

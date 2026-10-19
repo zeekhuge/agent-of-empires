@@ -18,8 +18,9 @@ use std::path::Path;
 use tracing::{debug, info, warn};
 
 use crate::hooks::{
-    has_aoe_marker, install_codex_hooks_with_preserved_state, install_hooks, iter_hook_targets_in,
-    snapshot_codex_hooks_state, HookInstallTarget, HookTarget, HookTargetKind,
+    has_aoe_marker, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
+    install_hooks, iter_hook_targets_in, snapshot_codex_hooks_state, HookInstallTarget, HookTarget,
+    HookTargetKind,
 };
 
 pub fn run() -> Result<()> {
@@ -79,8 +80,12 @@ pub(crate) fn run_in(home: &Path, app_dir: &Path) -> Result<()> {
 /// from "AoE never installed event X."
 fn rewrite_one(target: &HookTarget) -> Result<()> {
     match target.kind {
-        HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
+        HookTargetKind::JsonSettings => {
             install_hooks(&target.path, &target.events, HookInstallTarget::Host)
+        }
+        HookTargetKind::CodexJson => {
+            install_codex_json_hooks(&target.path, &target.events, HookInstallTarget::Host)
+                .map(drop)
         }
         // Defensive: `iter_hook_targets_in` does not emit `CodexToml` for
         // any registered agent (codex declares `CodexJson`). The arm stays
@@ -203,6 +208,7 @@ mod tests {
                             canonical_set.push(hook_command_session_id(
                                 HookInstallTarget::Host,
                                 crate::agents::HookIdentityField::SessionId,
+                                crate::agents::get_agent("claude").map(|agent| agent.binary),
                             ));
                         }
                         if let Some(status) = event_def.status {
@@ -265,33 +271,6 @@ mod tests {
         // Byte-for-byte canonical check (issue #1845 acceptance #4); catches
         // wrong-status / wrong-shape regressions a substring would miss.
         assert_claude_canonical(&claude);
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn claude_no_marker_untouched() {
-        let _g = unset_agent_home_env();
-        let (_tmp, home, app_dir) = setup_dirs();
-        let claude = home.join(".claude/settings.json");
-        write_json(
-            &claude,
-            &serde_json::json!({
-                "hooks": {
-                    "PreToolUse": [
-                        {"hooks": [{"type": "command", "command": "echo only-user"}]}
-                    ]
-                }
-            }),
-        );
-        let before = fs::read(&claude).unwrap();
-
-        run_in(&home, &app_dir).unwrap();
-
-        assert_eq!(
-            fs::read(&claude).unwrap(),
-            before,
-            "files without an AoE marker must be byte-untouched"
-        );
     }
 
     #[test]
@@ -463,20 +442,24 @@ mod tests {
 
         run_in(&home, &app_dir).unwrap();
 
-        let yaml = fs::read_to_string(&cfg).unwrap();
+        let yaml: Value = serde_saphyr::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(
-            yaml.contains("case \"$AOE_INSTANCE_ID\""),
+            yaml["hooks"]["pre_tool_call"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("case \"$AOE_INSTANCE_ID\""),
             "Hermes YAML must be rewritten to hardened form"
         );
         let allow = home.join(".hermes/shell-hooks-allowlist.json");
         assert!(allow.exists(), "allowlist must be created alongside config");
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&allow).unwrap()).unwrap();
         let approvals = parsed["approvals"].as_array().unwrap();
+        // `pre_llm_call` also approves the foreground identity publisher.
         for approval in approvals {
             let cmd = approval["command"].as_str().unwrap();
             assert!(
-                cmd.contains("case \"$AOE_INSTANCE_ID\""),
-                "allowlist must key on the new hardened command"
+                cmd.contains("case \"$AOE_INSTANCE_ID\"") || cmd.contains("__extract-session-id"),
+                "allowlist must key on the new hardened command; got: {cmd}"
             );
         }
     }
@@ -589,46 +572,44 @@ mod tests {
         );
     }
 
+    /// Files the gate must leave alone: no AoE marker, unparseable, or absent
+    /// (never created). A hermes allowlist is never written beside a bad config.
     #[test]
     #[serial_test::serial(shell_env)]
-    fn missing_files_noop() {
-        let _g = unset_agent_home_env();
-        let (_tmp, home, app_dir) = setup_dirs();
-
-        run_in(&home, &app_dir).unwrap();
-
-        assert!(
-            !home.join(".claude/settings.json").exists(),
-            "no AoE config existed; migration must NOT create new files"
-        );
-        assert!(!home.join(".codex/config.toml").exists());
-        assert!(!home.join(".hermes/config.yaml").exists());
-        assert!(!home.join(".settl/config.toml").exists());
-    }
-
-    /// A file the gate cannot parse stays byte-identical, and nothing is
-    /// written beside it.
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn unparseable_gate_files_stay_byte_identical() {
+    fn gate_leaves_unmarked_unparseable_and_missing_files_alone() {
+        let user_only = serde_json::to_string(&serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    {"hooks": [{"type": "command", "command": "echo only-user"}]}
+                ]
+            }
+        }))
+        .unwrap();
         for (rel, body, sibling) in [
-            (".claude/settings.json", "{not json", None),
-            (".settl/config.toml", "[[hooks\n# unclosed", None),
+            (".claude/settings.json", Some(user_only.as_str()), None),
+            (".claude/settings.json", Some("{not json"), None),
+            (".settl/config.toml", Some("[[hooks\n# unclosed"), None),
             (
                 ".hermes/config.yaml",
-                "hooks:\n  pre_tool_call:\n    - command: 'unterminated\n",
+                Some("hooks:\n  pre_tool_call:\n    - command: 'unterminated\n"),
                 Some(".hermes/shell-hooks-allowlist.json"),
             ),
+            (".claude/settings.json", None, None),
+            (".codex/config.toml", None, None),
+            (".hermes/config.yaml", None, None),
+            (".settl/config.toml", None, None),
         ] {
             let _g = unset_agent_home_env();
             let (_tmp, home, app_dir) = setup_dirs();
             let path = home.join(rel);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, body).unwrap();
+            if let Some(body) = body {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, body).unwrap();
+            }
 
             run_in(&home, &app_dir).unwrap();
 
-            assert_eq!(fs::read_to_string(&path).unwrap(), body, "{rel}");
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), body, "{rel}");
             if let Some(sibling) = sibling {
                 assert!(
                     !home.join(sibling).exists(),
@@ -688,17 +669,67 @@ mod tests {
             let parsed: Value =
                 serde_json::from_str(&fs::read_to_string(override_dir.join(file)).unwrap())
                     .unwrap();
-            let cmd = parsed["hooks"][event][0]["hooks"][0]["command"]
-                .as_str()
-                .expect("AoE command must be present at the override path");
+            // An event can carry more than one AoE command: Codex's
+            // `SessionStart` publishes its native id alongside the status
+            // writer. Search the group rather than pinning index 0, so the
+            // assertion tracks "the legacy string was rewritten" rather than
+            // how many commands the event happens to install.
+            let commands: Vec<&str> = parsed["hooks"][event][0]["hooks"]
+                .as_array()
+                .expect("AoE commands must be present at the override path")
+                .iter()
+                .filter_map(|entry| entry["command"].as_str())
+                .collect();
             assert!(
-                cmd.contains("case \"$AOE_INSTANCE_ID\""),
-                "{var} override must be reached and rewritten; got: {cmd}"
+                !commands.contains(&LEGACY_STATUS_CMD),
+                "{var} override must not keep the legacy status writer; got: {commands:?}"
+            );
+            assert!(
+                commands.iter().any(|cmd| {
+                    cmd.contains("case \"$AOE_INSTANCE_ID\"") && cmd.contains("/status")
+                }),
+                "{var} override must carry the hardened status writer; got: {commands:?}"
+            );
+            // Only Codex's `SessionStart` also publishes the pane's native id.
+            assert_eq!(
+                commands
+                    .iter()
+                    .any(|cmd| cmd.contains("__extract-session-id")),
+                var == "CODEX_HOME",
+                "{var} identity publisher; got: {commands:?}"
             );
             assert!(
                 !home.join(default).exists(),
                 "{default} must not be magicked into existence"
             );
         }
+    }
+
+    /// `[features].hooks = false` means the migration strips AoE entries
+    /// instead of rewriting them, and keeps the user's own hooks.
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn codex_opt_out_strips_aoe_entries() {
+        let _g = unset_agent_home_env();
+        let (_tmp, home, app_dir) = setup_dirs();
+        let codex = home.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("config.toml"), "[features]\nhooks = false\n").unwrap();
+        write_json(
+            &codex.join("hooks.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [
+                {"hooks": [{"type": "command", "command": LEGACY_STATUS_CMD}]},
+                {"hooks": [{"type": "command", "command": "echo user-only"}]},
+            ]}}),
+        );
+
+        run_in(&home, &app_dir).unwrap();
+
+        let text = fs::read_to_string(codex.join("hooks.json")).unwrap();
+        assert!(
+            !text.contains("aoe-hooks"),
+            "AoE entries left behind: {text}"
+        );
+        assert!(text.contains("echo user-only"), "user hook lost: {text}");
     }
 }

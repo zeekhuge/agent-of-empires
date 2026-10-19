@@ -23,11 +23,13 @@ pub struct DeleteSessionBody {
 /// Flip a session out of `Status::Deleting` into `Status::Error` so a
 /// bookkeeping failure after teardown does not strand it greyed-out and
 /// unclickable, the state this detached-task delete exists to prevent.
-async fn mark_delete_error(state: &AppState, id: &str, message: String) {
+pub(super) async fn mark_delete_error(state: &AppState, id: &str, message: String) {
     let mut instances = state.instances.write().await;
     if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+        let old_status = inst.status;
         inst.status = Status::Error;
         inst.last_error = Some(message);
+        publish_status_change(&state.status_tx, inst, old_status);
     }
 }
 
@@ -348,7 +350,8 @@ pub(crate) async fn reconcile_trashed_worktrees(state: &Arc<AppState>) {
 }
 
 /// Auto-purge trashed sessions past their retention window
-/// (`trashed_at + session.trash_retention_days`), on daemon startup and hourly.
+/// (`trashed_at + session.trash_retention_minutes`), on daemon startup and
+/// every [`trash_sweep_interval`].
 /// Routed through [`purge_session_artifacts`] so it matches `DELETE` exactly.
 /// Each candidate is per-instance locked and re-validated under the lock, so a
 /// concurrent restore wins the race and is never purged (#2489).
@@ -375,7 +378,7 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
             .or_insert_with(|| {
                 crate::session::config::profile_config::resolve_config_or_warn(&profile)
                     .session
-                    .trash_retention_days
+                    .trash_retention_minutes
             });
         if retention == 0 {
             continue;
@@ -433,6 +436,28 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
     }
 }
 
+/// Next retention sweep delay, from the global window and every profile's, so
+/// a session trashed into any profile is honored within its slack. Merges
+/// without [`resolve_config`](crate::session::config::profile_config::resolve_config),
+/// which reinstalls and re-warns about status rules on every call.
+pub(crate) fn trash_sweep_interval() -> std::time::Duration {
+    use crate::session::config::profile_config::{load_profile_config, merge_configs};
+    let Ok(global) = crate::session::config::Config::load() else {
+        return crate::session::trash::sweep_interval([]);
+    };
+    let profiles = crate::session::list_profiles().unwrap_or_default();
+    let windows = profiles.iter().filter_map(|profile| {
+        load_profile_config(profile).ok().map(|pc| {
+            merge_configs(global.clone(), &pc)
+                .session
+                .trash_retention_minutes
+        })
+    });
+    crate::session::trash::sweep_interval(
+        std::iter::once(global.session.trash_retention_minutes).chain(windows),
+    )
+}
+
 pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -487,7 +512,9 @@ pub async fn delete_session(
         {
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                let old_status = inst.status;
                 inst.status = Status::Deleting;
+                publish_status_change(&state.status_tx, inst, old_status);
             }
         }
 
@@ -723,7 +750,9 @@ pub(super) async fn purge_workspace_artifacts(
         {
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                let old_status = inst.status;
                 inst.status = Status::Deleting;
+                publish_status_change(&state.status_tx, inst, old_status);
             }
         }
 

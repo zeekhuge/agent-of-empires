@@ -24,6 +24,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // Static segment; registered before /api/sessions/{id} so the
         // literal "search" never resolves as a session id. See #2515.
         .route("/api/sessions/search", get(api::search_sessions))
+        .route(
+            "/api/sessions/create-progress/{key}",
+            get(api::create_session_progress),
+        )
         .route("/api/recent-projects", get(api::get_recent_projects))
         .route(
             "/api/workspace-ordering",
@@ -63,7 +67,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::session_diff_files),
         )
         .route("/api/sessions/{id}/diff/file", get(api::session_diff_file))
+        .route(
+            "/api/sessions/{id}/diff/file/raw",
+            get(api::session_diff_file_raw),
+        )
         .route("/api/sessions/{id}/file", get(api::session_file))
+        .route("/api/sessions/{id}/file/raw", get(api::session_file_raw))
         .route(
             "/api/sessions/{id}/artifacts/{*path}",
             get(api::serve_session_artifact),
@@ -168,6 +177,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // Plugin management.
         .route("/api/plugins", get(api::list_plugins))
         .route("/api/plugins/{id}/icon", get(api::serve_plugin_icon))
+        .route(
+            "/api/plugins/{id}/pages/{page_id}",
+            get(api::serve_plugin_page),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/ticket",
+            post(api::mint_plugin_page_ticket),
+        )
         .route("/api/plugins/commands", get(api::plugin_commands))
         .route(
             "/api/plugins/commands/{fqid}/invoke",
@@ -183,6 +200,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_plugin_worker),
         )
         .route("/api/plugins/{id}/action", post(api::invoke_plugin_action))
+        .route("/api/plugins/{id}/sessions", get(api::plugin_sessions))
         .route(
             "/api/plugins/{id}/settings/options/resolve",
             post(api::resolve_options),
@@ -299,6 +317,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::switch_acp_agent),
         )
         .route(
+            "/api/sessions/{id}/acp/switch-provider",
+            post(api::switch_acp_provider),
+        )
+        .route(
             "/api/sessions/{id}/acp/prompt",
             // Prompt bodies carry inline base64 attachments, which blow past the global 1
             // MiB cap.
@@ -354,7 +376,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
-        .route("/api/claude-sessions", get(api::list_claude_sessions));
+        .route(
+            "/api/importable-sessions",
+            get(api::list_importable_sessions),
+        );
 
     // Dashboard bundle (Vite build output) plus the SPA fallback.
     #[cfg(feature = "web")]

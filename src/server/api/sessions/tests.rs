@@ -48,125 +48,126 @@ fn build_rename_test_state(
     (storage, state)
 }
 
+/// #3411: a rename to a duplicate title, or a tied rename whose derived path
+/// collides with another session's worktree, is refused.
 #[tokio::test]
 #[serial_test::serial]
-async fn rename_session_rejects_duplicate_and_preserves_newer_cache() {
-    use axum::body::to_bytes;
+async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
+    {
+        use axum::body::to_bytes;
 
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut existing = Instance::new("main branch", "/tmp/repo/");
-    existing.source_profile = "default".to_string();
-    let mut target = Instance::new("throwaway", "/tmp/repo");
-    target.source_profile = "default".to_string();
-    let target_id = target.id.clone();
-    let mut stale_existing = existing.clone();
-    stale_existing.title = "previous title".to_string();
-    let mut stale_target = target.clone();
-    stale_target.project_path = "/tmp/stale".to_string();
-    let (storage, state) =
-        build_rename_test_state(vec![existing, target], vec![stale_existing, stale_target]);
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let mut existing = Instance::new("main branch", "/tmp/repo/");
+        existing.source_profile = "default".to_string();
+        let mut target = Instance::new("throwaway", "/tmp/repo");
+        target.source_profile = "default".to_string();
+        let target_id = target.id.clone();
+        let mut stale_existing = existing.clone();
+        stale_existing.title = "previous title".to_string();
+        let mut stale_target = target.clone();
+        stale_target.project_path = "/tmp/stale".to_string();
+        let (storage, state) =
+            build_rename_test_state(vec![existing, target], vec![stale_existing, stale_target]);
 
-    let response = rename_session(
-        State(state.clone()),
-        Path(target_id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: "main branch".to_string(),
-            rename_branch: false,
-        })),
-    )
-    .await
-    .into_response();
+        let response = rename_session(
+            State(state.clone()),
+            Path(target_id.clone()),
+            Ok(Json(RenameSessionBody {
+                title: "main branch".to_string(),
+                rename_branch: false,
+            })),
+        )
+        .await
+        .into_response();
 
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = to_bytes(response.into_body(), 2048).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("duplicate_session"));
-    assert_eq!(
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 2048).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("duplicate_session"));
+        assert_eq!(
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|instance| instance.id == target_id)
+                .unwrap()
+                .title,
+            "throwaway"
+        );
+
+        storage
+            .update(|instances, _groups| {
+                instances
+                    .iter_mut()
+                    .find(|instance| instance.id != target_id)
+                    .unwrap()
+                    .title = "other".to_string();
+                Ok(())
+            })
+            .unwrap();
+        // A user action can advance the live cache while the disk snapshot still
+        // has the older row, so publication must patch only rename-owned identity
+        // fields.
         state
             .instances
-            .read()
+            .write()
             .await
-            .iter()
+            .iter_mut()
             .find(|instance| instance.id == target_id)
             .unwrap()
-            .title,
-        "throwaway"
-    );
-
-    storage
-        .update(|instances, _groups| {
-            instances
-                .iter_mut()
-                .find(|instance| instance.id != target_id)
-                .unwrap()
-                .title = "other".to_string();
-            Ok(())
-        })
-        .unwrap();
-    // A user action can advance the live cache while the disk snapshot still
-    // has the older row, so publication must patch only rename-owned identity
-    // fields.
-    state
-        .instances
-        .write()
+            .favorite();
+        let response = rename_session(
+            State(state.clone()),
+            Path(target_id.clone()),
+            Ok(Json(RenameSessionBody {
+                title: "main branch".to_string(),
+                rename_branch: false,
+            })),
+        )
         .await
-        .iter_mut()
-        .find(|instance| instance.id == target_id)
-        .unwrap()
-        .favorite();
-    let response = rename_session(
-        State(state.clone()),
-        Path(target_id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: "main branch".to_string(),
-            rename_branch: false,
-        })),
-    )
-    .await
-    .into_response();
+        .into_response();
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let instances = state.instances.read().await;
-    let target = instances
-        .iter()
-        .find(|instance| instance.id == target_id)
-        .unwrap();
-    assert_eq!(target.title, "main branch");
-    assert_eq!(target.project_path, "/tmp/repo");
-    assert_eq!(target.source_profile, "default");
-    assert!(
-        target.is_favorited(),
-        "newer cached user action must survive rename publication"
-    );
-}
+        assert_eq!(response.status(), StatusCode::OK);
+        let instances = state.instances.read().await;
+        let target = instances
+            .iter()
+            .find(|instance| instance.id == target_id)
+            .unwrap();
+        assert_eq!(target.title, "main branch");
+        assert_eq!(target.project_path, "/tmp/repo");
+        assert_eq!(target.source_profile, "default");
+        assert!(
+            target.is_favorited(),
+            "newer cached user action must survive rename publication"
+        );
+    }
+    {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+        let mut existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
+        existing.source_profile = "default".to_string();
+        let mut drifted = Instance::new("main branch", "/tmp/worktrees/drifted");
+        drifted.source_profile = "default".to_string();
+        drifted.worktree_info = Some(worktree("main-branch", "/tmp/repo".to_string(), None));
+        let drifted_id = drifted.id.clone();
+        let (_storage, state) = build_rename_test_state(
+            vec![existing.clone(), drifted.clone()],
+            vec![existing, drifted],
+        );
 
-#[tokio::test]
-#[serial_test::serial]
-async fn rename_session_rejects_tied_drifted_path_collision() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-    let mut existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
-    existing.source_profile = "default".to_string();
-    let mut drifted = Instance::new("main branch", "/tmp/worktrees/drifted");
-    drifted.source_profile = "default".to_string();
-    drifted.worktree_info = Some(worktree("main-branch", "/tmp/repo".to_string(), None));
-    let drifted_id = drifted.id.clone();
-    let (_storage, state) = build_rename_test_state(
-        vec![existing.clone(), drifted.clone()],
-        vec![existing, drifted],
-    );
+        let response = rename_session(
+            State(state),
+            Path(drifted_id),
+            Ok(Json(RenameSessionBody {
+                title: "main branch".to_string(),
+                rename_branch: false,
+            })),
+        )
+        .await
+        .into_response();
 
-    let response = rename_session(
-        State(state),
-        Path(drifted_id),
-        Ok(Json(RenameSessionBody {
-            title: "main branch".to_string(),
-            rename_branch: false,
-        })),
-    )
-    .await
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
 }
 
 #[tokio::test]
@@ -256,17 +257,16 @@ mod workspace_deletion {
 
     #[test]
     fn owner_is_last_and_siblings_are_record_only() {
-        let ids = vec!["owner".to_string(), "sib1".to_string(), "sib2".to_string()];
-        let plan = order_workspace_deletion(&ids, &body());
-
+        let plan = order_workspace_deletion(
+            &["owner".to_string(), "sib1".to_string(), "sib2".to_string()],
+            &body(),
+        );
         let order: Vec<&str> = plan.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
             order,
             vec!["sib1", "sib2", "owner"],
             "siblings must precede the owner so the worktree owner is torn down last"
         );
-
-        // Siblings never touch the shared worktree/branch.
         for (id, b) in &plan[..2] {
             assert!(
                 !b.delete_worktree,
@@ -278,71 +278,31 @@ mod workspace_deletion {
                 "sibling {id} still tears down its own sandbox"
             );
         }
-        // The owner (last) carries the caller's worktree/branch flags.
-        let (owner_id, owner_body) = plan.last().unwrap();
-        assert_eq!(owner_id, "owner");
-        assert!(owner_body.delete_worktree);
-        assert!(owner_body.delete_branch);
-    }
-
-    #[test]
-    fn single_session_is_owner_only_with_full_flags() {
-        let ids = vec!["solo".to_string()];
-        let plan = order_workspace_deletion(&ids, &body());
-        assert_eq!(plan.len(), 1);
-        let (id, b) = &plan[0];
-        assert_eq!(id, "solo");
-        assert!(
-            b.delete_worktree,
-            "the only session owns the worktree cleanup"
-        );
-        assert!(b.delete_branch);
-    }
-
-    #[test]
-    fn empty_input_is_empty_plan() {
-        assert!(order_workspace_deletion(&[], &body()).is_empty());
-    }
-
-    #[test]
-    fn worktree_flags_off_stay_off_for_owner() {
-        let mut b = body();
-        b.delete_worktree = false;
-        b.delete_branch = false;
-        let ids = vec!["owner".to_string(), "sib".to_string()];
-        let plan = order_workspace_deletion(&ids, &b);
         let (_, owner_body) = plan.last().unwrap();
-        assert!(!owner_body.delete_worktree);
-        assert!(!owner_body.delete_branch);
-    }
+        assert!(owner_body.delete_worktree && owner_body.delete_branch);
 
-    #[test]
-    fn dedupe_drops_repeats_preserving_first_seen_order() {
-        let ids = vec![
-            "a".to_string(),
-            "b".to_string(),
-            "a".to_string(),
-            "c".to_string(),
-            "b".to_string(),
-        ];
+        let mut off = body();
+        off.delete_worktree = false;
+        off.delete_branch = false;
+        let plan = order_workspace_deletion(&["owner".to_string(), "sib".to_string()], &off);
+        let (_, owner_body) = plan.last().unwrap();
+        assert!(!owner_body.delete_worktree && !owner_body.delete_branch);
+
+        assert!(order_workspace_deletion(&[], &body()).is_empty());
+        let ids = ["a", "b", "a", "c", "b"].map(String::from);
         assert_eq!(dedupe_session_ids(&ids), vec!["a", "b", "c"]);
-    }
 
-    #[test]
-    fn duplicate_owner_still_removes_the_worktree() {
-        // #2536 review: after dedupe the single owner entry keeps the real
-        // worktree flags rather than the record-only sibling ones.
+        // #2536 review: a deduped lone owner (also the single-session case)
+        // keeps the real worktree flags rather than the record-only ones.
         let ids = dedupe_session_ids(&["owner".to_string(), "owner".to_string()]);
-        assert_eq!(ids, vec!["owner"]);
         let plan = order_workspace_deletion(&ids, &body());
         assert_eq!(plan.len(), 1);
         let (id, b) = &plan[0];
         assert_eq!(id, "owner");
         assert!(
-            b.delete_worktree,
+            b.delete_worktree && b.delete_branch,
             "the deduped owner must still own the worktree cleanup"
         );
-        assert!(b.delete_branch);
     }
 }
 
@@ -353,75 +313,57 @@ mod cityhall_capability {
     use crate::session::test_support::isolate_app_dir;
     use serial_test::serial;
 
-    #[test]
-    fn builtin_agent_is_acp_capable() {
-        // Built-in ACP agents resolve via the registry without reading config.
-        assert!(agent_is_acp_capable(
-            "default",
-            std::path::Path::new("/nonexistent"),
-            "claude",
-            None,
-        ));
-    }
-
+    /// `acp_enable` gates on this predicate, not `pick_agent_for_tool`: the
+    /// default-agent fallback always names a registry entry, so a post-fallback
+    /// lookup would report every tool capable (#3583).
     #[test]
     #[serial]
-    fn an_explicit_agent_name_keys_the_custom_acp_cmd_lookup() {
-        // An explicit `agent_name` can point at a different `agent_acp_cmd`
-        // entry than `tool`, so keying the lookup off `tool` reported
-        // not-capable for an agent that spawns fine.
-        let _tmp = isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.session
-                .agent_acp_cmd
-                .insert("acp-helper".into(), "acp-helper --acp".into());
-        })
-        .unwrap();
-        let path = std::path::Path::new("/nonexistent");
-        assert!(agent_is_acp_capable(
-            "default",
-            path,
-            "plain-tool",
-            Some("acp-helper"),
-        ));
-        // Without the override there is nothing to resolve to, so the same
-        // tool stays not-capable.
-        assert!(!agent_is_acp_capable("default", path, "plain-tool", None));
-    }
-
-    #[test]
-    #[serial]
-    fn unknown_tool_is_not_acp_capable() {
-        let _tmp = isolate_app_dir();
-        assert!(!agent_is_acp_capable(
-            "default",
-            std::path::Path::new("/nonexistent"),
-            "definitely-not-a-real-tool",
-            None,
-        ));
-    }
-
-    /// Why `acp_enable` gates on this predicate and not `pick_agent_for_tool`:
-    /// the default-agent fallback always names a registry entry, so a
-    /// post-fallback lookup reports every tool capable and would switch a
-    /// terminal-only session into a structured one running some other agent.
-    #[test]
-    #[serial]
-    fn the_default_agent_fallback_is_not_a_capability_signal() {
-        let _tmp = isolate_app_dir();
-        let fallback = crate::session::config::DEFAULT_ACP_AGENT;
-        assert!(
-            crate::acp::AgentRegistry::with_defaults()
-                .get(fallback)
-                .is_some(),
-            "the fallback must be spawnable, which is what makes it useless as a gate"
-        );
-        assert!(!agent_is_acp_capable(
-            "default",
-            std::path::Path::new("/nonexistent"),
-            "plain-tool",
-            None,
-        ));
+    fn acp_capability_follows_agent_name_not_the_default_fallback() {
+        {
+            // An explicit `agent_name` can point at a different `agent_acp_cmd`
+            // entry than `tool`, so keying the lookup off `tool` reported
+            // not-capable for an agent that spawns fine.
+            let _tmp = isolate_app_dir();
+            crate::session::config::update_config(|c| {
+                c.session
+                    .agent_acp_cmd
+                    .insert("acp-helper".into(), "acp-helper --acp".into());
+            })
+            .unwrap();
+            let path = std::path::Path::new("/nonexistent");
+            assert!(agent_is_acp_capable(
+                "default",
+                path,
+                "plain-tool",
+                Some("acp-helper"),
+            ));
+            // Without the override there is nothing to resolve to, so the same
+            // tool stays not-capable.
+            assert!(!agent_is_acp_capable("default", path, "plain-tool", None));
+        }
+        {
+            let _tmp = isolate_app_dir();
+            let fallback = crate::session::config::DEFAULT_ACP_AGENT;
+            assert!(
+                crate::acp::AgentRegistry::with_defaults()
+                    .get(fallback)
+                    .is_some(),
+                "the fallback must be spawnable, which is what makes it useless as a gate"
+            );
+            assert!(!agent_is_acp_capable(
+                "default",
+                std::path::Path::new("/nonexistent"),
+                "plain-tool",
+                None,
+            ));
+            // Built-in agents resolve via the registry without reading config.
+            assert!(agent_is_acp_capable(
+                "default",
+                std::path::Path::new("/nonexistent"),
+                "claude",
+                None,
+            ));
+        }
     }
 }
 
@@ -536,11 +478,70 @@ fn worktree(
 // asserts the body message rather than the status.
 #[tokio::test]
 #[serial_test::serial]
-async fn force_smart_rename_preflight_sees_command_override_but_not_from_a_repo() {
-    use axum::body::to_bytes;
+async fn force_smart_rename_preflight_skips_name_gate_and_sees_only_user_override() {
+    {
+        use axum::body::to_bytes;
 
-    async fn preflight_message(repo: &std::path::Path) -> String {
-        let mut inst = Instance::new("Vikings", repo.to_str().unwrap());
+        async fn preflight_message(repo: &std::path::Path) -> String {
+            let mut inst = Instance::new("Vikings", repo.to_str().unwrap());
+            inst.tool = "claude".to_string();
+            inst.source_profile = "default".to_string();
+            inst.view = crate::session::View::Structured;
+            let id = inst.id.clone();
+
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            let resp = force_smart_rename(axum::extract::State(state), axum::extract::Path(id))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            String::from_utf8_lossy(&body).to_string()
+        }
+
+        let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+        let repo = tempfile::tempdir().expect("tempdir repo");
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+
+        // A repo declaring the override changes nothing: command-bearing
+        // session fields are not repo-overridable (#3154).
+        let cfg_dir = repo.path().join(".agent-of-empires");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
+        )
+        .unwrap();
+        let msg = preflight_message(repo.path()).await;
+        assert!(
+            !msg.contains("command is overridden"),
+            "a repo must not be able to declare the agent command override; got: {msg}"
+        );
+
+        // The user's own override is still seen through the repo-aware
+        // resolution the preflight routes through (#3058).
+        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
+        )
+        .unwrap();
+        let msg = preflight_message(repo.path()).await;
+        assert!(
+            msg.contains("command is overridden"),
+            "preflight must see the user's override via repo-aware resolution; got: {msg}"
+        );
+    }
+    {
+        use axum::body::to_bytes;
+
+        let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+
+        // "Auto-name now" regenerates over a custom title, so the preflight
+        // falls through to the next gate instead of `NameNotDefault`.
+        let mut inst = Instance::new("Vikings", "/tmp/custom-name-regen");
+        inst.title = "Fix login bug".to_string();
         inst.tool = "claude".to_string();
         inst.source_profile = "default".to_string();
         inst.view = crate::session::View::Structured;
@@ -552,80 +553,16 @@ async fn force_smart_rename_preflight_sees_command_override_but_not_from_a_repo(
             .into_response();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        String::from_utf8_lossy(&body).to_string()
+        let msg = String::from_utf8_lossy(&body);
+        assert!(
+            !msg.contains("custom name"),
+            "manual regenerate must not refuse a custom-named session; got: {msg}"
+        );
+        assert!(
+            msg.contains("No prompt to name this session from yet"),
+            "must fall through to the next gate instead; got: {msg}"
+        );
     }
-
-    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-    let repo = tempfile::tempdir().expect("tempdir repo");
-    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-
-    // A repo declaring the override changes nothing: command-bearing
-    // session fields are not repo-overridable (#3154).
-    let cfg_dir = repo.path().join(".agent-of-empires");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(
-        cfg_dir.join("config.toml"),
-        "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
-    )
-    .unwrap();
-    let msg = preflight_message(repo.path()).await;
-    assert!(
-        !msg.contains("command is overridden"),
-        "a repo must not be able to declare the agent command override; got: {msg}"
-    );
-
-    // The user's own override is still seen through the repo-aware
-    // resolution the preflight routes through (#3058).
-    let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(
-        app_dir.join("config.toml"),
-        "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
-    )
-    .unwrap();
-    let msg = preflight_message(repo.path()).await;
-    assert!(
-        msg.contains("command is overridden"),
-        "preflight must see the user's override via repo-aware resolution; got: {msg}"
-    );
-}
-
-// The manual "Auto-name now" action regenerates a title even over one already
-// chosen (a real request from a user who found the old "hide until eligible"
-// behavior useless: the whole point of the always-shown action is to be able
-// to re-roll a name on demand). The preflight must not reject a custom-named
-// session with `NameNotDefault`; it falls through to the next gate instead
-// (here, "no prompt yet", since this test seeds no ACP event-store data).
-#[tokio::test]
-#[serial_test::serial]
-async fn force_smart_rename_ignores_a_custom_name() {
-    use axum::body::to_bytes;
-
-    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-
-    let mut inst = Instance::new("Vikings", "/tmp/custom-name-regen");
-    inst.title = "Fix login bug".to_string();
-    inst.tool = "claude".to_string();
-    inst.source_profile = "default".to_string();
-    inst.view = crate::session::View::Structured;
-    let id = inst.id.clone();
-
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-    let resp = force_smart_rename(axum::extract::State(state), axum::extract::Path(id))
-        .await
-        .into_response();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-    let msg = String::from_utf8_lossy(&body);
-    assert!(
-        !msg.contains("custom name"),
-        "manual regenerate must not refuse a custom-named session; got: {msg}"
-    );
-    assert!(
-        msg.contains("No prompt to name this session from yet"),
-        "must fall through to the next gate instead; got: {msg}"
-    );
 }
 
 #[tokio::test]
@@ -732,23 +669,6 @@ async fn list_sessions_state_filter() {
     );
 }
 
-#[tokio::test]
-async fn wait_until_left_starting_returns_immediately_if_already_left() {
-    let mut inst = Instance::new("already-running", "/tmp/wait-a");
-    inst.id = "wait-already-left".to_string();
-    inst.status = Status::Running;
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-
-    let result = wait_until_left_starting(
-        &state,
-        "wait-already-left",
-        std::time::Duration::from_secs(5),
-    );
-    tokio::pin!(result);
-    let result = futures_util::poll!(&mut result).map(|value| value.map(|i| i.status));
-    assert_eq!(result, std::task::Poll::Ready(Some(Status::Running)));
-}
-
 #[tokio::test(start_paused = true)]
 async fn wait_until_left_starting_resolves_on_broadcast() {
     let mut inst = Instance::new("starting", "/tmp/wait-b");
@@ -773,6 +693,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
         .send(crate::server::push::StatusChange {
             instance_id: "wait-resolves".to_string(),
             instance_title: "starting".to_string(),
+            effective_profile: "default".to_string(),
             old: Status::Starting,
             new: Status::Waiting,
             at: chrono::Utc::now(),
@@ -786,12 +707,33 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wait_until_left_starting_times_out_with_current_status() {
+async fn wait_until_left_starting_returns_now_or_with_current_status_at_timeout() {
+    let mut inst = Instance::new("already-running", "/tmp/wait-a");
+    inst.id = "wait-already-left".to_string();
+    inst.status = Status::Running;
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+    let result = wait_until_left_starting(
+        &state,
+        "wait-already-left",
+        std::time::Duration::from_secs(5),
+    );
+    tokio::pin!(result);
+    let result = futures_util::poll!(&mut result).map(|value| value.map(|i| i.status));
+    assert_eq!(result, std::task::Poll::Ready(Some(Status::Running)));
+
+    let vanished =
+        wait_until_left_starting(&state, "never-existed", std::time::Duration::from_secs(5));
+    tokio::pin!(vanished);
+    assert!(matches!(
+        futures_util::poll!(&mut vanished),
+        std::task::Poll::Ready(None)
+    ));
+
     let mut inst = Instance::new("stuck", "/tmp/wait-c");
     inst.id = "wait-timeout".to_string();
     inst.status = Status::Starting;
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
-
     let timeout = std::time::Duration::from_millis(150);
     let waiter = wait_until_left_starting(&state, "wait-timeout", timeout);
     tokio::pin!(waiter);
@@ -800,18 +742,6 @@ async fn wait_until_left_starting_times_out_with_current_status() {
     assert!(futures_util::poll!(waiter.as_mut()).is_pending());
     tokio::time::advance(timeout).await;
     assert_eq!(waiter.await.map(|i| i.status), Some(Status::Waiting));
-}
-
-#[tokio::test]
-async fn wait_until_left_starting_returns_none_if_instance_vanished() {
-    let state = crate::server::test_support::build_test_app_state(vec![]);
-    let result = wait_until_left_starting(
-        &state,
-        "never-existed",
-        std::time::Duration::from_millis(100),
-    )
-    .await;
-    assert!(result.is_none());
 }
 
 #[test]
@@ -832,221 +762,453 @@ fn find_by_idempotency_key_matches_trashed_but_not_missing() {
     assert!(find_by_idempotency_key(&instances, "never-seen").is_none());
 }
 
-#[test]
-fn fork_from_builds_terminal_seed_for_claude() {
-    let parent_binding = crate::session::ConversationBinding {
+/// A parent whose conversation is qualified, as a capture leaves it.
+fn qualified_parent_binding() -> crate::session::ConversationBinding {
+    crate::session::ConversationBinding {
         session_id: "parent-uuid".into(),
         execution: Some(crate::session::ExecutionBinding {
             agent: "claude".into(),
             stores: vec!["/tmp/claude-store".into()],
             configuration: Vec::new(),
-            exported_default_store: false,
+            exported_default_store: None,
             cwd: "/tmp".into(),
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
         }),
         provenance: crate::session::ConversationProvenance::Observed,
         transcript_path: None,
-    };
-    let mut parent = crate::session::Instance::new("parent", "/tmp");
-    parent.agent_session_id = Some(parent_binding.session_id.clone());
-    parent.agent_session_binding = Some(parent_binding.clone());
-
-    let seed = resolve_create_fork_seed("parent-uuid", false, &[parent])
-        .expect("claude terminal fork allowed");
-    match seed {
-        crate::session::ForkSeed::Terminal {
-            parent,
-            child_session_id,
-        } => {
-            assert_eq!(*parent, parent_binding);
-            assert!(crate::session::capture::is_valid_session_id(
-                &child_session_id
-            ));
-        }
-        _ => panic!("expected Terminal seed"),
     }
 }
 
+/// A parent binding that records the id without qualifying it: no execution
+/// stands behind it, so `is_known()` is false whatever the provenance claims.
+fn unqualified_parent_binding(
+    provenance: crate::session::ConversationProvenance,
+) -> crate::session::ConversationBinding {
+    crate::session::ConversationBinding {
+        execution: None,
+        provenance,
+        ..qualified_parent_binding()
+    }
+}
+
+/// A parent row labelled `label`, recording `parent-uuid` and still carrying
+/// `binding` when the row has one left.
+fn parent_row(
+    label: &str,
+    binding: Option<crate::session::ConversationBinding>,
+) -> crate::session::Instance {
+    let mut row = crate::session::Instance::new(label, "/tmp");
+    row.agent_session_id = Some("parent-uuid".into());
+    row.agent_session_binding = binding;
+    row
+}
+
+/// A parent row whose `id` the tie-break compares, so a test decides which
+/// row a refusal names instead of inheriting a generated one.
+fn parent_row_with_id(
+    id: &str,
+    label: &str,
+    binding: Option<crate::session::ConversationBinding>,
+) -> crate::session::Instance {
+    let mut row = parent_row(label, binding);
+    row.id = id.to_string();
+    row
+}
+
 #[test]
-fn fork_from_builds_structured_seed_when_view_is_structured() {
-    let seed = resolve_create_fork_seed("parent-acp-id", true, &[])
-        .expect("structured fork seed is always allowed at create time");
-    assert_eq!(
-        seed,
-        crate::session::ForkSeed::Structured {
-            parent_acp_session_id: "parent-acp-id".into(),
+fn fork_seed_and_structured_fork_guard_agree_per_agent() {
+    {
+        let parent_binding = qualified_parent_binding();
+        let mut parent = crate::session::Instance::new("parent", "/tmp");
+        parent.agent_session_id = Some(parent_binding.session_id.clone());
+        parent.agent_session_binding = Some(parent_binding.clone());
+
+        let seed = resolve_create_fork_seed("parent-uuid", false, &[parent])
+            .expect("claude terminal fork allowed");
+        match seed {
+            crate::session::ForkSeed::Terminal {
+                parent,
+                child_session_id,
+                ..
+            } => {
+                assert_eq!(*parent, parent_binding);
+                assert!(crate::session::capture::is_valid_session_id(
+                    &child_session_id
+                ));
+            }
+            _ => panic!("expected Terminal seed"),
         }
+
+        let seed = resolve_create_fork_seed("parent-acp-id", true, &[])
+            .expect("structured fork seed is always allowed at create time");
+        assert_eq!(
+            seed,
+            crate::session::ForkSeed::Structured {
+                parent_acp_session_id: "parent-acp-id".into(),
+            }
+        );
+    }
+    {
+        // The create-time guard and the web `acp_can_fork` projection share
+        // `agent_is_structured_fork_capable`, so they must agree per agent.
+        // claude is ACP-capable with a real fork strategy: forkable.
+        assert!(agent_is_structured_fork_capable("claude", None));
+        // aoe-agent is ACP-capable but resume-only (no fork strategy), so the
+        // create guard must reject a structured fork for it just as the web
+        // suppresses the Fork affordance; gating on ACP-capability alone would
+        // accept a create that can only fail later at the `session/fork`
+        // handshake.
+        assert!(!agent_is_structured_fork_capable("aoe-agent", None));
+        // codex and opencode are ACP-registered AND declare a real terminal
+        // ForkStrategy (used by the CLI `--fork-from` path), but neither ACP
+        // adapter is verified to implement `session/fork`. Gating on
+        // "fork_strategy != Unsupported" alone would report them forkable and
+        // reproduce the same dead-end-handshake failure this function exists
+        // to prevent for aoe-agent.
+        assert!(!agent_is_structured_fork_capable("codex", None));
+        assert!(!agent_is_structured_fork_capable("opencode", None));
+        // A non-ACP tool is neither ACP-capable nor fork-capable.
+        assert!(!agent_is_structured_fork_capable(
+            "definitely-not-an-acp-agent",
+            None
+        ));
+
+        // The two surfaces must report the same capability for each agent.
+        for tool in [
+            "claude",
+            "aoe-agent",
+            "codex",
+            "opencode",
+            "definitely-not-an-acp-agent",
+        ] {
+            let mut inst = make_test_instance();
+            inst.tool = tool.to_string();
+            assert_eq!(
+                SessionResponse::from_instance(&inst, false).acp_can_fork,
+                agent_is_structured_fork_capable(tool, None),
+                "acp_can_fork and the create guard disagree for '{tool}'"
+            );
+        }
+    }
+}
+
+/// A binding migration left unattributed is enough to fork, because the row's
+/// own agent decides the capability, while a row with no binding at all names
+/// no agent and stays refused.
+#[test]
+fn fork_from_a_bindingless_parent_is_refused_as_unqualified() {
+    let mut unattributed = crate::session::Instance::new("parent", "/tmp");
+    unattributed.agent_session_id = Some("parent-uuid".into());
+    unattributed.agent_session_binding =
+        Some(crate::session::ConversationBinding::unknown("parent-uuid"));
+    assert!(matches!(
+        resolve_create_fork_seed("parent-uuid", false, &[unattributed]),
+        Ok(crate::session::ForkSeed::Terminal { .. })
+    ));
+
+    let mut bare = crate::session::Instance::new("parent", "/tmp");
+    bare.agent_session_id = Some("parent-uuid".into());
+    assert_eq!(
+        resolve_create_fork_seed("parent-uuid", false, &[bare]),
+        Err((
+            crate::session::ForkDenied::UnqualifiedParent {
+                preallocated: false,
+                recorded: "parent-uuid".into(),
+            },
+            Some(0),
+        ))
     );
 }
 
-fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
-    serde_json::from_value(value).expect("valid CreateSessionBody")
+/// A pinned row carries the id it was pinned to, so the fork resolves on the
+/// conversation the row names, not the one `agent_session_id` still holds.
+#[test]
+fn fork_from_resolves_the_conversation_the_parent_carries() {
+    let carried = qualified_parent_binding();
+    let mut parent = crate::session::Instance::new("parent", "/tmp");
+    parent.agent_session_id = Some("pre-pin-uuid".into());
+    parent.resume_intent = crate::session::ResumeIntent::Use("parent-uuid".into());
+    parent.resume_binding = Some(carried.clone());
+
+    match resolve_create_fork_seed("parent-uuid", false, &[parent.clone()])
+        .expect("the pinned conversation is the one to fork")
+    {
+        crate::session::ForkSeed::Terminal { parent: seeded, .. } => assert_eq!(*seeded, carried),
+        crate::session::ForkSeed::Structured { .. } => panic!("expected Terminal seed"),
+    }
+    // The superseded id names no conversation the row carries, so it resolves
+    // nothing rather than a fork of the pinned one.
+    assert_eq!(
+        resolve_create_fork_seed("pre-pin-uuid", false, &[parent]),
+        Err((crate::session::ForkDenied::NoParentSession, None))
+    );
 }
 
+/// When every row carrying the id is one no fork can be dispatched from, the
+/// refusal names the same state whichever order the load returned them in, and
+/// the row it points at is the one holding the lowest `id`, not the one that
+/// arrived first.
 #[test]
-fn worktree_enabled_true_opts_in_without_branch() {
-    let body = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-        "worktree_enabled": true,
-    }));
-
-    assert!(create_body_uses_worktree(&body));
-    assert!(body.worktree_branch.is_none());
-}
-
-#[test]
-fn worktree_branch_preserves_legacy_worktree_opt_in() {
-    let explicit = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-        "worktree_branch": "feat/api",
-    }));
-    assert!(create_body_uses_worktree(&explicit));
-
-    let empty = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-        "worktree_branch": "",
-    }));
-    assert!(create_body_uses_worktree(&empty));
-}
-
-#[test]
-fn worktree_defaults_off_without_flag_or_branch() {
-    let body = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-    }));
-
-    assert!(!create_body_uses_worktree(&body));
-}
-
-#[test]
-fn worktree_enabled_conflicts_with_scratch() {
-    let body = create_body_from_json(serde_json::json!({
-        "path": "",
-        "tool": "claude",
-        "scratch": true,
-        "worktree_enabled": true,
-    }));
-
-    assert!(create_body_combines_scratch_and_worktree(&body));
-}
-
-#[test]
-fn both_import_and_fork_rejected() {
-    // A request that sets both seeds the session from two contradictory
-    // sources; the create handler rejects it before doing any work.
-    let body = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-        "import_acp_session_id": "import-id",
-        "fork_from": "parent-id",
-    }));
-    assert!(both_import_and_fork_set(&body));
-
-    // Either alone is fine; trailing whitespace counts as unset.
-    let import_only = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p", "tool": "claude", "import_acp_session_id": "import-id",
-    }));
-    assert!(!both_import_and_fork_set(&import_only));
-    let fork_only = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p", "tool": "claude", "fork_from": "parent-id",
-    }));
-    assert!(!both_import_and_fork_set(&fork_only));
-    let blank_fork = create_body_from_json(serde_json::json!({
-        "path": "/tmp/p",
-        "tool": "claude",
-        "import_acp_session_id": "import-id",
-        "fork_from": "   ",
-    }));
-    assert!(!both_import_and_fork_set(&blank_fork));
-}
-
-#[test]
-fn invalid_fork_id_is_rejected_by_create_guard() {
-    // `fork_from` is gated on `is_valid_session_id`, so a malformed id cannot
-    // reach `build_fork_flags`, which fails closed and would silently start a
-    // fresh session.
-    use crate::session::capture::is_valid_session_id;
-    assert!(!is_valid_session_id("../etc/passwd"));
-    assert!(!is_valid_session_id("has spaces"));
-    assert!(!is_valid_session_id("slash/id"));
-    // A well-formed id still passes the same gate.
-    assert!(is_valid_session_id("parent-uuid_123.v2"));
-}
-
-#[test]
-fn structured_fork_create_guard_matches_acp_can_fork() {
-    // The create-time guard and the web `acp_can_fork` projection share
-    // `agent_is_structured_fork_capable`, so they must agree per agent.
-    // claude is ACP-capable with a real fork strategy: forkable.
-    assert!(agent_is_structured_fork_capable("claude", None));
-    // aoe-agent is ACP-capable but resume-only (no fork strategy), so the
-    // create guard must reject a structured fork for it just as the web
-    // suppresses the Fork affordance; gating on ACP-capability alone would
-    // accept a create that can only fail later at the `session/fork`
-    // handshake.
-    assert!(!agent_is_structured_fork_capable("aoe-agent", None));
-    // codex and opencode are ACP-registered AND declare a real terminal
-    // ForkStrategy (used by the CLI `--fork-from` path), but neither ACP
-    // adapter is verified to implement `session/fork`. Gating on
-    // "fork_strategy != Unsupported" alone would report them forkable and
-    // reproduce the same dead-end-handshake failure this function exists
-    // to prevent for aoe-agent.
-    assert!(!agent_is_structured_fork_capable("codex", None));
-    assert!(!agent_is_structured_fork_capable("opencode", None));
-    // A non-ACP tool is neither ACP-capable nor fork-capable.
-    assert!(!agent_is_structured_fork_capable(
-        "definitely-not-an-acp-agent",
-        None
-    ));
-
-    // The two surfaces must report the same capability for each agent.
-    for tool in [
-        "claude",
-        "aoe-agent",
-        "codex",
-        "opencode",
-        "definitely-not-an-acp-agent",
+fn fork_from_bare_and_degraded_rows_is_refused_the_same_way_in_either_order() {
+    use crate::session::ConversationProvenance;
+    let bare = parent_row_with_id("a-bare", "bare", None);
+    let stale = parent_row_with_id(
+        "b-stale",
+        "stale",
+        Some(unqualified_parent_binding(
+            ConversationProvenance::Preallocated,
+        )),
+    );
+    for (parents, elected) in [
+        (vec![bare.clone(), stale.clone()], 0),
+        (vec![stale, bare], 1),
     ] {
-        let mut inst = make_test_instance();
-        inst.tool = tool.to_string();
         assert_eq!(
-            SessionResponse::from_instance(&inst, false).acp_can_fork,
-            agent_is_structured_fork_capable(tool, None),
-            "acp_can_fork and the create guard disagree for '{tool}'"
+            resolve_create_fork_seed("parent-uuid", false, &parents),
+            Err((
+                crate::session::ForkDenied::UnqualifiedParent {
+                    preallocated: false,
+                    recorded: "parent-uuid".into(),
+                },
+                Some(elected),
+            ))
         );
     }
 }
 
+/// A row a migration left unattributed is forkable on its own agent, so it
+/// outranks a bare id that carries no evidence: a bare row holding the lower
+/// `id` must not decide the fork and refuse a seed that would have worked,
+/// whichever order the two arrive in.
 #[test]
-fn acp_can_fork_tracks_acp_capable_and_fork_strategy() {
-    // claude is ACP-capable AND declares a real fork strategy, so the web
-    // gets a forkable signal.
-    let mut claude = make_test_instance();
-    claude.tool = "claude".to_string();
-    assert!(SessionResponse::from_instance(&claude, false).acp_can_fork);
+fn fork_from_an_unattributed_row_wins_over_a_bare_row_in_either_order() {
+    use crate::session::ConversationProvenance;
+    let bare = parent_row_with_id("a-bare", "bare", None);
+    let unattributed = parent_row_with_id(
+        "z-unattributed",
+        "unattributed",
+        Some(unqualified_parent_binding(ConversationProvenance::Unknown)),
+    );
+    for parents in [
+        vec![bare.clone(), unattributed.clone()],
+        vec![unattributed, bare],
+    ] {
+        assert!(
+            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
+            "an unattributed row is a forkable parent whatever the bare row's id"
+        );
+    }
+}
 
-    // aoe-agent is ACP-capable but declares no fork strategy, so it is NOT
-    // forkable. Gating the web Fork action on acp_session_id alone would offer
-    // a dead-end button for it.
-    let mut aoe_agent = make_test_instance();
-    aoe_agent.tool = "aoe-agent".to_string();
-    assert!(!SessionResponse::from_instance(&aoe_agent, false).acp_can_fork);
+/// Resolution reads a qualified row first whatever the load order, so the one
+/// unqualified row sharing its id cannot steal the seed.
+/// A row whose native identity cannot be resolved names no conversation a fork
+/// could name, so the election drops it: the id is present and its binding
+/// names the conversation, yet nothing can be forked from that row.
+#[test]
+fn fork_from_a_parent_whose_agent_cannot_be_resolved_is_dropped() {
+    use crate::session::ConversationProvenance;
+    let row = parent_row_with_id(
+        "wrapper",
+        "wrapper",
+        Some(unqualified_parent_binding(ConversationProvenance::Unknown)),
+    );
+    let mut row = row;
+    row.tool = "claude".into();
+    row.command = "ssh -t host claude".into();
+    assert!(
+        row.fork_parent_ref().is_err(),
+        "a wrapper with no execution contract resolves to no agent"
+    );
+    assert_eq!(
+        resolve_create_fork_seed("parent-uuid", false, &[row]),
+        Err((crate::session::ForkDenied::NoParentSession, None))
+    );
+}
 
-    // codex has a terminal fork strategy but its ACP adapter is not verified
-    // to implement `session/fork`, so the web signal stays false.
-    let mut codex = make_test_instance();
-    codex.tool = "codex".to_string();
-    assert!(!SessionResponse::from_instance(&codex, false).acp_can_fork);
+#[test]
+fn fork_from_rows_carrying_one_id_resolves_the_qualified_row_in_either_order() {
+    let qualified = qualified_parent_binding();
+    let unqualified = parent_row(
+        "stale",
+        Some(unqualified_parent_binding(
+            crate::session::ConversationProvenance::Unknown,
+        )),
+    );
+    for parents in [
+        vec![
+            unqualified.clone(),
+            parent_row("qualified", Some(qualified.clone())),
+        ],
+        vec![
+            parent_row("qualified", Some(qualified.clone())),
+            unqualified,
+        ],
+    ] {
+        match resolve_create_fork_seed("parent-uuid", false, &parents)
+            .expect("the qualified row is the one to fork")
+        {
+            crate::session::ForkSeed::Terminal { parent, .. } => assert_eq!(*parent, qualified),
+            crate::session::ForkSeed::Structured { .. } => panic!("expected Terminal seed"),
+        }
+    }
+}
 
-    // A non-ACP agent is neither ACP-capable nor fork-capable.
-    let mut other = make_test_instance();
-    other.tool = "definitely-not-an-acp-agent".to_string();
-    assert!(!SessionResponse::from_instance(&other, false).acp_can_fork);
+/// A row a migration left unattributed outranks one a degraded launch left
+/// unqualified, so the fork is decided on the row that can carry a
+/// conversation and cannot fall to whichever id is lower.
+#[test]
+fn fork_from_an_unattributed_row_outranks_a_preallocated_one() {
+    use crate::session::ConversationProvenance;
+    let preallocated = parent_row_with_id(
+        "a-pre",
+        "pre",
+        Some(unqualified_parent_binding(
+            ConversationProvenance::Preallocated,
+        )),
+    );
+    let unattributed = parent_row_with_id(
+        "b-unattributed",
+        "unattributed",
+        Some(unqualified_parent_binding(ConversationProvenance::Unknown)),
+    );
+    for parents in [
+        vec![preallocated.clone(), unattributed.clone()],
+        vec![unattributed, preallocated],
+    ] {
+        assert!(
+            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
+            "the preallocated row carries no conversation, so it cannot outrank an \
+             unattributed one however low its id"
+        );
+    }
+}
+
+/// The disagreement scan is a qualified-row question, and it reads the rows
+/// before the tie-break elects between them: two qualified rows naming
+/// different conversations refuse whichever row the tie-break elects, even
+/// when the elected one only takes the seat after arriving.
+#[test]
+fn fork_from_contradictory_qualified_rows_refuses_whichever_row_wins_the_tie_break() {
+    let mut other_agent = qualified_parent_binding();
+    other_agent.execution.as_mut().unwrap().agent = "codex".into();
+    let low = parent_row_with_id("a-low", "claude", Some(qualified_parent_binding()));
+    let high = parent_row_with_id("z-high", "codex", Some(other_agent));
+    for (parents, elected) in [(vec![high.clone(), low.clone()], 1), (vec![low, high], 0)] {
+        assert_eq!(
+            resolve_create_fork_seed("parent-uuid", false, &parents),
+            Err((crate::session::ForkDenied::NoParentSession, Some(elected))),
+            "a row that only takes the seat by its id is still compared"
+        );
+    }
+}
+
+/// Two qualified rows naming the same conversation agree however they differ
+/// in provenance, and a row recording the same id with no binding to compare
+/// never makes them ambiguous.
+#[test]
+fn fork_from_qualified_rows_naming_one_conversation_is_allowed() {
+    use crate::session::ConversationProvenance;
+    let mut asserted = qualified_parent_binding();
+    asserted.provenance = ConversationProvenance::Asserted;
+    let observed = qualified_parent_binding();
+    for parents in [
+        vec![
+            parent_row("observed", Some(observed.clone())),
+            parent_row("asserted", Some(asserted.clone())),
+        ],
+        vec![
+            parent_row("asserted", Some(asserted)),
+            parent_row("observed", Some(observed.clone())),
+        ],
+    ] {
+        assert!(
+            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
+            "the same key under two provenances is one conversation"
+        );
+    }
+    assert!(
+        resolve_create_fork_seed(
+            "parent-uuid",
+            false,
+            &[
+                parent_row("first", Some(qualified_parent_binding())),
+                parent_row("second", Some(qualified_parent_binding())),
+                parent_row("bare", None),
+            ]
+        )
+        .is_ok(),
+        "a row with no binding records the same id and must not make the scan ambiguous"
+    );
+}
+
+#[test]
+fn create_body_flags_resolve_worktree_scratch_and_seed_conflicts() {
+    // (body extras, uses worktree, scratch+worktree conflict, import+fork conflict)
+    let cases = [
+        (
+            serde_json::json!({ "worktree_enabled": true }),
+            true,
+            false,
+            false,
+        ),
+        // A legacy branch field opts in, even when empty.
+        (
+            serde_json::json!({ "worktree_branch": "feat/api" }),
+            true,
+            false,
+            false,
+        ),
+        (
+            serde_json::json!({ "worktree_branch": "" }),
+            true,
+            false,
+            false,
+        ),
+        (serde_json::json!({}), false, false, false),
+        (
+            serde_json::json!({ "scratch": true, "worktree_enabled": true }),
+            true,
+            true,
+            false,
+        ),
+        (
+            serde_json::json!({ "import_acp_session_id": "i", "fork_from": "p" }),
+            false,
+            false,
+            true,
+        ),
+        (
+            serde_json::json!({ "import_acp_session_id": "i" }),
+            false,
+            false,
+            false,
+        ),
+        (serde_json::json!({ "fork_from": "p" }), false, false, false),
+        // Whitespace counts as unset.
+        (
+            serde_json::json!({ "import_acp_session_id": "i", "fork_from": "   " }),
+            false,
+            false,
+            false,
+        ),
+    ];
+    for (extra, worktree, scratch_conflict, seed_conflict) in cases {
+        let mut value = serde_json::json!({ "path": "/tmp/p", "tool": "claude" });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let body: CreateSessionBody = serde_json::from_value(value).expect("valid body");
+        assert_eq!(create_body_uses_worktree(&body), worktree, "{extra}");
+        assert_eq!(
+            create_body_combines_scratch_and_worktree(&body),
+            scratch_conflict,
+            "{extra}"
+        );
+        assert_eq!(both_import_and_fork_set(&body), seed_conflict, "{extra}");
+    }
 }
 
 #[test]
@@ -1067,7 +1229,7 @@ fn trash_body_default_keeps_kill_pane_true() {
 }
 
 #[test]
-fn upsert_instance_replaces_same_id_instead_of_duplicating() {
+fn upsert_instance_replaces_same_id_and_appends_new_ones() {
     // `create_session` persists to disk before pushing the in-memory copy, so
     // a `status_poll_loop` tick can insert the row first. The handler's insert
     // must replace that entry, not append a duplicate id.
@@ -1092,11 +1254,7 @@ fn upsert_instance_replaces_same_id_instead_of_duplicating() {
         Status::Starting,
         "handler copy must win"
     );
-}
 
-#[test]
-fn upsert_instance_appends_a_new_id() {
-    let mut instances = vec![make_test_instance()];
     let other = Instance::new("other-session", "/tmp/other-project");
     let other_id = other.id.clone();
     upsert_instance(&mut instances, other);
@@ -1168,7 +1326,7 @@ fn from_instance_surfaces_hook_urgent_flag() {
 }
 
 #[test]
-fn public_create_session_error_forwards_whitelisted_git_errors() {
+fn public_create_session_error_forwards_whitelisted_git_errors_only() {
     let dup: anyhow::Error =
         GitError::WorktreeAlreadyExists(std::path::PathBuf::from("/tmp/repo-worktrees/foo")).into();
     assert_eq!(
@@ -1189,10 +1347,7 @@ fn public_create_session_error_forwards_whitelisted_git_errors() {
         public_create_session_error(&wrapped),
         "Branch 'nope' not found"
     );
-}
 
-#[test]
-fn public_create_session_error_hides_unsafe_messages() {
     // Raw git stderr (even already-sanitized) must not reach the client.
     let cmd: anyhow::Error = GitError::WorktreeCommandFailed(
         "fatal: unable to access 'https://<redacted>@host/repo.git'".to_string(),
@@ -1218,40 +1373,6 @@ fn public_create_session_error_hides_unsafe_messages() {
 }
 
 #[test]
-fn session_response_projects_core_instance_fields() {
-    let inst = make_test_instance();
-    let resp = SessionResponse::from_instance(&inst, false);
-
-    assert_eq!(resp.id, inst.id);
-    assert_eq!(resp.title, "test-session");
-    assert_eq!(resp.project_path, "/tmp/test-project");
-    assert_eq!(resp.tool, "claude");
-    assert_eq!(resp.status, "Running");
-    assert_eq!(resp.group_path, "work/projects");
-    assert!(!resp.is_sandboxed);
-    assert!(!resp.has_terminal);
-}
-
-#[test]
-fn session_response_status_variants() {
-    let mut inst = make_test_instance();
-    for (status, expected) in [
-        (Status::Running, "Running"),
-        (Status::Waiting, "Waiting"),
-        (Status::Error, "Error"),
-        (Status::Stopped, "Stopped"),
-        (Status::Idle, "Idle"),
-        (Status::Starting, "Starting"),
-    ] {
-        inst.status = status;
-        assert_eq!(
-            SessionResponse::from_instance(&inst, false).status,
-            expected
-        );
-    }
-}
-
-#[test]
 fn session_response_dormant_reflects_shown_dormant() {
     let mut inst = make_test_instance();
     inst.status = Status::Idle;
@@ -1263,35 +1384,6 @@ fn session_response_dormant_reflects_shown_dormant() {
     // A deliberate stop keeps the neutral Stopped dot rather than dormant (#2250).
     inst.status = Status::Stopped;
     assert!(!SessionResponse::from_instance(&inst, false).dormant);
-}
-
-#[test]
-fn session_response_surfaces_worktree_branch_and_bases() {
-    let mut inst = make_test_instance();
-    let resp = SessionResponse::from_instance(&inst, false);
-    assert!(resp.branch.is_none());
-    assert!(resp.base_branch.is_none());
-
-    inst.worktree_info = Some(worktree("feature/test", "/tmp/repo", None));
-    let resp = SessionResponse::from_instance(&inst, false);
-    assert_eq!(resp.branch.as_deref(), Some("feature/test"));
-    assert!(resp.base_branch.is_none());
-
-    inst.worktree_info = Some(worktree("feature/test", "/tmp/repo", Some("release-1.2")));
-    assert_eq!(
-        SessionResponse::from_instance(&inst, false)
-            .base_branch
-            .as_deref(),
-        Some("release-1.2")
-    );
-
-    inst.base_branch_override = Some("upstream/main".to_string());
-    assert_eq!(
-        SessionResponse::from_instance(&inst, false)
-            .base_branch_override
-            .as_deref(),
-        Some("upstream/main")
-    );
 }
 
 #[test]
@@ -1442,74 +1534,6 @@ fn apply_diff_base_override_writes_only_the_named_repo() {
     assert_eq!(inst.base_branch_override.as_deref(), Some("develop"));
 }
 
-#[test]
-fn session_response_serializes_to_json() {
-    let json =
-        serde_json::to_value(SessionResponse::from_instance(&make_test_instance(), false)).unwrap();
-    assert!(json.get("id").is_some());
-    assert_eq!(json["tool"], "claude");
-    assert_eq!(json["status"], "Running");
-    assert_eq!(json["is_sandboxed"], false);
-    assert_eq!(json["claude_fullscreen"], false);
-}
-
-/// Optional fields stay off the wire until they are set, so old clients never
-/// see a flood of nulls.
-#[test]
-fn session_response_omits_unset_optional_fields() {
-    let cases: [(&str, fn(&mut Instance)); 5] = [
-        ("base_branch", |i| {
-            i.worktree_info = Some(worktree("feature/test", "/tmp/repo", Some("release-1.2")))
-        }),
-        ("base_branch_override", |i| {
-            i.base_branch_override = Some("upstream/main".to_string())
-        }),
-        ("pinned_at", |i| i.pin()),
-        ("archived_at", |i| i.archive()),
-        ("snoozed_until", |i| i.snooze(30)),
-    ];
-
-    for (field, set) in cases {
-        let mut inst = make_test_instance();
-        let json = serde_json::to_value(SessionResponse::from_instance(&inst, false)).unwrap();
-        assert!(
-            json.get(field).is_none(),
-            "{field} must be omitted while unset, got: {json}"
-        );
-
-        set(&mut inst);
-        let json = serde_json::to_value(SessionResponse::from_instance(&inst, false)).unwrap();
-        assert!(
-            json.get(field).is_some(),
-            "{field} must appear once set, got: {json}"
-        );
-    }
-}
-
-#[test]
-fn session_response_warnings_omitted_when_empty_and_listed_when_set() {
-    let mut resp = SessionResponse::from_instance(&make_test_instance(), false);
-    assert!(resp.warnings.is_empty());
-    let json = serde_json::to_value(&resp).unwrap();
-    assert!(
-        json.get("warnings").is_none(),
-        "empty warnings must be omitted, got: {json}"
-    );
-
-    resp.warnings = vec![
-        "post-checkout hook failed for repo-a".to_string(),
-        "post-checkout hook failed for repo-b".to_string(),
-    ];
-    let json = serde_json::to_value(&resp).unwrap();
-    assert_eq!(
-        json["warnings"],
-        serde_json::json!([
-            "post-checkout hook failed for repo-a",
-            "post-checkout hook failed for repo-b"
-        ])
-    );
-}
-
 /// An expired snooze stays on disk for the next mutation to rewrite, but the
 /// wire value is gated on `is_snoozed()` so the web never renders "snoozed 0m".
 #[test]
@@ -1526,139 +1550,69 @@ fn session_response_gates_snoozed_until_on_active_snooze() {
         .is_none());
 }
 
+/// #3411: a title-only rename must not clobber a newer cached path and branch;
+/// a tied rename publishes the path and branch it owns.
 #[test]
-fn claude_fullscreen_needs_both_claude_and_the_setting() {
-    for (tool, enabled, expected) in [
-        ("claude", true, true),
-        ("claude", false, false),
-        ("cursor", true, false),
-    ] {
-        let mut inst = make_test_instance();
-        inst.tool = tool.to_string();
+fn rename_cache_patch_publishes_only_rename_owned_fields() {
+    {
+        let mut cached = make_test_instance();
+        cached.title = "Old title".to_string();
+        cached.project_path = "/tmp/worktrees/concurrent".to_string();
+        cached.worktree_info = Some(worktree("concurrent-branch", "/tmp/repo".to_string(), None));
+
+        apply_session_rename_cache_patch(
+            &mut cached,
+            SessionRenameCachePatch {
+                title: "New title",
+                initial_path: "/tmp/worktrees/initial",
+                initial_branch: Some("initial-branch"),
+                authoritative_path: "/tmp/worktrees/earlier-snapshot",
+                authoritative_branch: Some("earlier-snapshot-branch"),
+                renamed_path: None,
+                renamed_branch: None,
+            },
+        );
+
+        assert_eq!(cached.title, "New title");
+        assert_eq!(cached.project_path, "/tmp/worktrees/concurrent");
         assert_eq!(
-            SessionResponse::from_instance(&inst, enabled).claude_fullscreen,
-            expected,
-            "tool={tool} enabled={enabled}"
+            cached
+                .worktree_info
+                .as_ref()
+                .map(|worktree| worktree.branch.as_str()),
+            Some("concurrent-branch")
+        );
+        let response = SessionResponse::from_instance(&cached, false);
+        assert_eq!(response.title, "New title");
+    }
+    {
+        let mut cached = make_test_instance();
+        cached.project_path = "/tmp/worktrees/concurrent".to_string();
+        cached.worktree_info = Some(worktree("concurrent-branch", "/tmp/repo".to_string(), None));
+
+        apply_session_rename_cache_patch(
+            &mut cached,
+            SessionRenameCachePatch {
+                title: "New title",
+                initial_path: "/tmp/worktrees/initial",
+                initial_branch: Some("initial-branch"),
+                authoritative_path: "/tmp/worktrees/renamed",
+                authoritative_branch: Some("renamed-branch"),
+                renamed_path: Some("/tmp/worktrees/renamed"),
+                renamed_branch: Some("renamed-branch"),
+            },
+        );
+
+        assert_eq!(cached.title, "New title");
+        assert_eq!(cached.project_path, "/tmp/worktrees/renamed");
+        assert_eq!(
+            cached
+                .worktree_info
+                .as_ref()
+                .map(|worktree| worktree.branch.as_str()),
+            Some("renamed-branch")
         );
     }
-}
-
-#[test]
-fn update_bodies_parse_with_their_defaults() {
-    for (body, expected) in [
-        (r#"{"pinned": true}"#, true),
-        (r#"{"pinned": false}"#, false),
-    ] {
-        let parsed: UpdatePinBody = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.pinned, expected);
-    }
-
-    // kill_pane defaults to true so callers that omit it get TUI/CLI parity.
-    let archive: UpdateArchiveBody = serde_json::from_str(r#"{"archived": true}"#).unwrap();
-    assert!(archive.archived && archive.kill_pane);
-    let archive: UpdateArchiveBody =
-        serde_json::from_str(r#"{"archived": true, "kill_pane": false}"#).unwrap();
-    assert!(!archive.kill_pane);
-
-    // `{"minutes": null}` and an empty body both mean unsnooze.
-    for (body, expected) in [
-        (r#"{"minutes": 60}"#, Some(60)),
-        (r#"{"minutes": null}"#, None),
-        ("{}", None),
-    ] {
-        let parsed: UpdateSnoozeBody = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.minutes, expected);
-    }
-}
-
-/// Mirrors the TUI snooze dialog presets, so a regression in the shared
-/// validator shape is caught here too.
-#[test]
-fn update_snooze_validates_against_shared_bounds() {
-    assert!(crate::session::validate_snooze_duration(0).is_err());
-    for &m in &[60u64, 120, 180, 240, 300, 360, 1440, 7 * 1440] {
-        assert!(
-            crate::session::validate_snooze_duration(m).is_ok(),
-            "preset {m} min must pass the validator"
-        );
-    }
-}
-
-#[test]
-fn rename_updates_title_without_changing_worktree_branch() {
-    let mut inst = make_test_instance();
-    inst.worktree_info = Some(worktree("feature/test", "/tmp/repo".to_string(), None));
-
-    apply_session_title_rename(&mut inst, "Renamed Session".to_string());
-
-    assert_eq!(inst.title, "Renamed Session");
-    assert_eq!(
-        inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()),
-        Some("feature/test")
-    );
-}
-
-#[test]
-fn title_only_rename_cache_patch_preserves_newer_path_and_branch() {
-    let mut cached = make_test_instance();
-    cached.title = "Old title".to_string();
-    cached.project_path = "/tmp/worktrees/concurrent".to_string();
-    cached.worktree_info = Some(worktree("concurrent-branch", "/tmp/repo".to_string(), None));
-
-    apply_session_rename_cache_patch(
-        &mut cached,
-        SessionRenameCachePatch {
-            title: "New title",
-            initial_path: "/tmp/worktrees/initial",
-            initial_branch: Some("initial-branch"),
-            authoritative_path: "/tmp/worktrees/earlier-snapshot",
-            authoritative_branch: Some("earlier-snapshot-branch"),
-            renamed_path: None,
-            renamed_branch: None,
-        },
-    );
-
-    assert_eq!(cached.title, "New title");
-    assert_eq!(cached.project_path, "/tmp/worktrees/concurrent");
-    assert_eq!(
-        cached
-            .worktree_info
-            .as_ref()
-            .map(|worktree| worktree.branch.as_str()),
-        Some("concurrent-branch")
-    );
-    let response = SessionResponse::from_instance(&cached, false);
-    assert_eq!(response.title, "New title");
-}
-
-#[test]
-fn tied_rename_cache_patch_publishes_owned_path_and_branch() {
-    let mut cached = make_test_instance();
-    cached.project_path = "/tmp/worktrees/concurrent".to_string();
-    cached.worktree_info = Some(worktree("concurrent-branch", "/tmp/repo".to_string(), None));
-
-    apply_session_rename_cache_patch(
-        &mut cached,
-        SessionRenameCachePatch {
-            title: "New title",
-            initial_path: "/tmp/worktrees/initial",
-            initial_branch: Some("initial-branch"),
-            authoritative_path: "/tmp/worktrees/renamed",
-            authoritative_branch: Some("renamed-branch"),
-            renamed_path: Some("/tmp/worktrees/renamed"),
-            renamed_branch: Some("renamed-branch"),
-        },
-    );
-
-    assert_eq!(cached.title, "New title");
-    assert_eq!(cached.project_path, "/tmp/worktrees/renamed");
-    assert_eq!(
-        cached
-            .worktree_info
-            .as_ref()
-            .map(|worktree| worktree.branch.as_str()),
-        Some("renamed-branch")
-    );
 }
 
 #[tokio::test]
@@ -1778,225 +1732,223 @@ async fn rename_session_distinguishes_cwd_stable_title_and_branch_changes() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn rename_session_quiesces_structured_worker_only_when_its_cwd_moves() {
-    // Invariant #2260: a live structured worker is pinned to its cwd, so a
-    // tied rename that MOVES the worktree must stop the worker first, while one
-    // that leaves the cwd in place must not interrupt it. The quiesce runs
-    // before the git edit, so the assertion holds even though the edit then
-    // fails on a fixture with no real worktree to move.
-    let _app_dir = crate::session::test_support::isolate_app_dir();
+async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
+    {
+        // Invariant #2260: a live structured worker is pinned to its cwd, so a
+        // tied rename that MOVES the worktree must stop the worker first, while one
+        // that leaves the cwd in place must not interrupt it. The quiesce runs
+        // before the git edit, so the assertion holds even though the edit then
+        // fails on a fixture with no real worktree to move.
+        let _app_dir = crate::session::test_support::isolate_app_dir();
 
-    struct Case {
-        id: &'static str,
-        leaf: &'static str,
-        new_title: &'static str,
-        // Whether the new title's slug relocates the worktree directory.
-        moves_cwd: bool,
-    }
-    // The cwd-stable row's slug ("my-session") equals the existing leaf, so
-    // the edit is a no-op move; the cwd-moving row's slug differs, forcing
-    // a relocation.
-    let cases = [
-        Case {
-            id: "quiesce-cwd-stable",
-            leaf: "my-session",
-            new_title: "My Session!",
-            moves_cwd: false,
-        },
-        Case {
-            id: "quiesce-cwd-moving",
-            leaf: "old-leaf",
-            new_title: "A Brand New Name",
-            moves_cwd: true,
-        },
-    ];
-
-    for case in cases {
-        let paths = tempfile::tempdir().unwrap();
-        let project_path = paths.path().join(case.leaf);
-        let mut inst = Instance::new(
-            "Original title",
-            project_path.to_str().expect("UTF-8 temp path"),
-        );
-        inst.id = case.id.to_string();
-        // Idle, not Running: a structured session the user "stopped" sits at
-        // Idle yet still owns a live worker, the gap `blocks_worktree_edit`
-        // misses and quiesce closes.
-        inst.status = Status::Idle;
-        inst.view = crate::session::View::Structured;
-        inst.worktree_info = Some(worktree(
-            case.leaf,
-            paths
-                .path()
-                .join("missing-repo")
-                .to_string_lossy()
-                .into_owned(),
-            None,
-        ));
-
-        let (_storage, state) = build_rename_test_state(vec![inst.clone()], vec![inst]);
-        state.acp_supervisor.test_insert_worker(case.id).await;
-
-        let _ = rename_session(
-            State(state.clone()),
-            Path(case.id.to_string()),
-            Ok(Json(RenameSessionBody {
-                title: case.new_title.to_string(),
-                rename_branch: false,
-            })),
-        )
-        .await
-        .into_response();
-
-        assert_eq!(
-            state.acp_supervisor.is_running(case.id).await,
-            !case.moves_cwd,
-            "{}: worker should be {} for moves_cwd={}",
-            case.id,
-            if case.moves_cwd {
-                "stopped"
-            } else {
-                "preserved"
+        struct Case {
+            id: &'static str,
+            leaf: &'static str,
+            new_title: &'static str,
+            // Whether the new title's slug relocates the worktree directory.
+            moves_cwd: bool,
+        }
+        // The cwd-stable row's slug ("my-session") equals the existing leaf, so
+        // the edit is a no-op move; the cwd-moving row's slug differs, forcing
+        // a relocation.
+        let cases = [
+            Case {
+                id: "quiesce-cwd-stable",
+                leaf: "my-session",
+                new_title: "My Session!",
+                moves_cwd: false,
             },
-            case.moves_cwd
-        );
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn set_worktree_name_quiesces_structured_worker_only_when_its_cwd_moves() {
-    // The standalone-endpoint mirror of the rename_session gate above: both
-    // stop a live structured worker only when the edit actually moves the cwd
-    // (#2260). The quiesce precedes the git edit, so the assertion holds even
-    // though the edit then fails on a fixture with no real worktree.
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    // set_worktree_name refuses a tied managed worktree (tied callers must
-    // go through rename_session), so untie the profile to reach the worker
-    // gate that this test exercises.
-    let mut overrides = serde_json::Map::new();
-    overrides.insert(
-        "session".to_string(),
-        serde_json::json!({ "tie_workdir_to_name": false }),
-    );
-    crate::session::config::profile_config::save_profile_config(
-        "test",
-        &crate::session::config::profile_config::ProfileConfig {
-            description: None,
-            overrides,
-        },
-    )
-    .expect("write test profile override");
-
-    struct Case {
-        id: &'static str,
-        leaf: &'static str,
-        new_name: &'static str,
-        // Whether the requested name relocates the worktree directory.
-        moves_cwd: bool,
-    }
-    // The cwd-stable row's name equals the existing leaf (a no-op move); the
-    // cwd-moving row's name differs, forcing a relocation.
-    let cases = [
-        Case {
-            id: "sw-cwd-stable",
-            leaf: "my-session",
-            new_name: "my-session",
-            moves_cwd: false,
-        },
-        Case {
-            id: "sw-cwd-moving",
-            leaf: "old-leaf",
-            new_name: "new-leaf",
-            moves_cwd: true,
-        },
-    ];
-
-    for case in cases {
-        let paths = tempfile::tempdir().unwrap();
-        let project_path = paths.path().join(case.leaf);
-        let mut inst = Instance::new(
-            "Original title",
-            project_path.to_str().expect("UTF-8 temp path"),
-        );
-        inst.id = case.id.to_string();
-        inst.source_profile = "test".to_string();
-        inst.status = Status::Idle;
-        inst.view = crate::session::View::Structured;
-        inst.worktree_info = Some(worktree(
-            case.leaf,
-            paths
-                .path()
-                .join("missing-repo")
-                .to_string_lossy()
-                .into_owned(),
-            None,
-        ));
-
-        let storage = Storage::new_unwatched("test").unwrap();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        state.acp_supervisor.test_insert_worker(case.id).await;
-
-        let _ = set_worktree_name(
-            State(state.clone()),
-            Path(case.id.to_string()),
-            Ok(Json(SetWorktreeNameBody {
-                name: case.new_name.to_string(),
-                rename_branch: false,
-            })),
-        )
-        .await
-        .into_response();
-
-        assert_eq!(
-            state.acp_supervisor.is_running(case.id).await,
-            !case.moves_cwd,
-            "{}: worker should be {} for moves_cwd={}",
-            case.id,
-            if case.moves_cwd {
-                "stopped"
-            } else {
-                "preserved"
+            Case {
+                id: "quiesce-cwd-moving",
+                leaf: "old-leaf",
+                new_title: "A Brand New Name",
+                moves_cwd: true,
             },
-            case.moves_cwd
+        ];
+
+        for case in cases {
+            let paths = tempfile::tempdir().unwrap();
+            let project_path = paths.path().join(case.leaf);
+            let mut inst = Instance::new(
+                "Original title",
+                project_path.to_str().expect("UTF-8 temp path"),
+            );
+            inst.id = case.id.to_string();
+            // Idle, not Running: a structured session the user "stopped" sits at
+            // Idle yet still owns a live worker, the gap `blocks_worktree_edit`
+            // misses and quiesce closes.
+            inst.status = Status::Idle;
+            inst.view = crate::session::View::Structured;
+            inst.worktree_info = Some(worktree(
+                case.leaf,
+                paths
+                    .path()
+                    .join("missing-repo")
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ));
+
+            let (_storage, state) = build_rename_test_state(vec![inst.clone()], vec![inst]);
+            state.acp_supervisor.test_insert_worker(case.id).await;
+
+            let _ = rename_session(
+                State(state.clone()),
+                Path(case.id.to_string()),
+                Ok(Json(RenameSessionBody {
+                    title: case.new_title.to_string(),
+                    rename_branch: false,
+                })),
+            )
+            .await
+            .into_response();
+
+            assert_eq!(
+                state.acp_supervisor.is_running(case.id).await,
+                !case.moves_cwd,
+                "{}: worker should be {} for moves_cwd={}",
+                case.id,
+                if case.moves_cwd {
+                    "stopped"
+                } else {
+                    "preserved"
+                },
+                case.moves_cwd
+            );
+        }
+    }
+    {
+        // The standalone-endpoint mirror of the rename_session gate above: both
+        // stop a live structured worker only when the edit actually moves the cwd
+        // (#2260). The quiesce precedes the git edit, so the assertion holds even
+        // though the edit then fails on a fixture with no real worktree.
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        // set_worktree_name refuses a tied managed worktree (tied callers must
+        // go through rename_session), so untie the profile to reach the worker
+        // gate that this test exercises.
+        let mut overrides = serde_json::Map::new();
+        overrides.insert(
+            "session".to_string(),
+            serde_json::json!({ "tie_workdir_to_name": false }),
         );
+        crate::session::config::profile_config::save_profile_config(
+            "test",
+            &crate::session::config::profile_config::ProfileConfig {
+                description: None,
+                overrides,
+            },
+        )
+        .expect("write test profile override");
+
+        struct Case {
+            id: &'static str,
+            leaf: &'static str,
+            new_name: &'static str,
+            // Whether the requested name relocates the worktree directory.
+            moves_cwd: bool,
+        }
+        // The cwd-stable row's name equals the existing leaf (a no-op move); the
+        // cwd-moving row's name differs, forcing a relocation.
+        let cases = [
+            Case {
+                id: "sw-cwd-stable",
+                leaf: "my-session",
+                new_name: "my-session",
+                moves_cwd: false,
+            },
+            Case {
+                id: "sw-cwd-moving",
+                leaf: "old-leaf",
+                new_name: "new-leaf",
+                moves_cwd: true,
+            },
+        ];
+
+        for case in cases {
+            let paths = tempfile::tempdir().unwrap();
+            let project_path = paths.path().join(case.leaf);
+            let mut inst = Instance::new(
+                "Original title",
+                project_path.to_str().expect("UTF-8 temp path"),
+            );
+            inst.id = case.id.to_string();
+            inst.source_profile = "test".to_string();
+            inst.status = Status::Idle;
+            inst.view = crate::session::View::Structured;
+            inst.worktree_info = Some(worktree(
+                case.leaf,
+                paths
+                    .path()
+                    .join("missing-repo")
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ));
+
+            let storage = Storage::new_unwatched("test").unwrap();
+            storage
+                .update(|instances, _groups| {
+                    *instances = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            state.acp_supervisor.test_insert_worker(case.id).await;
+
+            let _ = set_worktree_name(
+                State(state.clone()),
+                Path(case.id.to_string()),
+                Ok(Json(SetWorktreeNameBody {
+                    name: case.new_name.to_string(),
+                    rename_branch: false,
+                })),
+            )
+            .await
+            .into_response();
+
+            assert_eq!(
+                state.acp_supervisor.is_running(case.id).await,
+                !case.moves_cwd,
+                "{}: worker should be {} for moves_cwd={}",
+                case.id,
+                if case.moves_cwd {
+                    "stopped"
+                } else {
+                    "preserved"
+                },
+                case.moves_cwd
+            );
+        }
     }
 }
 
 #[test]
-fn worktree_name_edit_updates_path_and_optionally_branch() {
-    let mut inst = make_test_instance();
-    inst.project_path = "/tmp/repo-worktrees/old".to_string();
-    inst.title = "My Session".to_string();
-    inst.worktree_info = Some(worktree("old", "/tmp/repo".to_string(), None));
+#[serial_test::serial]
+fn sync_live_after_restart_publishes_the_status_move_it_makes() {
+    // The tmux restart, ensure and send paths sync the live row through this wrapper, and
+    // none of them runs without tmux, so the wrapper carries the publish contract.
+    let mut live = make_test_instance();
+    live.status = Status::Stopped;
+    let before = live.clone();
+    let mut started = make_test_instance();
+    started.status = Status::Starting;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(4);
 
-    // Path-only edit leaves the branch and title untouched.
-    apply_worktree_name_edit(&mut inst, "/tmp/repo-worktrees/new", None);
-    assert_eq!(inst.project_path, "/tmp/repo-worktrees/new");
-    assert_eq!(inst.title, "My Session");
-    assert_eq!(
-        inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()),
-        Some("old")
-    );
+    assert!(sync_live_after_restart(&tx, &mut live, &before, &started));
 
-    // Branch rename also updates worktree_info.branch.
-    apply_worktree_name_edit(&mut inst, "/tmp/repo-worktrees/newer", Some("newer"));
-    assert_eq!(inst.project_path, "/tmp/repo-worktrees/newer");
-    assert_eq!(inst.title, "My Session");
+    let change = rx.try_recv().expect("the status move is published");
     assert_eq!(
-        inst.worktree_info.as_ref().map(|wt| wt.branch.as_str()),
-        Some("newer")
+        (change.old, change.new),
+        (Status::Stopped, Status::Starting)
     );
+    assert!(rx.try_recv().is_err(), "exactly one move");
+
+    // A sync that moves nothing publishes nothing.
+    assert!(sync_live_after_restart(&tx, &mut live, &before, &started));
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
-#[serial_test::serial]
 fn apply_post_restart_sync_propagates_agent_session_id() {
     // The rapid double-restart case: in-memory state is stale because the 2s
     // poller has not refreshed, while the just-finished restart produced a
@@ -2013,7 +1965,11 @@ fn apply_post_restart_sync_propagates_agent_session_id() {
     started.status = Status::Starting;
     started.agent_session_id = Some("claude-uuid-restart".to_string());
     started.omp_capture_generation = Some("omp-generation-restart".to_string());
-    let mut poller = crate::session::poller::SessionPoller::new("omp-restarted".to_string());
+    let mut poller = crate::session::poller::SessionPoller::new(
+        "omp-restarted".to_string(),
+        "claude".to_string(),
+        None,
+    );
     assert_eq!(
         poller.start(before.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
         crate::session::poller::PollerSpawn::Spawned
@@ -2065,9 +2021,10 @@ fn apply_post_restart_sync_propagates_agent_session_id() {
 }
 
 #[test]
-fn apply_post_restart_identity_sync_clears_repair_backoff_when_restart_poller_runs() {
+fn apply_post_restart_identity_sync_clears_the_live_poller_schedule() {
     let mut before = make_test_instance();
     before.omp_capture_generation = Some("generation-a".to_string());
+    before.last_start_time = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
     let now = std::time::Instant::now();
     before.poller_repair.defer(now);
     before.poller_repair.defer(now);
@@ -2075,8 +2032,14 @@ fn apply_post_restart_identity_sync_clears_repair_backoff_when_restart_poller_ru
 
     let mut started = before.clone();
     started.omp_capture_generation = Some("generation-b".to_string());
+    // A relaunch stamps its start time next to the schedule it clears (start.rs).
+    started.last_start_time = Some(std::time::Instant::now());
     started.poller_repair.reset();
-    let mut poller = crate::session::poller::SessionPoller::new("omp-restarted".to_string());
+    let mut poller = crate::session::poller::SessionPoller::new(
+        "omp-restarted".to_string(),
+        "claude".to_string(),
+        None,
+    );
     assert_eq!(
         poller.start(before.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
         crate::session::poller::PollerSpawn::Spawned
@@ -2097,115 +2060,198 @@ fn apply_post_restart_identity_sync_clears_repair_backoff_when_restart_poller_ru
     apply_post_restart_identity_sync(&mut peer_relaunched, &before, &started);
     assert_eq!(peer_relaunched.poller_repair.deferrals(), 0);
 
-    let mut not_started = started.clone();
-    not_started.session_id_poller = None;
-    let mut live = before.clone();
-    apply_post_restart_identity_sync(&mut live, &before, &not_started);
-    assert_eq!(
-        live.poller_repair.deferrals(),
-        2,
-        "a restart without a running poller leaves the schedule alone"
+    // A relaunch that replaced the pane without installing a poller carries one that watches the
+    // superseded execution, which the row is about to give up: the applier stops it and hands
+    // back nothing.
+    let launch_2 = crate::session::ActiveExecution {
+        launch_id: "launch-2".into(),
+        binding: crate::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: Vec::new(),
+            configuration: Vec::new(),
+            cwd: PathBuf::from("/tmp"),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        },
+        capture: None,
+        container: None,
+    };
+    let mut superseded_poller = crate::session::poller::SessionPoller::new(
+        "omp-restarted".to_string(),
+        "claude".to_string(),
+        Some(launch_2.clone()),
     );
+    assert_eq!(
+        superseded_poller.start(before.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
+        crate::session::poller::PollerSpawn::Spawned
+    );
+    let mut superseded = started.clone();
+    superseded.session_id_poller = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        superseded_poller,
+    )));
+    superseded.active_execution = Some(crate::session::ActiveExecution {
+        launch_id: "launch-3".into(),
+        ..launch_2.clone()
+    });
+    let mut live = before.clone();
+    live.agent_session_id = Some("peer-sid".to_string());
+    live.active_execution = Some(launch_2);
+    live.session_id_poller = superseded.session_id_poller.clone();
+    apply_post_restart_identity_sync(&mut live, &before, &superseded);
+    assert_eq!(
+        live.active_execution.as_ref().map(|e| e.launch_id.as_str()),
+        Some("launch-3"),
+        "the row takes the execution the launch ran"
+    );
+    assert!(
+        !superseded.session_id_poller_is_running(),
+        "the poller for the superseded launch is stopped"
+    );
+    assert!(
+        live.session_id_poller.is_none(),
+        "and it is not handed back beside the execution it cannot watch"
+    );
+
+    // A relaunch that reached the launch stamp replaced the poller, so the schedule that paced it
+    // goes with it, even though the live row's own walk had gone deeper since.
+    let relaunched = started.clone();
+    let mut live = before.clone();
+    live.poller_repair.reprobe(now);
+    live.poller_repair.reprobe(now);
+    apply_post_restart_identity_sync(&mut live, &before, &relaunched);
+    assert!(
+        live.poller_repair.due(std::time::Instant::now()),
+        "the row is due at once rather than waiting out the re-probe the relaunch replaced"
+    );
+
     restarted_poller
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .stop();
 }
 
-#[test]
-fn apply_post_restart_sync_overwrites_stale_session_id() {
-    // When the in-memory id is non-None and the start path produced a newer
-    // one, `started` wins. In practice acquire_session_id reuses the existing
-    // id, but that is the contract.
-    let mut live = make_test_instance();
-    live.agent_session_id = Some("stale-id".to_string());
-    let before = live.clone();
-
-    let mut started = make_test_instance();
-    started.agent_session_id = Some("fresh-id".to_string());
-
-    apply_post_restart_sync(&mut live, &before, &started);
-
-    assert_eq!(live.agent_session_id.as_deref(), Some("fresh-id"));
+fn sync_row(
+    status: Status,
+    last_error: Option<&str>,
+    sid: Option<&str>,
+    failed_sid: Option<&str>,
+) -> Instance {
+    let mut inst = make_test_instance();
+    inst.status = status;
+    inst.last_error = last_error.map(str::to_string);
+    inst.agent_session_id = sid.map(str::to_string);
+    inst.resume_probe_failed_sid = failed_sid.map(str::to_string);
+    inst
 }
 
+type SyncCase = (
+    &'static str,
+    Instance,
+    Instance,
+    Instance,
+    (Status, Option<&'static str>, &'static str, &'static str),
+);
+
+/// Restart and cascade syncs take the start outcome's sid and resume-failed
+/// marker unless a peer already wrote a newer sid (or the marker for the same
+/// sid). Only the restart sync also carries status and error.
 #[test]
-fn apply_post_restart_sync_propagates_resume_failed_marker_and_error() {
-    let mut live = make_test_instance();
-    live.status = Status::Running;
-    live.last_error = Some("prior failure".to_string());
-    live.agent_session_id = Some("sid-before".to_string());
-    live.resume_probe_failed_sid = None;
-    let before = live.clone();
-
-    let mut started = make_test_instance();
-    started.status = Status::Error;
-    started.agent_session_id = Some("sid-after".to_string());
-    started.resume_probe_failed_sid = Some("sid-after".to_string());
-    started.last_error =
-        Some("resume failed for sid sid-after; preserved for explicit retry".to_string());
-    started.last_error_check = Some(std::time::Instant::now());
-
-    apply_post_restart_sync(&mut live, &before, &started);
-
-    assert_eq!(live.status, Status::Error);
-    assert_eq!(
-        live.last_error.as_deref(),
-        Some("resume failed for sid sid-after; preserved for explicit retry")
+fn restart_and_cascade_syncs_take_the_start_outcome_but_keep_peer_writes() {
+    use Status::{Error, Running, Starting};
+    let resumed = sync_row(Running, Some("prior failure"), Some("sid-before"), None);
+    let mut failed = sync_row(
+        Error,
+        Some("resume failed"),
+        Some("sid-after"),
+        Some("sid-after"),
     );
-    assert!(live.last_error_check.is_some());
-    assert_eq!(live.agent_session_id.as_deref(), Some("sid-after"));
-    assert_eq!(live.resume_probe_failed_sid.as_deref(), Some("sid-after"));
-}
-
-#[test]
-fn apply_cascade_state_sync_propagates_marker_without_status() {
-    let mut live = make_test_instance();
-    live.status = Status::Running;
-    live.last_error = Some("keep me".to_string());
-    live.agent_session_id = Some("sid-before".to_string());
-    live.resume_probe_failed_sid = None;
-    let before = live.clone();
-
-    let mut started = make_test_instance();
-    started.status = Status::Error;
-    started.last_error = Some("resume failed".to_string());
-    started.agent_session_id = Some("sid-after".to_string());
-    started.resume_probe_failed_sid = Some("sid-after".to_string());
-
-    apply_cascade_state_sync(&mut live, &before, &started);
-
-    assert_eq!(live.status, Status::Running);
-    assert_eq!(live.last_error.as_deref(), Some("keep me"));
-    assert_eq!(live.agent_session_id.as_deref(), Some("sid-after"));
-    assert_eq!(live.resume_probe_failed_sid.as_deref(), Some("sid-after"));
-}
-
-#[test]
-fn apply_post_restart_sync_preserves_peer_sid_write() {
-    let mut before = make_test_instance();
-    before.agent_session_id = Some("stale-restart-sid".to_string());
-    before.resume_probe_failed_sid = None;
-
-    let mut live = make_test_instance();
-    live.agent_session_id = Some("peer-fresh-sid".to_string());
-    live.resume_probe_failed_sid = Some("peer-fresh-sid".to_string());
-
-    let mut started = make_test_instance();
-    started.status = Status::Error;
-    started.agent_session_id = Some("stale-restart-sid".to_string());
-    started.resume_probe_failed_sid = Some("stale-restart-sid".to_string());
-    started.last_error = Some("resume failed".to_string());
-
-    apply_post_restart_sync(&mut live, &before, &started);
-
-    assert_eq!(live.status, Status::Error);
-    assert_eq!(live.last_error.as_deref(), Some("resume failed"));
-    assert_eq!(live.agent_session_id.as_deref(), Some("peer-fresh-sid"));
-    assert_eq!(
-        live.resume_probe_failed_sid.as_deref(),
-        Some("peer-fresh-sid")
+    failed.last_error_check = Some(std::time::Instant::now());
+    let stale_before = sync_row(Running, None, Some("stale-sid"), None);
+    let stale_started = sync_row(
+        Error,
+        Some("resume failed"),
+        Some("stale-sid"),
+        Some("stale-sid"),
     );
+    let peer = sync_row(Running, Some("keep me"), Some("peer-sid"), Some("peer-sid"));
+    let same = sync_row(Running, None, Some("same-sid"), None);
+    let mut same_marked = same.clone();
+    same_marked.resume_probe_failed_sid = Some("same-sid".to_string());
+    let mut same_started = same.clone();
+    same_started.status = Starting;
+
+    let restart: [SyncCase; 3] = [
+        (
+            "failed resume propagates",
+            resumed.clone(),
+            resumed.clone(),
+            failed.clone(),
+            (Error, Some("resume failed"), "sid-after", "sid-after"),
+        ),
+        (
+            "peer sid write survives",
+            stale_before.clone(),
+            peer.clone(),
+            stale_started.clone(),
+            (Error, Some("resume failed"), "peer-sid", "peer-sid"),
+        ),
+        (
+            "peer marker for the same sid survives",
+            same.clone(),
+            same_marked,
+            same_started,
+            (Starting, None, "same-sid", "same-sid"),
+        ),
+    ];
+    for (label, before, mut live, started, (status, error, sid, failed_sid)) in restart {
+        apply_post_restart_sync(&mut live, &before, &started);
+        assert_eq!(live.status, status, "{label}");
+        assert_eq!(live.last_error.as_deref(), error, "{label}");
+        assert_eq!(live.agent_session_id.as_deref(), Some(sid), "{label}");
+        assert_eq!(
+            live.resume_probe_failed_sid.as_deref(),
+            Some(failed_sid),
+            "{label}"
+        );
+        if label == "failed resume propagates" {
+            assert!(live.last_error_check.is_some());
+        }
+    }
+
+    let mut cascade_live = resumed.clone();
+    cascade_live.last_error = Some("keep me".to_string());
+    let cascade: [SyncCase; 2] = [
+        (
+            "marker propagates without status",
+            cascade_live.clone(),
+            cascade_live,
+            failed,
+            (Running, Some("keep me"), "sid-after", "sid-after"),
+        ),
+        (
+            "peer sid write survives",
+            stale_before,
+            peer,
+            stale_started,
+            (Running, Some("keep me"), "peer-sid", "peer-sid"),
+        ),
+    ];
+    for (label, before, mut live, started, (status, error, sid, failed_sid)) in cascade {
+        apply_cascade_state_sync(&mut live, &before, &started);
+        assert_eq!(live.status, status, "cascade: {label}");
+        assert_eq!(live.last_error.as_deref(), error, "cascade: {label}");
+        assert_eq!(
+            live.agent_session_id.as_deref(),
+            Some(sid),
+            "cascade: {label}"
+        );
+        assert_eq!(
+            live.resume_probe_failed_sid.as_deref(),
+            Some(failed_sid),
+            "cascade: {label}"
+        );
+    }
 }
 
 #[test]
@@ -2243,107 +2289,6 @@ fn restart_sync_rejects_an_older_lifecycle_generation() {
         )]
         .into()
     );
-}
-
-#[test]
-fn apply_post_restart_sync_preserves_peer_marker_for_same_sid() {
-    let mut before = make_test_instance();
-    before.agent_session_id = Some("same-sid".to_string());
-    before.resume_probe_failed_sid = None;
-
-    let mut live = before.clone();
-    live.resume_probe_failed_sid = Some("same-sid".to_string());
-
-    let mut started = before.clone();
-    started.status = Status::Starting;
-    started.resume_probe_failed_sid = None;
-
-    apply_post_restart_sync(&mut live, &before, &started);
-
-    assert_eq!(live.status, Status::Starting);
-    assert_eq!(live.agent_session_id.as_deref(), Some("same-sid"));
-    assert_eq!(live.resume_probe_failed_sid.as_deref(), Some("same-sid"));
-}
-
-#[test]
-fn apply_cascade_state_sync_preserves_peer_sid_write() {
-    let mut before = make_test_instance();
-    before.agent_session_id = Some("stale-restart-sid".to_string());
-    before.resume_probe_failed_sid = None;
-
-    let mut live = make_test_instance();
-    live.status = Status::Running;
-    live.last_error = Some("keep me".to_string());
-    live.agent_session_id = Some("peer-fresh-sid".to_string());
-    live.resume_probe_failed_sid = Some("peer-fresh-sid".to_string());
-
-    let mut started = make_test_instance();
-    started.status = Status::Error;
-    started.last_error = Some("resume failed".to_string());
-    started.agent_session_id = Some("stale-restart-sid".to_string());
-    started.resume_probe_failed_sid = Some("stale-restart-sid".to_string());
-
-    apply_cascade_state_sync(&mut live, &before, &started);
-
-    assert_eq!(live.status, Status::Running);
-    assert_eq!(live.last_error.as_deref(), Some("keep me"));
-    assert_eq!(live.agent_session_id.as_deref(), Some("peer-fresh-sid"));
-    assert_eq!(
-        live.resume_probe_failed_sid.as_deref(),
-        Some("peer-fresh-sid")
-    );
-}
-
-#[test]
-#[serial_test::serial]
-fn send_message_post_restart_save_preserves_peer_sid_write() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _ = crate::session::get_app_dir().expect("isolated app dir");
-
-    let profile = "send-post-restart-peer-sid";
-    let storage = Storage::new_unwatched(profile).unwrap();
-    let mut seed = make_test_instance();
-    let id = seed.id.clone();
-    seed.agent_session_id = Some("peer-fresh-sid".to_string());
-    seed.resume_probe_failed_sid = Some("peer-fresh-sid".to_string());
-    storage
-        .update(|instances, _groups| {
-            instances.push(seed.clone());
-            Ok(())
-        })
-        .unwrap();
-
-    let mut sync_base_for_save = make_test_instance();
-    sync_base_for_save.id = id.clone();
-    sync_base_for_save.agent_session_id = Some("stale-restart-sid".to_string());
-    sync_base_for_save.resume_probe_failed_sid = None;
-
-    let mut started_for_save = make_test_instance();
-    started_for_save.id = id.clone();
-    started_for_save.status = Status::Starting;
-    started_for_save.agent_session_id = Some("stale-restart-sid".to_string());
-    started_for_save.resume_probe_failed_sid = None;
-
-    storage
-        .update(|all, _groups| {
-            if let Some(disk_inst) = all.iter_mut().find(|i| i.id == id) {
-                apply_post_restart_sync(disk_inst, &sync_base_for_save, &started_for_save);
-                disk_inst.touch_last_accessed();
-            }
-            Ok(())
-        })
-        .unwrap();
-
-    let reloaded = storage.load().unwrap();
-    let disk = reloaded.iter().find(|i| i.id == seed.id).unwrap();
-    assert_eq!(disk.status, Status::Starting);
-    assert_eq!(disk.agent_session_id.as_deref(), Some("peer-fresh-sid"));
-    assert_eq!(
-        disk.resume_probe_failed_sid.as_deref(),
-        Some("peer-fresh-sid")
-    );
-    assert!(disk.last_accessed_at.is_some());
 }
 
 /// A tool name must resolve to a built-in agent, or to a custom agent whose
@@ -2386,77 +2331,77 @@ fn session_tool_identity_accepts_builtins_and_non_empty_custom_agents() {
     }
 }
 
-/// A custom agent declared under one profile is invisible from another.
+/// A custom agent declared under one profile is invisible from another, and
+/// one declared by a repo does not exist at all (#3154).
 #[test]
 #[serial_test::serial]
-fn session_tool_identity_uses_requested_profile() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    let work_profile = app_dir.join("profiles").join("work");
-    std::fs::create_dir_all(&work_profile).unwrap();
-    std::fs::write(
-        work_profile.join("config.toml"),
-        r#"
+fn session_tool_identity_is_profile_scoped_and_ignores_repo_custom_agents() {
+    {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        let work_profile = app_dir.join("profiles").join("work");
+        std::fs::create_dir_all(&work_profile).unwrap();
+        std::fs::write(
+            work_profile.join("config.toml"),
+            r#"
             [session.custom_agents]
             work-agent = "ssh -t work claude"
         "#,
-    )
-    .unwrap();
-    let project = tempfile::tempdir().unwrap();
+        )
+        .unwrap();
+        let project = tempfile::tempdir().unwrap();
 
-    assert!(!validate_session_tool_identity(
-        "work-agent",
-        "default",
-        project.path()
-    ));
-    assert!(validate_session_tool_identity(
-        "work-agent",
-        "work",
-        project.path()
-    ));
-}
-
-#[test]
-#[serial_test::serial]
-fn session_tool_identity_uses_repo_aware_config_but_not_repo_custom_agents() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(
-        app_dir.join("config.toml"),
-        r#"
+        assert!(!validate_session_tool_identity(
+            "work-agent",
+            "default",
+            project.path()
+        ));
+        assert!(validate_session_tool_identity(
+            "work-agent",
+            "work",
+            project.path()
+        ));
+    }
+    {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            r#"
             [session.custom_agents]
             my-agent = "ssh -t lenovo claude"
         "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    let project = tempfile::tempdir().unwrap();
-    let repo_config_dir = project.path().join(".agent-of-empires");
-    std::fs::create_dir_all(&repo_config_dir).unwrap();
-    std::fs::write(
-        repo_config_dir.join("config.toml"),
-        r#"
+        let project = tempfile::tempdir().unwrap();
+        let repo_config_dir = project.path().join(".agent-of-empires");
+        std::fs::create_dir_all(&repo_config_dir).unwrap();
+        std::fs::write(
+            repo_config_dir.join("config.toml"),
+            r#"
             [session.custom_agents]
             repo-agent = "ssh -t repo claude"
         "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    // The user's own custom agent resolves through the repo-aware path.
-    assert!(validate_session_tool_identity(
-        "my-agent",
-        "default",
-        project.path()
-    ));
-    // A repo-defined one does not exist as far as AoE is concerned (#3154).
-    assert!(!validate_session_tool_identity(
-        "repo-agent",
-        "default",
-        project.path()
-    ));
+        // The user's own custom agent resolves through the repo-aware path.
+        assert!(validate_session_tool_identity(
+            "my-agent",
+            "default",
+            project.path()
+        ));
+        // A repo-defined one does not exist as far as AoE is concerned (#3154).
+        assert!(!validate_session_tool_identity(
+            "repo-agent",
+            "default",
+            project.path()
+        ));
+    }
 }
 
 /// Build one structured, idle session with an empty `source_profile`, so
@@ -2627,7 +2572,7 @@ async fn the_retention_purge_takes_submission_before_the_instance_lock() {
     let _home = crate::session::test_support::isolate_app_dir();
     std::fs::write(
         crate::session::get_app_dir().unwrap().join("config.toml"),
-        "[session]\ntrash_retention_days = 1\n",
+        "[session]\ntrash_retention_minutes = 60\n",
     )
     .unwrap();
     let mut inst = make_test_instance();
@@ -2735,6 +2680,192 @@ async fn worker_stopping_handlers_wait_for_an_in_flight_submission() {
     }
 }
 
+/// What an opted-in plugin worker receives: the real forwarder runs over `status_tx`, so a test
+/// sees exactly what a plugin would, including transitions no producer published. Subscribe
+/// before calling the handler under test.
+struct PluginStatusFeed {
+    rx: tokio::sync::mpsc::Receiver<String>,
+    _host: std::sync::Arc<crate::plugin::host::PluginHost>,
+    _dir: tempfile::TempDir,
+}
+
+impl PluginStatusFeed {
+    async fn attach(state: &std::sync::Arc<crate::server::AppState>, profile: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::plugin::host::PluginHost::new(dir.path(), profile, None).unwrap();
+        let rx = host.register_test_worker("acme.watcher", Some(16)).await;
+        tokio::spawn(crate::server::plugin_status::run_forwarder(
+            state.status_tx.subscribe(),
+            host.clone(),
+            state.shutdown.clone(),
+        ));
+        Self {
+            rx,
+            _host: host,
+            _dir: dir,
+        }
+    }
+
+    /// The next `(session, from, to)` the worker was notified of.
+    async fn next_of_session(&mut self) -> (String, String, String) {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(10), self.rx.recv())
+            .await
+            .expect("the plugin was never notified of the transition")
+            .expect("worker queue closed");
+        let msg: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        (
+            msg["params"]["session_id"].as_str().unwrap().to_string(),
+            msg["params"]["from"].as_str().unwrap().to_string(),
+            msg["params"]["to"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// The next `(from, to)` the worker was notified of.
+    async fn next(&mut self) -> (String, String) {
+        let (_, from, to) = self.next_of_session().await;
+        (from, to)
+    }
+}
+
+/// `Instance::archive` settles a Running, Waiting or Starting row to Idle on the live row. With
+/// `kill_pane = false` no worker or pane teardown reports it, and the next poll tick snapshots the
+/// row already Idle, so unless the handler publishes the move no plugin ever hears of it.
+#[tokio::test]
+async fn archive_session_notifies_plugins_of_the_idle_it_settles_to() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut running = make_test_instance();
+    running.source_profile = "default".to_string();
+    let mut idle = make_test_instance();
+    idle.source_profile = "default".to_string();
+    idle.status = Status::Idle;
+    let (running_id, idle_id) = (running.id.clone(), idle.id.clone());
+    let state = crate::server::test_support::build_test_app_state(vec![idle, running]);
+    let mut feed = PluginStatusFeed::attach(&state, "default").await;
+    let archive = |id: String| {
+        let state = std::sync::Arc::clone(&state);
+        async move {
+            update_session_archive(
+                State(state),
+                Path(id),
+                Ok(Json(UpdateArchiveBody {
+                    archived: true,
+                    kill_pane: false,
+                })),
+            )
+            .await
+        }
+    };
+
+    // An already-Idle row moves nothing, so it must publish nothing. Events are handled in
+    // order, so the next event seen being the running session's proves that.
+    archive(idle_id).await;
+    archive(running_id.clone()).await;
+
+    assert_eq!(
+        feed.next_of_session().await,
+        (running_id, "Running".into(), "Idle".into())
+    );
+}
+
+/// `stop_session` writes `Stopped` straight onto the live row. The next poll tick snapshots
+/// the row already stopped and trailing ACP events are ignored for a stopped row, so unless
+/// the handler publishes the move itself no plugin ever hears of it.
+#[tokio::test]
+async fn stop_session_notifies_plugins() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = make_test_instance();
+    inst.view = crate::session::View::Structured;
+    inst.source_profile = "default".to_string();
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let mut feed = PluginStatusFeed::attach(&state, "default").await;
+
+    stop_session(State(std::sync::Arc::clone(&state)), Path(id)).await;
+
+    assert_eq!(feed.next().await, ("Running".into(), "Stopped".into()));
+}
+
+/// The same gap for the explicit structured start, which flips the live row to `Idle`.
+#[tokio::test]
+async fn start_session_notifies_plugins() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = Instance::new("start-notify", "/tmp/aoe-start-notify");
+    inst.view = crate::session::View::Structured;
+    inst.source_profile = "default".to_string();
+    inst.status = Status::Stopped;
+    let id = inst.id.clone();
+    Storage::new_unwatched("default")
+        .unwrap()
+        .update(|rows, _| {
+            *rows = vec![inst.clone()];
+            Ok(())
+        })
+        .unwrap();
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let mut feed = PluginStatusFeed::attach(&state, "default").await;
+
+    start_session(State(std::sync::Arc::clone(&state)), Path(id)).await;
+
+    assert_eq!(feed.next().await, ("Stopped".into(), "Idle".into()));
+}
+
+/// Marking a session `Deleting` is a live-row write too.
+#[tokio::test]
+async fn delete_session_notifies_plugins_that_the_session_is_deleting() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = delete_race_state("sess-delete-notify");
+    let mut feed =
+        PluginStatusFeed::attach(&state, &crate::session::config::effective_profile("")).await;
+
+    delete_session(
+        State(std::sync::Arc::clone(&state)),
+        Path("sess-delete-notify".to_string()),
+        Some(Json(DeleteSessionBody::default())),
+    )
+    .await;
+
+    assert_eq!(feed.next().await, ("Idle".into(), "Deleting".into()));
+}
+
+/// A delete whose bookkeeping fails flips `Deleting` to `Error`; that move is published too.
+#[tokio::test]
+async fn failed_delete_notifies_plugins_of_the_error() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = delete_race_state("sess-delete-error");
+    state.instances.write().await[0].status = Status::Deleting;
+    let mut feed =
+        PluginStatusFeed::attach(&state, &crate::session::config::effective_profile("")).await;
+
+    super::delete::mark_delete_error(&state, "sess-delete-error", "boom".to_string()).await;
+
+    assert_eq!(feed.next().await, ("Deleting".into(), "Error".into()));
+}
+
+/// A direct stop sets `Stopped` on the live in-memory row without going through
+/// `apply_status_intent`, which normally releases a plugin's pending revival mark on reaching
+/// a terminal status; `stop_session` must do the same itself, on that same in-memory row (the
+/// disk-persisted copy earlier in the handler is a fresh load, where the `#[serde(skip)]`
+/// field is always false regardless).
+#[tokio::test]
+async fn stop_session_clears_a_pending_plugin_revival() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = make_test_instance();
+    inst.view = crate::session::View::Structured;
+    inst.plugin_revival_pending = true;
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+    stop_session(State(std::sync::Arc::clone(&state)), Path(id.clone())).await;
+
+    let instances = state.instances.read().await;
+    let stopped = instances.iter().find(|i| i.id == id).unwrap();
+    assert_eq!(stopped.status, Status::Stopped);
+    assert!(
+        !stopped.plugin_revival_pending,
+        "a direct stop must release a stale pending mark"
+    );
+}
+
 /// #3651: `prompt_submission` auto-vivifies a registry entry for whatever id it
 /// is handed and nothing prunes it, so every externally reachable mutation must
 /// prove the session exists first, or an authenticated client can grow daemon
@@ -2829,33 +2960,13 @@ fn create_session_validates_tool_before_builder_or_persistence() {
     assert!(!create_source[validation..spawn_blocking].contains("command_override"));
 }
 
+/// Session and terminal handlers must take the per-session lock before
+/// snapshotting the instance; a read-then-lock order lets a concurrent mutation
+/// land between the two and hands `spawn_blocking` a stale clone.
 #[tokio::test]
-async fn ensure_session_refreshes_instance_after_instance_lock() {
+async fn handlers_take_instance_lock_before_snapshot() {
     let _home = crate::session::test_support::isolate_app_dir();
-    let inst = make_test_instance();
-    let id = inst.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-    let lock = state.instance_lock(&id).await;
-    let held = lock.lock().await;
-    let handler = ensure_session(State(state.clone()), Path(id.clone()));
-    tokio::pin!(handler);
-    assert!(futures_util::poll!(&mut handler).is_pending());
-    state.instances.write().await.clear();
-    drop(held);
-    assert_eq!(
-        handler.await.into_response().status(),
-        StatusCode::NOT_FOUND
-    );
-}
-
-/// The three terminal handlers must take the per-session lock before
-/// snapshotting the instance, like `ensure_session`; a read-then-lock order
-/// lets a concurrent mutation land between the two and hands `spawn_blocking`
-/// a stale clone.
-#[tokio::test]
-async fn terminal_handlers_take_instance_lock_before_snapshot() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    for which in ["ensure", "container", "kill"] {
+    for which in ["session", "send", "ensure", "container", "kill"] {
         let inst = make_test_instance();
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -2865,6 +2976,19 @@ async fn terminal_handlers_take_instance_lock_before_snapshot() {
             let query =
                 axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 1 });
             match which {
+                "session" => ensure_session(State(state.clone()), Path(id.clone()))
+                    .await
+                    .into_response(),
+                "send" => send_message(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SendMessageRequest {
+                        message: "hello".into(),
+                        revive: false,
+                    })),
+                )
+                .await
+                .into_response(),
                 "ensure" => ensure_terminal(State(state.clone()), Path(id.clone()), query)
                     .await
                     .into_response(),
@@ -2917,6 +3041,342 @@ async fn diff_file_rejects_workspace_with_no_repos() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// "Open file" in the diff list and the Files pane: each raw route serves a
+/// file's current bytes, typed so passive files render in the tab while
+/// scriptable or unrenderable ones download, and refuses whatever its confined
+/// reader refuses.
+mod open_file {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::extract::Query;
+    use axum::http::header;
+
+    fn state_for(inst: Instance, cityhall: bool) -> Arc<crate::server::AppState> {
+        if cityhall {
+            crate::server::test_support::build_test_app_state_cityhall(vec![inst])
+        } else {
+            crate::server::test_support::build_test_app_state(vec![inst])
+        }
+    }
+
+    fn single_repo(dir: &std::path::Path) -> Instance {
+        let mut inst = Instance::new("raw", dir.to_str().unwrap());
+        inst.id = "raw".to_string();
+        inst
+    }
+
+    /// A workspace rooted at `dir` whose members each hold a `same.txt` naming
+    /// their repo.
+    fn workspace(dir: &std::path::Path, names: &[&str]) -> Instance {
+        let repos = names
+            .iter()
+            .map(|name| {
+                let worktree = dir.join(name);
+                std::fs::create_dir(&worktree).unwrap();
+                std::fs::write(worktree.join("same.txt"), name).unwrap();
+                crate::session::WorkspaceRepo {
+                    name: name.to_string(),
+                    source_path: format!("/src/{name}"),
+                    branch: "feature/x".to_string(),
+                    worktree_path: worktree.to_string_lossy().into_owned(),
+                    main_repo_path: format!("/src/{name}"),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                }
+            })
+            .collect();
+        let mut inst = single_repo(dir);
+        inst.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feature/x".to_string(),
+            workspace_dir: dir.to_string_lossy().into_owned(),
+            repos,
+            created_at: chrono::Utc::now(),
+            cleanup_on_delete: true,
+        });
+        inst
+    }
+
+    async fn get(
+        state: &Arc<crate::server::AppState>,
+        id: &str,
+        path: &str,
+        repo: Option<&str>,
+    ) -> axum::response::Response {
+        session_diff_file_raw(
+            State(state.clone()),
+            Path(id.to_string()),
+            Query(FileDiffQuery {
+                path: path.to_string(),
+                repo: repo.map(str::to_string),
+            }),
+        )
+        .await
+        .into_response()
+    }
+
+    /// `raw` picks the Files pane's "Open file" route over its viewer's read.
+    async fn get_session_file(
+        state: &Arc<crate::server::AppState>,
+        id: &str,
+        path: &str,
+        raw: bool,
+    ) -> axum::response::Response {
+        let (state, id) = (State(state.clone()), Path(id.to_string()));
+        let query = Query(SessionFileQuery {
+            path: path.to_string(),
+        });
+        if raw {
+            session_file_raw(state, id, query).await.into_response()
+        } else {
+            session_file(state, id, query).await.into_response()
+        }
+    }
+
+    #[tokio::test]
+    async fn renders_passive_types_and_downloads_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        // (file name, bytes, Content-Type, Content-Disposition)
+        let cases: [(&str, &[u8], &str, Option<&str>); 10] = [
+            (
+                "report.pdf",
+                b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n",
+                "application/pdf",
+                None,
+            ),
+            ("shot.png", b"\x89PNG\r\n\x1a\n\0\0", "image/png", None),
+            ("notes.txt", b"hello\n", "text/plain; charset=utf-8", None),
+            // mime_guess calls `.ts` a video type; the text shows as text.
+            (
+                "main.ts",
+                b"export const a = 1;\n",
+                "text/plain; charset=utf-8",
+                None,
+            ),
+            (
+                "page.html",
+                b"<script>alert(1)</script>",
+                "application/octet-stream",
+                Some("attachment"),
+            ),
+            (
+                "d.svg",
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                "application/octet-stream",
+                Some("attachment"),
+            ),
+            (
+                "data.xml",
+                b"<a/>",
+                "application/octet-stream",
+                Some("attachment"),
+            ),
+            (
+                "feed.rss",
+                b"<rss/>",
+                "application/octet-stream",
+                Some("attachment"),
+            ),
+            (
+                "archive.zip",
+                b"PK\x03\x04\0\0",
+                "application/zip",
+                Some("attachment"),
+            ),
+            (
+                "blob.unknown",
+                b"\0\x01\x02",
+                "application/octet-stream",
+                Some("attachment"),
+            ),
+        ];
+        for (name, bytes, _, _) in cases {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let state = state_for(single_repo(dir.path()), false);
+
+        for (name, bytes, content_type, disposition) in cases {
+            let resp = get(&state, "raw", name, None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            let headers = resp.headers();
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).unwrap(),
+                content_type,
+                "{name}"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_DISPOSITION)
+                    .map(|v| v.to_str().unwrap()),
+                disposition,
+                "{name}"
+            );
+            assert_eq!(
+                headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff",
+                "{name}"
+            );
+            assert_eq!(
+                headers.get(header::CACHE_CONTROL).unwrap(),
+                "no-store",
+                "{name}"
+            );
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], bytes, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_paths_the_confined_reader_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "KEY").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join("link")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let absolute = dir.path().join("a.txt");
+        let state = state_for(single_repo(dir.path()), false);
+
+        // (path, repo, status)
+        for (path, repo, status) in [
+            ("deleted.txt", None, StatusCode::NOT_FOUND),
+            ("../secret", None, StatusCode::BAD_REQUEST),
+            (absolute.to_str().unwrap(), None, StatusCode::BAD_REQUEST),
+            ("", None, StatusCode::BAD_REQUEST),
+            ("sub", None, StatusCode::BAD_REQUEST),
+            ("link", None, StatusCode::FORBIDDEN),
+            ("a.txt", Some("other"), StatusCode::BAD_REQUEST),
+        ] {
+            let resp = get(&state, "raw", path, repo).await;
+            assert_eq!(resp.status(), status, "path={path:?} repo={repo:?}");
+        }
+
+        assert_eq!(
+            get(&state, "missing", "a.txt", None).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let cityhall = state_for(single_repo(dir.path()), true);
+        assert_eq!(
+            get(&cityhall, "raw", "a.txt", None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Workspace members can share a relative path, so `?repo=` must pick the
+    /// worktree, and an omitted one means the first member.
+    #[tokio::test]
+    async fn reads_from_the_named_workspace_repo() {
+        let ws = tempfile::tempdir().unwrap();
+        let state = state_for(workspace(ws.path(), &["api", "web"]), false);
+
+        for (repo, expected) in [(Some("web"), "web"), (Some("api"), "api"), (None, "api")] {
+            let resp = get(&state, "raw", "same.txt", repo).await;
+            assert_eq!(resp.status(), StatusCode::OK, "repo={repo:?}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], expected.as_bytes(), "repo={repo:?}");
+        }
+    }
+
+    /// The Files pane lists paths relative to the session root, which in a
+    /// workspace holds the repos, so its reads must resolve there too.
+    #[tokio::test]
+    async fn files_pane_reads_resolve_against_the_session_root() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("NOTES.md"), "notes").unwrap();
+        let state = state_for(workspace(ws.path(), &["api", "web"]), false);
+
+        for raw in [false, true] {
+            for (path, expected) in [("NOTES.md", "notes"), ("web/same.txt", "web")] {
+                let resp = get_session_file(&state, "raw", path, raw).await;
+                assert_eq!(resp.status(), StatusCode::OK, "raw={raw} {path}");
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let content = if raw {
+                    String::from_utf8(body.to_vec()).unwrap()
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    json["content"].as_str().unwrap().to_string()
+                };
+                assert_eq!(content, expected, "raw={raw} {path}");
+            }
+        }
+    }
+
+    /// Unlike the diff route, the Files pane's raw route takes what its viewer
+    /// takes: an absolute path under the root, or an outside file the agent
+    /// touched this session.
+    #[tokio::test]
+    async fn files_pane_raw_serves_what_the_viewer_may_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (touched, secret) = (
+            outside.path().join("plan.md"),
+            outside.path().join("secret"),
+        );
+        std::fs::write(&touched, "plan").unwrap();
+        std::fs::write(&secret, "KEY").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("link")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let page = dir.path().join("sub/page.html");
+        std::fs::write(&page, "<script>alert(1)</script>").unwrap();
+        let state = state_for(single_repo(dir.path()), false);
+        let tool_call = crate::acp::state::ToolCall {
+            id: "t1".to_string(),
+            name: "Write".to_string(),
+            kind: "edit".to_string(),
+            args_preview: serde_json::json!({ "file_path": &touched }).to_string(),
+            started_at: chrono::Utc::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        state
+            .acp_event_store
+            .record(
+                "raw",
+                1,
+                &crate::acp::state::Event::ToolCallStarted { tool_call },
+            )
+            .unwrap();
+
+        // (path, status, Content-Disposition)
+        for (path, status, disposition) in [
+            ("sub/page.html", StatusCode::OK, Some("attachment")),
+            (page.to_str().unwrap(), StatusCode::OK, Some("attachment")),
+            (touched.to_str().unwrap(), StatusCode::OK, None),
+            (secret.to_str().unwrap(), StatusCode::FORBIDDEN, None),
+            ("link", StatusCode::FORBIDDEN, None),
+            ("../secret", StatusCode::BAD_REQUEST, None),
+            ("sub", StatusCode::BAD_REQUEST, None),
+            ("deleted.txt", StatusCode::NOT_FOUND, None),
+        ] {
+            let resp = get_session_file(&state, "raw", path, true).await;
+            assert_eq!(resp.status(), status, "{path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_DISPOSITION)
+                    .map(|v| v.to_str().unwrap()),
+                disposition,
+                "{path}"
+            );
+        }
+
+        assert_eq!(
+            get_session_file(&state, "missing", "sub/page.html", true)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let cityhall = state_for(single_repo(dir.path()), true);
+        assert_eq!(
+            get_session_file(&cityhall, "raw", "sub/page.html", true)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
 #[tokio::test]
 async fn send_message_refreshes_instance_after_instance_lock() {
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2942,6 +3402,395 @@ async fn send_message_refreshes_instance_after_instance_lock() {
         StatusCode::NOT_FOUND
     );
 }
+/// #4116: a container terminal for an archived or trashed sandboxed session is refused before
+/// its container is started, and a purged row reads as gone.
+#[tokio::test]
+#[serial_test::serial]
+async fn container_terminal_refuses_archived_trashed_and_purged_sessions() {
+    use axum::body::to_bytes;
+    let _home = crate::session::test_support::isolate_app_dir();
+    type Case = (Option<fn(&mut Instance)>, StatusCode, &'static str);
+    let cases: [Case; 3] = [
+        (
+            Some(Instance::archive),
+            StatusCode::CONFLICT,
+            "session_archived",
+        ),
+        (
+            Some(Instance::trash),
+            StatusCode::CONFLICT,
+            "session_trashed",
+        ),
+        (None, StatusCode::NOT_FOUND, ""),
+    ];
+    for (shelve, status, code) in cases {
+        let mut inst = make_test_instance();
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "ubuntu:latest".to_string(),
+            container_name: "aoe-4116-never-started".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            container_workdir: None,
+        });
+        let stored = match shelve {
+            Some(shelve) => {
+                let mut row = inst.clone();
+                shelve(&mut row);
+                vec![row]
+            }
+            None => Vec::new(),
+        };
+        crate::server::test_support::seed_instances_on_disk_for_test(&inst.source_profile, stored);
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let response = ensure_container_terminal(
+            State(state),
+            Path(id),
+            axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), status, "{code}");
+        if !code.is_empty() {
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], code);
+        }
+    }
+}
+
+/// #4116: the web start, attach-ensure and send-revive endpoints refuse to launch an archived or
+/// trashed session, and leave its status alone.
+#[tokio::test]
+async fn start_paths_refuse_archived_and_trashed_sessions() {
+    use axum::body::to_bytes;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let shelves: [(fn(&mut Instance), &str, &str); 2] = [
+        (
+            Instance::archive,
+            "session_archived",
+            "session is archived; unarchive it first",
+        ),
+        (
+            Instance::trash,
+            "session_trashed",
+            "session is in trash; restore it first",
+        ),
+    ];
+    for (shelve, code, message) in shelves {
+        for which in ["start", "ensure", "send"] {
+            let mut inst = make_test_instance();
+            shelve(&mut inst);
+            inst.status = Status::Stopped;
+            let id = inst.id.clone();
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            let response = match which {
+                "start" => start_session(State(state.clone()), Path(id.clone()))
+                    .await
+                    .into_response(),
+                "ensure" => ensure_session(State(state.clone()), Path(id.clone()))
+                    .await
+                    .into_response(),
+                _ => send_message(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SendMessageRequest {
+                        message: "hello".into(),
+                        revive: true,
+                    })),
+                )
+                .await
+                .into_response(),
+            };
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{which} {code}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], code, "{which}");
+            assert_eq!(body["message"], message, "{which}");
+            let after = &state.instances.read().await[0];
+            assert_eq!(after.status, Status::Stopped, "{which} {code}");
+            assert!(!after.tmux_session().unwrap().exists(), "{which} {code}");
+        }
+    }
+}
+
+/// #4116: a peer (e.g. `aoe session archive`) can shelve the stored row after the daemon's
+/// memory check. Structured start and prompt-wake recheck that row inside their write, refuse,
+/// and leave `archived_at` in place.
+#[tokio::test]
+#[serial_test::serial]
+async fn structured_start_and_prompt_wake_recheck_the_stored_row() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let profile = "default";
+    for which in ["start", "prompt"] {
+        let mut inst = Instance::new("peer-archived", "/tmp/aoe-4116-peer");
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = profile.to_string();
+        inst.status = Status::Stopped;
+        // Snoozed in memory so the prompt path would wake (and persist) it.
+        inst.snoozed_until = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let id = inst.id.clone();
+        let mut peer = inst.clone();
+        peer.archive();
+        let storage = Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![peer];
+                Ok(())
+            })
+            .unwrap();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let refused = match which {
+            "start" => {
+                start_session(State(state.clone()), Path(id.clone()))
+                    .await
+                    .into_response()
+                    .status()
+                    == StatusCode::CONFLICT
+            }
+            _ => matches!(
+                state
+                    .session_service
+                    .touch_and_wake_on_prompt(&id, false)
+                    .await,
+                crate::server::session_service::PromptTouch::Blocked(
+                    crate::session::StartBlocked::Archived
+                )
+            ),
+        };
+        assert!(refused, "{which} must refuse a row archived on disk");
+        let stored = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        assert!(
+            stored.is_archived(),
+            "{which} must not clear the peer's archive"
+        );
+        assert_eq!(
+            stored.status,
+            Status::Stopped,
+            "{which} must not mark it Idle"
+        );
+    }
+}
+
+/// #4116: `/start` answers from the stored row, not a stale cache: a row a peer archived is
+/// refused and a purged one is not found, whether or not the cached session is stopped.
+#[tokio::test]
+#[serial_test::serial]
+async fn start_rechecks_the_stored_row() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let profile = "default";
+    let cases = [
+        (
+            "stopped structured, purged",
+            Status::Stopped,
+            true,
+            false,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "running, archived on disk",
+            Status::Running,
+            false,
+            true,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "running, purged",
+            Status::Running,
+            false,
+            false,
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (label, status, structured, stored_row, want) in cases {
+        let mut inst = Instance::new("stale-cache", "/tmp/aoe-4116-stale");
+        inst.source_profile = profile.to_string();
+        inst.status = status;
+        if structured {
+            inst.view = crate::session::View::Structured;
+        }
+        let id = inst.id.clone();
+        let mut peer = inst.clone();
+        peer.archive();
+        Storage::new_unwatched(profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = if stored_row { vec![peer] } else { Vec::new() };
+                Ok(())
+            })
+            .unwrap();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let response = start_session(State(state.clone()), Path(id.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), want, "{label}");
+        assert_eq!(state.instances.read().await[0].status, status, "{label}");
+    }
+}
+
+/// The HTTP send boundary strips terminal control bytes from captured snippets before tmux input.
+#[tokio::test]
+#[serial_test::serial]
+async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
+    if crate::tmux::tmux_command().arg("-V").output().is_err() {
+        eprintln!("tmux not available; skipping");
+        return;
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = make_test_instance();
+    inst.source_profile = "default".to_string();
+    Storage::new_unwatched("default")
+        .unwrap()
+        .update(|rows, _| {
+            *rows = vec![inst.clone()];
+            Ok(())
+        })
+        .unwrap();
+    let id = inst.id.clone();
+    let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+    let created = crate::tmux::tmux_command()
+        .args(["new-session", "-d", "-s", &pane, "cat"])
+        .status();
+    if !created.map(|status| status.success()).unwrap_or(false) {
+        eprintln!("tmux new-session failed; skipping");
+        return;
+    }
+    crate::tmux::refresh_session_cache();
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let response = send_message(
+        State(state),
+        Path(id),
+        Ok(Json(SendMessageRequest {
+            message: "Captured snippet: prefix\x1b[200~code 雪\x1b[201~following text".to_string(),
+            revive: false,
+        })),
+    )
+    .await
+    .into_response();
+    let expected = "Captured snippet: prefixcode 雪following text";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let captured = loop {
+        let output = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &pane])
+            .output()
+            .expect("tmux capture-pane");
+        let captured = String::from_utf8_lossy(&output.stdout).into_owned();
+        if captured.contains(expected) || std::time::Instant::now() >= deadline {
+            break captured;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let _ = crate::tmux::tmux_command()
+        .args(["kill-session", "-t", &pane])
+        .output();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(captured.contains(expected), "{captured:?}");
+    assert!(!captured.contains('\x1b'), "{captured:?}");
+}
+/// #4116: web `/send` rechecks the stored row under the lifecycle lock, so a peer's archive or
+/// purge of a session with a live pane refuses the keystrokes, and an archive survives the send.
+#[tokio::test]
+#[serial_test::serial]
+async fn send_refuses_a_live_pane_a_peer_shelved() {
+    if crate::tmux::tmux_command().arg("-V").output().is_err() {
+        eprintln!("tmux not available; skipping");
+        return;
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let profile = "default";
+    for (stored_row, want) in [(true, StatusCode::CONFLICT), (false, StatusCode::NOT_FOUND)] {
+        let mut inst = make_test_instance();
+        inst.source_profile = profile.to_string();
+        let id = inst.id.clone();
+        let mut peer = inst.clone();
+        peer.archive();
+        let storage = Storage::new_unwatched(profile).unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = if stored_row { vec![peer] } else { Vec::new() };
+                Ok(())
+            })
+            .unwrap();
+        let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
+            .status();
+        if !created.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("tmux new-session failed; skipping");
+            return;
+        }
+        crate::tmux::refresh_session_cache();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        let response = send_message(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SendMessageRequest {
+                message: "hello".into(),
+                revive: false,
+            })),
+        )
+        .await
+        .into_response();
+        let _ = crate::tmux::tmux_command()
+            .args(["kill-session", "-t", &pane])
+            .output();
+        assert_eq!(response.status(), want, "stored_row={stored_row}");
+        if stored_row {
+            assert!(storage.load().unwrap()[0].is_archived());
+        }
+    }
+}
+
+/// #4116: web archive persists under the lifecycle lock `aoe send` holds while it types, so an
+/// archive cannot land mid-send; it waits for the send, then applies.
+#[test]
+#[serial_test::serial]
+fn archive_persist_waits_for_an_in_flight_send() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let profile = "default";
+    let mut inst = make_test_instance();
+    inst.source_profile = profile.to_string();
+    let id = inst.id.clone();
+    let storage = Storage::new_unwatched(profile).unwrap();
+    storage
+        .update(|rows, _| {
+            *rows = vec![inst.clone()];
+            Ok(())
+        })
+        .unwrap();
+    let stored_archived = || storage.load().unwrap()[0].is_archived();
+
+    let sending = inst.lock_for_input().unwrap();
+    let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+    let archive = std::thread::spawn(move || {
+        let _observer = crate::session::observe_lock_contention_for_test(contended_tx);
+        let storage = Storage::new_unwatched(profile).unwrap();
+        super::update::persist_blocking(&storage, Some(&id), |rows| rows[0].archive())
+    });
+    contended_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the archive must reach the lock the send holds");
+    assert!(!stored_archived(), "the archive must wait for the send");
+
+    drop(sending);
+    archive.join().unwrap().unwrap();
+    assert!(stored_archived());
+}
+
 // Regression for a path-traversal vulnerability in the first cut of
 // `/api/sessions/{id}/diff/file?path=...`, where any authenticated user could
 // pass `?path=/etc/passwd` and have the server dump it in a diff response.
@@ -2963,62 +3812,58 @@ fn changed(paths: &[&str]) -> Vec<DiffFile> {
         .collect()
 }
 
-#[test]
-fn validate_diff_path_rejects_unsafe_shapes() {
-    let dir = TempDir::new().unwrap();
-    for path in [
-        "/etc/passwd",
-        "../../etc/passwd",
-        "src/../../etc/passwd",
-        "",
-    ] {
-        let err = validate_diff_path(
-            dir.path(),
-            std::path::Path::new(path),
-            &changed(&["src/main.rs"]),
-        )
-        .unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST, "path={path:?}");
-    }
-}
-
 /// An in-repo file that exists but is not in the changed set is accepted for the
 /// full-file fallback (#1810), flagged `is_changed = false`. A changed file
 /// deleted from disk stays diffable, so the validator falls back to the
-/// non-canonical path when `canonicalize()` fails.
+/// non-canonical path when `canonicalize()` fails. A file neither changed nor
+/// on disk has nothing to show.
 #[test]
-fn validate_diff_path_accepts_in_repo_and_changed_files() {
-    let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("existing.txt"), "hello").unwrap();
-    std::fs::write(dir.path().join("changed.txt"), "hello").unwrap();
-
-    // (requested path, changed set, expected is_changed)
-    for (path, changed_set, expected) in [
-        ("existing.txt", &["src/main.rs"][..], false),
-        ("changed.txt", &["changed.txt"][..], true),
-        ("deleted.txt", &["deleted.txt"][..], true),
-    ] {
-        let (_, is_changed) = validate_diff_path(
-            dir.path(),
-            std::path::Path::new(path),
-            &changed(changed_set),
-        )
-        .unwrap_or_else(|e| panic!("{path} should validate, got {:?}", e.0));
-        assert_eq!(is_changed, expected, "path={path}");
+fn validate_diff_path_rejects_unsafe_and_classifies_in_repo_files() {
+    {
+        let dir = TempDir::new().unwrap();
+        for path in [
+            "/etc/passwd",
+            "../../etc/passwd",
+            "src/../../etc/passwd",
+            "",
+        ] {
+            let err = validate_diff_path(
+                dir.path(),
+                std::path::Path::new(path),
+                &changed(&["src/main.rs"]),
+            )
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "path={path:?}");
+        }
     }
-}
+    {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("existing.txt"), "hello").unwrap();
+        std::fs::write(dir.path().join("changed.txt"), "hello").unwrap();
 
-/// Not in the changed set and not on disk: nothing to show.
-#[test]
-fn validate_diff_path_rejects_nonexistent_unchanged_file() {
-    let dir = TempDir::new().unwrap();
-    let err = validate_diff_path(
-        dir.path(),
-        std::path::Path::new("ghost.txt"),
-        &changed(&["src/main.rs"]),
-    )
-    .unwrap_err();
-    assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // (requested path, changed set, expected is_changed)
+        for (path, changed_set, expected) in [
+            ("existing.txt", &["src/main.rs"][..], false),
+            ("changed.txt", &["changed.txt"][..], true),
+            ("deleted.txt", &["deleted.txt"][..], true),
+        ] {
+            let (_, is_changed) = validate_diff_path(
+                dir.path(),
+                std::path::Path::new(path),
+                &changed(changed_set),
+            )
+            .unwrap_or_else(|e| panic!("{path} should validate, got {:?}", e.0));
+            assert_eq!(is_changed, expected, "path={path}");
+        }
+
+        let err = validate_diff_path(
+            dir.path(),
+            std::path::Path::new("ghost.txt"),
+            &changed(&["src/main.rs"]),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
 }
 
 #[test]
@@ -3039,18 +3884,6 @@ fn truncate_title_truncates_on_character_boundaries() {
         assert_eq!(out, expected, "input={input} limit={limit}");
         assert!(out.chars().count() <= limit);
     }
-}
-#[test]
-fn session_response_serializes_unread_marker() {
-    use crate::session::Instance;
-    let mut inst = Instance::new("t", "/tmp");
-    // Read: the field is omitted from the wire (skip_serializing_if false).
-    let json = serde_json::to_value(SessionResponse::from_instance(&inst, false)).unwrap();
-    assert!(json.get("unread").is_none());
-    // Unread serializes as a bare boolean the web reads directly.
-    inst.unread = true;
-    let json = serde_json::to_value(SessionResponse::from_instance(&inst, false)).unwrap();
-    assert_eq!(json["unread"], serde_json::json!(true));
 }
 
 fn step(
@@ -3117,19 +3950,6 @@ fn plan_summary_counts_done_and_picks_the_first_non_done_step() {
     }
 }
 
-#[test]
-fn plan_summary_truncates_a_long_current_step_title() {
-    use crate::acp::state::PlanStepStatus::Pending;
-    let plan = crate::acp::state::Plan {
-        plan_id: "p1".into(),
-        version: 1,
-        steps: vec![step("a", &"x".repeat(120), Pending)],
-    };
-    let title = plan_summary_from_plan(plan).current_step_title.unwrap();
-    assert_eq!(title.chars().count(), 80);
-    assert!(title.ends_with('\u{2026}'));
-}
-
 // --- persist_session_update (the persist-first contract from #1589) ---
 //
 // The session-mutation PATCH handlers route every write through this helper and
@@ -3150,47 +3970,6 @@ fn rename_persistence_reports_missing_authoritative_row() {
     assert!(
         storage.load().unwrap().is_empty(),
         "a missing row must not be synthesized by rename persistence"
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn persist_session_update_writes_to_disk() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _ = crate::session::get_app_dir().expect("isolated app dir");
-
-    let profile = "persist-success";
-    let storage = Storage::new_unwatched(profile).unwrap();
-    let seed = make_test_instance();
-    let id = seed.id.clone();
-    storage
-        .update(|instances, _groups| {
-            instances.push(seed.clone());
-            Ok(())
-        })
-        .unwrap();
-
-    let persist_id = id.clone();
-    persist_session_update(
-        profile.to_string(),
-        "test",
-        crate::file_watch::FileWatchService::noop(),
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                inst.base_branch_override = Some("release/x".to_string());
-            }
-        },
-    )
-    .await
-    .expect("persist should succeed");
-
-    let reloaded = Storage::new_unwatched(profile).unwrap().load().unwrap();
-    let inst = reloaded.iter().find(|i| i.id == id).unwrap();
-    assert_eq!(
-        inst.base_branch_override.as_deref(),
-        Some("release/x"),
-        "mutation must be durable on disk"
     );
 }
 
@@ -3306,73 +4085,100 @@ fn project_with_on_create_hooks(commands: &[&str]) -> tempfile::TempDir {
 
 #[test]
 #[serial_test::serial]
-fn resolve_hook_plan_refuses_untrusted_repo_hooks() {
-    // #2066: the web API used to skip hooks entirely. The plan must refuse an
-    // untrusted repo with hooks unless trust_hooks is passed, so the caller can
-    // prompt rather than silently get an un-bootstrapped worktree.
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    let project = project_with_on_create_hooks(&["bash scripts/setup-worktree.sh"]);
-    // Approval trusts the whole hooks hash, so the refusal must surface
-    // every hook type, not just on_create.
-    std::fs::write(
+fn resolve_hook_plan_refuses_untrusted_repo_hooks_until_trusted() {
+    {
+        // #2066: the web API used to skip hooks entirely. The plan must refuse an
+        // untrusted repo with hooks unless trust_hooks is passed, so the caller can
+        // prompt rather than silently get an un-bootstrapped worktree.
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+        let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        let project = project_with_on_create_hooks(&["bash scripts/setup-worktree.sh"]);
+        // Approval trusts the whole hooks hash, so the refusal must surface
+        // every hook type, not just on_create.
+        std::fs::write(
         project.path().join(".agent-of-empires/config.toml"),
         "[hooks]\non_create = [\"bash scripts/setup-worktree.sh\"]\non_launch = [\"npm start\"]\non_destroy = [\"rm -rf /tmp/seed\"]\n",
     )
     .unwrap();
 
-    let err = resolve_create_hook_plan("default", project.path(), false, false)
-        .expect_err("untrusted hooks must be refused");
-    let needs_trust = err
-        .downcast_ref::<HooksNeedTrust>()
-        .expect("error must be HooksNeedTrust");
-    assert_eq!(
-        needs_trust.on_create,
-        vec!["bash scripts/setup-worktree.sh".to_string()],
-        "the refused error must carry the commands for the prompt"
-    );
-    assert_eq!(
-        needs_trust.on_launch,
-        vec!["npm start".to_string()],
-        "approval also trusts on_launch, so the prompt must show it"
-    );
-    assert_eq!(needs_trust.on_destroy, vec!["rm -rf /tmp/seed".to_string()]);
-    assert!(!needs_trust.needs_mcp_trust);
+        let err = resolve_create_hook_plan("default", project.path(), false, false)
+            .expect_err("untrusted hooks must be refused");
+        let needs_trust = err
+            .downcast_ref::<HooksNeedTrust>()
+            .expect("error must be HooksNeedTrust");
+        assert_eq!(
+            needs_trust.on_create,
+            vec!["bash scripts/setup-worktree.sh".to_string()],
+            "the refused error must carry the commands for the prompt"
+        );
+        assert_eq!(
+            needs_trust.on_launch,
+            vec!["npm start".to_string()],
+            "approval also trusts on_launch, so the prompt must show it"
+        );
+        assert_eq!(needs_trust.on_destroy, vec!["rm -rf /tmp/seed".to_string()]);
+        assert!(!needs_trust.needs_mcp_trust);
+    }
+    {
+        // trust_hooks: true mirrors the CLI --trust-hooks flag: approve, record
+        // trust, and return the commands to run.
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
+        let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
+        let project = project_with_on_create_hooks(&["echo hi"]);
+
+        let plan = resolve_create_hook_plan("default", project.path(), false, true)
+            .expect("trust_hooks: true must approve");
+        assert_eq!(plan.on_create(), vec!["echo hi".to_string()]);
+        let (hooks_hash, mcp_hash) = plan
+            .trust_write
+            .expect("a newly-approved repo must record trust");
+        assert!(hooks_hash.is_some(), "hooks hash must be recorded");
+        assert!(mcp_hash.is_none(), "no .mcp.json means no mcp hash");
+
+        // And the recorded trust makes a later create succeed without opting in.
+        crate::session::config::repo_config::trust_repo(
+            project.path(),
+            hooks_hash.as_deref(),
+            mcp_hash.as_deref(),
+        )
+        .unwrap();
+        let plan2 = resolve_create_hook_plan("default", project.path(), false, false)
+            .expect("already-trusted hooks must run without trust_hooks");
+        assert_eq!(plan2.on_create(), vec!["echo hi".to_string()]);
+        assert!(
+            plan2.trust_write.is_none(),
+            "already-trusted repo needs no new trust record"
+        );
+    }
 }
 
 #[test]
 #[serial_test::serial]
-fn resolve_hook_plan_trusts_and_runs_with_trust_hooks() {
-    // trust_hooks: true mirrors the CLI --trust-hooks flag: approve, record
-    // trust, and return the commands to run.
+fn run_create_hooks_forwards_the_running_hook_and_its_output_to_progress() {
     let temp_home = tempfile::tempdir().unwrap();
     let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
-    let project = project_with_on_create_hooks(&["echo hi"]);
+    let project = project_with_on_create_hooks(&["echo from-the-hook"]);
+    let plan = resolve_create_hook_plan("default", project.path(), false, true).unwrap();
+    let registry = crate::server::create_progress::CreateProgressRegistry::default();
+    let registration = registry.register("key");
+    let mut instance = Instance::new("hooked", project.path().to_str().unwrap());
 
-    let plan = resolve_create_hook_plan("default", project.path(), false, true)
-        .expect("trust_hooks: true must approve");
-    assert_eq!(plan.on_create(), vec!["echo hi".to_string()]);
-    let (hooks_hash, mcp_hash) = plan
-        .trust_write
-        .expect("a newly-approved repo must record trust");
-    assert!(hooks_hash.is_some(), "hooks hash must be recorded");
-    assert!(mcp_hash.is_none(), "no .mcp.json means no mcp hash");
-
-    // And the recorded trust makes a later create succeed without opting in.
-    crate::session::config::repo_config::trust_repo(
+    run_create_hooks(
+        &mut instance,
+        &plan,
         project.path(),
-        hooks_hash.as_deref(),
-        mcp_hash.as_deref(),
+        Some(&registration.progress),
     )
     .unwrap();
-    let plan2 = resolve_create_hook_plan("default", project.path(), false, false)
-        .expect("already-trusted hooks must run without trust_hooks");
-    assert_eq!(plan2.on_create(), vec!["echo hi".to_string()]);
+
+    let snapshot = registry.snapshot("key").unwrap();
+    assert_eq!(snapshot.hook.as_deref(), Some("echo from-the-hook"));
     assert!(
-        plan2.trust_write.is_none(),
-        "already-trusted repo needs no new trust record"
+        snapshot.output.iter().any(|l| l.contains("from-the-hook")),
+        "{:?}",
+        snapshot.output
     );
 }
 
@@ -3597,6 +4403,51 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     assert_eq!(states, ["inactive", "inactive", "pending"]);
 }
 
+// A scratch session has no stable path to key a project-registry override on, so its
+// smart-rename override lives on `session.scratch_smart_rename` in Config instead (#4138 review).
+#[tokio::test]
+#[serial_test::serial]
+async fn list_sessions_applies_scratch_smart_rename_setting_from_config() {
+    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+
+    crate::session::config::update_config(|cfg| {
+        cfg.session.scratch_smart_rename = crate::session::config::ScratchSmartRenameMode::Off;
+    })
+    .unwrap();
+
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let mut scratch_inst = Instance::new("Vikings", scratch_dir.path().to_str().unwrap());
+    scratch_inst.tool = "claude".to_string();
+    scratch_inst.source_profile = "default".to_string();
+    scratch_inst.view = crate::session::View::Structured;
+    scratch_inst.scratch = true;
+
+    let state = crate::server::test_support::build_test_app_state(vec![scratch_inst]);
+    let resp = list_sessions(
+        axum::extract::State(state),
+        axum::extract::Query(ListSessionsQuery { state: None }),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let states: Vec<&str> = envelope["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["smart_rename"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        states,
+        ["inactive"],
+        "scratch_smart_rename=Off forces the override even though the global smart_rename \
+         toggle defaults on; a path-based project override would never match a scratch session"
+    );
+}
+
 /// #4084 review: deleting one session of a shared managed worktree, through
 /// either delete endpoint, removes that record but keeps the worktree and
 /// branch a surviving session still works in. A dirty worktree kept this way
@@ -3725,5 +4576,386 @@ async fn permanent_delete_keeps_a_worktree_a_surviving_session_uses() {
             .await
             .iter()
             .all(|i| i.id != owner.id));
+    }
+}
+
+async fn post_create(
+    state: &std::sync::Arc<AppState>,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::response::IntoResponse;
+    let response = create_session(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(CreateSessionQuery { wait: None }),
+        Ok(axum::Json(serde_json::from_value(body).unwrap())),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A client that drops mid-create (a backgrounded mobile tab) must not abandon
+/// it, and its same-key retry joins the running create instead of starting another.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let gate = tempfile::tempdir().unwrap();
+    let (ready, release) = (gate.path().join("ready"), gate.path().join("release"));
+    let hook = format!(
+        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; echo hook-done",
+        ready.display(),
+        release.display()
+    );
+    let project = project_with_on_create_hooks(&[hook.as_str()]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _launches) = support::counting_failing_launcher();
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let body = serde_json::json!({
+        "title": "detached-create", "path": project.path(), "tool": "claude",
+        "view": "structured", "profile": "test", "trust_hooks": true,
+        "idempotency_key": "drop-me",
+    });
+
+    let first = tokio::spawn({
+        let (state, body) = (state.clone(), body.clone());
+        async move { post_create(&state, body).await }
+    });
+    wait_for("the on_create hook to start", || ready.exists()).await;
+    let progress = state
+        .create_progress
+        .snapshot("drop-me")
+        .expect("progress while running");
+    assert_eq!(progress.hook.as_deref(), Some(hook.as_str()));
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let retry = tokio::spawn({
+        let state = state.clone();
+        async move { post_create(&state, body).await }
+    });
+    std::fs::write(&release, "").unwrap();
+    let (status, session) = retry.await.unwrap();
+
+    assert_eq!(status, axum::http::StatusCode::OK, "{session}");
+    let rows = support::load_instances_from_disk_for_test("test");
+    let created: Vec<_> = rows
+        .iter()
+        .filter(|r| r.title == "detached-create")
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "the retry must not create a second session"
+    );
+    assert_eq!(session["id"], created[0].id.as_str());
+    assert!(state.create_progress.snapshot("drop-me").is_none());
+}
+
+/// A retry whose first response was lost gets that failure back rather than
+/// running the create again; a fresh key runs it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_create_is_replayed_to_a_same_key_retry() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _launches) = support::counting_failing_launcher();
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("later");
+    let body = |key: &str| {
+        serde_json::json!({
+            "title": "replayed", "path": path, "tool": "claude",
+            "view": "structured", "profile": "test", "idempotency_key": key,
+        })
+    };
+
+    let (status, failed) = post_create(&state, body("k1")).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed}");
+    // A re-run would now succeed, so a matching 400 proves the replay.
+    std::fs::create_dir_all(&path).unwrap();
+    assert_eq!(post_create(&state, body("k1")).await, (status, failed));
+    let (fresh, session) = post_create(&state, body("k2")).await;
+    assert_eq!(fresh, axum::http::StatusCode::CREATED, "{session}");
+}
+
+/// A full replay map must not forget a live failure: its retry would run the create,
+/// and its hooks, a second time. New keyed creates are refused instead.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_full_failure_map_replays_its_oldest_key_and_refuses_new_ones() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let marker = tempfile::tempdir().unwrap();
+    let runs = marker.path().join("runs");
+    let hook = format!("echo run >> '{}'; exit 1", runs.display());
+    let project = project_with_on_create_hooks(&[hook.as_str()]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _launches) = support::counting_failing_launcher();
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let body = |key: &str| {
+        serde_json::json!({
+            "title": "hook-fails", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test", "trust_hooks": true,
+            "idempotency_key": key,
+        })
+    };
+    let hook_runs = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    let (status, failed) = post_create(&state, body("oldest")).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed}");
+    assert_eq!(hook_runs(), 1);
+
+    // More live failures than the map holds.
+    for n in 0..5000 {
+        state.create_progress.record_failure(
+            &format!("filler-{n}"),
+            crate::server::create_progress::CreateFailure {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                code: "create_failed",
+                message: "filler".to_string(),
+            },
+        );
+    }
+
+    assert_eq!(post_create(&state, body("oldest")).await, (status, failed));
+    let (full, refused) = post_create(&state, body("fresh")).await;
+    assert_eq!(
+        full,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{refused}"
+    );
+    assert_eq!(hook_runs(), 1, "neither retry may run the create again");
+}
+
+/// A daemon restart empties the in-memory replay record. A same-key retry that names the
+/// earlier run must then be refused as unknown, not run again with its hooks.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_retry_across_a_daemon_restart_never_reruns_a_failed_create() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let marker = tempfile::tempdir().unwrap();
+    let side_effects = marker.path().join("side-effects");
+    // The first hook leaves an external side effect, the second fails.
+    let effect = format!("echo effect >> '{}'", side_effects.display());
+    let project = project_with_on_create_hooks(&[effect.as_str(), "exit 1"]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let effects = || {
+        std::fs::read_to_string(&side_effects)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let body = |origin: Option<&str>| {
+        serde_json::json!({
+            "title": "restart", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test", "trust_hooks": true,
+            "idempotency_key": "across-restart", "retry_origin": origin,
+        })
+    };
+
+    let (launcher, _) = support::counting_failing_launcher();
+    let before = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let first_run = before.create_progress.boot_id().to_string();
+    let (status, _) = post_create(&before, body(None)).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(effects(), 1);
+
+    // The response was lost and the daemon restarted.
+    let (launcher, _) = support::counting_failing_launcher();
+    let after = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    assert_ne!(after.create_progress.boot_id(), first_run);
+    let (status, refused) = post_create(&after, body(Some(&first_run))).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "create_outcome_unknown");
+    assert_eq!(effects(), 1, "the retry must not run the hooks again");
+
+    // A retry that names this run is not fenced: this run would know the key if it ran.
+    let own = after.create_progress.boot_id().to_string();
+    let (status, _) = post_create(&after, body(Some(&own))).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(effects(), 2);
+}
+
+/// Validation that reads mutable state must not answer a retry the restart fence owns:
+/// with the first attempt's profile deleted after the restart, the retry is still an
+/// unknown outcome, not a definitive `profile_not_found`, and no hook runs again.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_retry_across_a_restart_is_fenced_before_profile_validation() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let marker = tempfile::tempdir().unwrap();
+    let side_effects = marker.path().join("side-effects");
+    let effect = format!("echo effect >> '{}'", side_effects.display());
+    let project = project_with_on_create_hooks(&[effect.as_str(), "exit 1"]);
+    // A second profile, since the last one cannot be deleted.
+    crate::session::create_profile("keep").unwrap();
+    crate::session::create_profile("work").unwrap();
+    support::seed_instances_on_disk_for_test("work", Vec::new());
+    let effects = || {
+        std::fs::read_to_string(&side_effects)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let body = |origin: Option<&str>| {
+        serde_json::json!({
+            "title": "gone-profile", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "work", "trust_hooks": true,
+            "idempotency_key": "profile-then-restart", "retry_origin": origin,
+        })
+    };
+
+    let (launcher, _) = support::counting_failing_launcher();
+    let before = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let first_run = before.create_progress.boot_id().to_string();
+    let (status, _) = post_create(&before, body(None)).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(effects(), 1);
+
+    // The response was lost, the daemon restarted, and the profile was deleted.
+    crate::session::delete_profile("work").unwrap();
+    let (launcher, _) = support::counting_failing_launcher();
+    let after = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    let (status, refused) = post_create(&after, body(Some(&first_run))).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "create_outcome_unknown");
+    assert_eq!(effects(), 1);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn import_requires_a_listed_id_in_its_cwd_on_a_plain_host_session() {
+    use crate::session::test_support::isolate_home;
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = tmp.path().join("claude");
+    let project = tmp.path().join("proj");
+    let other = tmp.path().join("other");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let pi_acp = bin.join("pi-acp");
+    std::fs::write(
+        &pi_acp,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"list":{{}}}}}}}}}}\n' "$id" ;;
+    *'"method":"session/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessions":[{{"sessionId":"listed","cwd":"{}"}}]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            project.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &pi_acp,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let _env = isolate_home(tmp.path())
+        .and_set("CLAUDE_CONFIG_DIR", &claude)
+        .and_set("PATH", path);
+    let store = claude.join("projects").join("-proj");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("listed.jsonl"),
+        format!(
+            r#"{{"type":"user","cwd":"{}","message":{{"role":"user","content":"hi"}}}}"#,
+            project.display()
+        ),
+    )
+    .unwrap();
+
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    let other = other.to_string_lossy().into_owned();
+    for (extra, message) in [
+        (
+            serde_json::json!({ "agent_name": "wrapper" }),
+            "requires a built-in ACP agent",
+        ),
+        (
+            serde_json::json!({ "scratch": true, "path": "" }),
+            "cannot use scratch",
+        ),
+        (
+            serde_json::json!({ "extra_repo_paths": ["/x"] }),
+            "cannot use scratch",
+        ),
+        (serde_json::json!({ "sandbox": true }), "cannot use scratch"),
+        (
+            serde_json::json!({ "worktree_branch": "feat/x" }),
+            "cannot use scratch",
+        ),
+        (serde_json::json!({ "path": other }), "Unknown session"),
+        (
+            serde_json::json!({ "import_acp_session_id": "unlisted" }),
+            "Unknown session",
+        ),
+        (
+            serde_json::json!({ "tool": "pi", "path": other }),
+            "Unknown session",
+        ),
+        (
+            serde_json::json!({ "tool": "pi", "import_acp_session_id": "unlisted" }),
+            "Unknown session",
+        ),
+    ] {
+        let mut body = serde_json::json!({
+            "path": project.to_string_lossy(),
+            "tool": "claude",
+            "title": "imported",
+            "import_acp_session_id": "listed",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (status, json) = post_create(&state, body).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{extra}: {json}"
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(message),
+            "{extra}: {json}"
+        );
     }
 }

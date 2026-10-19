@@ -16,10 +16,16 @@ interface TerminalKeyLike {
 export function altPrintableMetaKey(
   e: { key: string; code: string; shiftKey: boolean },
   layoutMap: KeyboardLayoutReader | null,
+  isMac: boolean,
 ): string | null {
   if (e.key === "Dead") return null;
   const code = e.key.length === 1 ? e.key.charCodeAt(0) : 0;
-  if (code >= 0x20 && code <= 0x7e) return e.key;
+  if (code >= 0x20 && code <= 0x7e) {
+    // On macOS the Option layer yields ASCII text (Czech Option+ů is ";"). A key that is its own
+    // physical letter is a synthetic event (remote desktop, Playwright), so it stays Meta.
+    const ownLetter = /^Key[A-Z]$/.test(e.code) && e.key.toLowerCase() === e.code.slice(3).toLowerCase();
+    return isMac && !ownLetter ? null : e.key;
+  }
   // macOS Option+letter composes a symbol (Option+V is "√"): recover the letter from the logical
   // layout map when available (AZERTY KeyQ is "a"), else from the physical key. Letters only.
   if (!/^Key[A-Z]$/.test(e.code)) return null;
@@ -71,16 +77,6 @@ export function specialKeySequence(e: TerminalKeyLike): string | null {
 export function controlCode(key: string): string | null {
   const code = key.toUpperCase().charCodeAt(0);
   return key.length === 1 && code >= 65 && code <= 90 ? String.fromCharCode(code - 64) : null;
-}
-
-/** The word under the caret: the non-whitespace run ending `run + typed`. Uncapped, so the IME's word always prefixes it. */
-export function plainRunAfter(run: string, typed: string): string {
-  return /\S*$/.exec(run + typed)?.[0] ?? "";
-}
-
-/** Drops one code point, so backspacing an emoji leaves no half surrogate in the run. */
-export function dropLastCodePoint(run: string): string {
-  return Array.from(run).slice(0, -1).join("");
 }
 
 /** Backslash-escapes whitespace and backslashes, as terminal drag-and-drop does. */

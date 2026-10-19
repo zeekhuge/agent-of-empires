@@ -4,7 +4,7 @@ use crate::session::builder::{self, InstanceParams};
 use crate::session::conversation_carry;
 use crate::session::{
     acquire_session_identity_lock, duplicate_session_error, is_duplicate_session, list_profiles,
-    GroupMovePlan, Instance, Item, LifecycleOperation, Status, Storage,
+    GroupMovePlan, Instance, Item, LifecycleOperation, StartBlocked, Status, Storage,
 };
 use crate::tui::deletion_poller::DeletionRequest;
 use crate::tui::dialogs::{DeleteOptions, GroupDeleteOptions, InfoDialog, NewSessionData};
@@ -274,12 +274,40 @@ impl HomeView {
         }
         self.save()?;
 
+        crate::tips::record_session_creations(1);
         self.reload()?;
         // reload()'s selection fallback lands on the nearest index, often the new
         // session's group folder, so pin the selection the caller attaches to. Same as
         // the async branch in apply_creation_results.
         self.select_and_reveal_session(&session_id);
         Ok(session_id)
+    }
+
+    /// A trashed/archived row's agent was stopped deliberately, so refuse a start
+    /// visibly and point at the restore key instead of swallowing the press.
+    pub(in crate::tui) fn refuse_start_if_shelved(&mut self, id: &str) -> bool {
+        let shelved = self.get_instance(id).and_then(|inst| {
+            // A row mid-purge gets no restore hint: it would race the in-flight delete.
+            if inst.status == Status::Deleting {
+                return None;
+            }
+            match inst.ensure_startable() {
+                Err(StartBlocked::Trashed) => Some(("Session in trash", "in the trash", "restore")),
+                Err(StartBlocked::Archived) => Some(("Session archived", "archived", "unarchive")),
+                Ok(()) => None,
+            }
+        });
+        let Some((dialog_title, state, verb)) = shelved else {
+            return false;
+        };
+        let key = if self.strict_hotkeys { "Z" } else { "z" };
+        self.info_dialog = Some(InfoDialog::new(
+            dialog_title,
+            &format!(
+                "This session is {state}; its agent stays stopped. Press {key} to {verb} it first."
+            ),
+        ));
+        true
     }
 
     /// Restart the cursor's session, optionally migrating to a new profile and/or
@@ -318,27 +346,7 @@ impl HomeView {
             return Ok(());
         }
 
-        // A trashed/archived row's agent was stopped deliberately, so refuse visibly and
-        // point at the restore key instead of swallowing the press.
-        let shelved = self.get_instance(&id).and_then(|inst| {
-            // A row mid-purge gets no restore hint: it would race the in-flight delete.
-            // Falls through to the transient skip below, which drops Deleting silently.
-            if inst.status == Status::Deleting {
-                None
-            } else if inst.is_trashed() {
-                Some(("Session in trash", "in the trash", "restore"))
-            } else if inst.is_archived() {
-                Some(("Session archived", "archived", "unarchive"))
-            } else {
-                None
-            }
-        });
-        if let Some((dialog_title, state, verb)) = shelved {
-            let key = if self.strict_hotkeys { "Z" } else { "z" };
-            self.info_dialog = Some(InfoDialog::new(
-                dialog_title,
-                &format!("This session is {state}; its agent stays stopped. Press {key} to {verb} it first."),
-            ));
+        if self.refuse_start_if_shelved(&id) {
             return Ok(());
         }
 
@@ -644,7 +652,7 @@ impl HomeView {
                     detach_hooks: true,
                     keep_scratch: options.keep_scratch,
                 };
-                self.deletion_poller.request_deletion(request);
+                self.request_deletion(request);
             }
         }
         Ok(())
@@ -827,7 +835,7 @@ impl HomeView {
                         .sandbox_info
                         .as_ref()
                         .is_some_and(|sandbox| sandbox.enabled);
-                self.deletion_poller.request_deletion(DeletionRequest {
+                self.request_deletion(DeletionRequest {
                     session_id,
                     instance,
                     delete_worktree,
@@ -846,42 +854,105 @@ impl HomeView {
         Ok(())
     }
 
+    pub(super) fn request_deletion(&mut self, request: DeletionRequest) {
+        self.deletes_in_flight.insert(
+            request.session_id.clone(),
+            super::DeleteAttempt {
+                forced: request.force_delete,
+                trashed_at: request.instance.trashed_at,
+                trash_lifecycle_id: request.instance.trash_lifecycle_id.clone(),
+            },
+        );
+        self.deletion_poller.request_deletion(request);
+    }
+
+    /// Whether a trashed row's last delete was forced, when it failed in the row's current
+    /// trash lifecycle and no other delete for it is in flight.
+    pub(super) fn failed_delete_forced(&self, inst: &Instance) -> Option<bool> {
+        if self.deletes_in_flight.contains_key(&inst.id) {
+            return None;
+        }
+        self.failed_deletes
+            .get(&inst.id)
+            .filter(|attempt| {
+                inst.trashed_at.is_some()
+                    && attempt.trashed_at == inst.trashed_at
+                    && inst.trash_lifecycle_id.is_some()
+                    && attempt.trash_lifecycle_id == inst.trash_lifecycle_id
+            })
+            .map(|attempt| attempt.forced)
+    }
+
     /// Force-remove a session from storage, for rows stuck in Deleting. Worktree and
     /// branch cleanup are skipped because the original deletion already attempted them;
     /// tmux and sandbox teardown run off-thread so a hung call cannot block input.
     pub(super) fn force_remove_session(&mut self, session_id: &str) -> anyhow::Result<()> {
         let instance = self.instances.get(session_id).cloned();
+        self.failed_deletes.remove(session_id);
         self.remove_instance(session_id);
         self.rebuild_group_trees();
         self.save()?;
         self.reload()?;
 
         if let Some(inst) = instance {
-            std::thread::spawn(move || {
-                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    inst.kill_all_tmux_sessions_without_lifecycle_row()
-                })) {
-                    tracing::error!(
-                        target: "session.delete",
-                        session_id = %inst.id,
-                        "force_remove tmux teardown panicked: {:?}",
-                        panic
-                    );
-                }
-                if inst.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
-                    let container = crate::containers::DockerContainer::from_session_id(&inst.id);
-                    if let crate::containers::Teardown::Failed(e) = container.teardown(&inst.id) {
-                        tracing::warn!(
-                            target: "session.delete",
-                            session_id = %inst.id,
-                            "force_remove container teardown failed: {}",
-                            e
-                        );
-                    }
-                }
-            });
+            spawn_force_teardown(inst);
         }
         Ok(())
+    }
+
+    /// Remove a trashed row whose forced delete failed, skipping worktree and branch
+    /// cleanup. The guarded transaction runs on the drop worker, since a peer purge can
+    /// hold the lifecycle lock for its whole teardown; `apply_drop_results` lands it.
+    fn drop_failed_trashed_session(&mut self, inst: &Instance) {
+        self.deletes_in_flight.insert(
+            inst.id.clone(),
+            super::DeleteAttempt {
+                forced: true,
+                trashed_at: inst.trashed_at,
+                trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
+            },
+        );
+        self.set_instance_status(&inst.id, Status::Deleting);
+        self.drop_poller.request(
+            inst.id.clone(),
+            DropRequest {
+                instance: inst.clone(),
+            },
+        );
+    }
+
+    pub fn apply_drop_results(&mut self) -> bool {
+        let Ok(result) = self.drop_poller.try_recv() else {
+            return false;
+        };
+        let inst = result.instance;
+        self.deletes_in_flight.remove(&inst.id);
+        if should_clear_drop_retry_state(&result.dropped, &inst, self.instances.get(&inst.id)) {
+            self.failed_deletes.remove(&inst.id);
+        }
+        match result.dropped {
+            Ok(true) => {
+                self.instances.shift_remove(&inst.id);
+                self.rebuild_group_trees();
+                spawn_force_teardown(inst);
+            }
+            Ok(false) => {
+                self.set_instance_status(&inst.id, inst.status);
+                self.info_dialog = Some(InfoDialog::new(
+                    "Session not removed",
+                    &format!(
+                        "'{}' changed in another process (restored, re-trashed or busy), so it was kept.",
+                        inst.title
+                    ),
+                ));
+            }
+            Err(e) => {
+                self.set_instance_status(&inst.id, inst.status);
+                tracing::error!(target: "tui.home", session = %inst.id, "empty trash drop failed: {e}");
+            }
+        }
+        self.rebuild_flat_items();
+        true
     }
 
     pub(super) fn group_has_managed_worktrees(
@@ -1717,10 +1788,8 @@ impl HomeView {
         )))
     }
 
-    /// Toggle the favorite flag on the cursor's session. Favorites pin above peers in
-    /// the same status tier under the Attention sort and render bold + underline with a
-    /// leading `* ` (see `render.rs`). Favorite survives an unsnooze but not an archive;
-    /// that mutual exclusion lives in `Instance::archive()`.
+    /// Toggle the favorite flag on the cursor's session. Favorite survives an unsnooze
+    /// but not an archive; that mutual exclusion lives in `Instance::archive()`.
     pub(super) fn toggle_favorite_at_cursor(&mut self) -> anyhow::Result<()> {
         let Some(id) = self.selected_session.clone() else {
             return Ok(());
@@ -1819,10 +1888,17 @@ impl HomeView {
             return Ok(());
         }
 
-        // Tear down all tmux before flipping archived. #1868.
-        if let Some(inst) = self.instances.get(&id) {
-            inst.kill_all_tmux_sessions();
-        }
+        // Tear down all tmux before flipping archived (#1868), holding the lifecycle lock
+        // through the archive so `aoe send` cannot relaunch or type into the session between.
+        let lifecycle_lock = match self.instances.get(&id) {
+            Some(inst) => {
+                let storage = Storage::new(&inst.effective_profile(), self.file_watch.clone())?;
+                let lock = storage.acquire_instance_lifecycle_lock(&id)?;
+                inst.stop_all_tmux_sessions_locked(&storage);
+                Some(lock)
+            }
+            None => None,
+        };
 
         // Decide where the cursor lands before the row sinks, against the pre-archive
         // list. Only the non-Attention branch uses it; Attention re-picks from the top.
@@ -1831,6 +1907,7 @@ impl HomeView {
             .flatten();
 
         self.apply_user_action(&id, |inst| inst.archive())?;
+        drop(lifecycle_lock);
         if self.sort_order == crate::session::config::SortOrder::Attention {
             // Attention sort is a triage flow: the cursor advances to the next item
             // that needs attention, which is always a live row.
@@ -1906,10 +1983,15 @@ impl HomeView {
                     )
                     .map_err(anyhow::Error::new)?;
                 stored.trash();
-                Ok((generation, stored.lifecycle_reservation.clone()))
+                Ok((
+                    generation,
+                    stored.lifecycle_reservation.clone(),
+                    stored.trashed_at,
+                    stored.trash_lifecycle_id.clone(),
+                ))
             })
         })();
-        let (generation, reservation) = match acquisition {
+        let (generation, reservation, trashed_at, trash_lifecycle_id) = match acquisition {
             Ok(acquired) => acquired,
             Err(error) => {
                 tracing::warn!(target: "tui.session", session = %id, "trash failed: {error}");
@@ -1917,11 +1999,14 @@ impl HomeView {
             }
         };
 
-        request_instance.trash();
+        // Copy the durable stamp so later lifecycle checks match the stored row.
+        request_instance.trashed_at = trashed_at;
+        request_instance.trash_lifecycle_id = trash_lifecycle_id.clone();
         request_instance.lifecycle_generation = generation;
         request_instance.lifecycle_reservation = reservation.clone();
         if let Some(instance) = self.instances.get_mut(id) {
-            instance.trash();
+            instance.trashed_at = trashed_at;
+            instance.trash_lifecycle_id = trash_lifecycle_id;
             instance.lifecycle_generation = generation;
             instance.lifecycle_reservation = reservation;
         }
@@ -2057,8 +2142,10 @@ impl HomeView {
     /// Permanently purge every trashed session, reached only after the confirm dialog.
     /// Each row runs the same off-thread deletion path as a single permanent delete, with
     /// cleanup options resolved per row from its repo config (mirroring the CLI
-    /// `empty-trash`) and force removal so a dirty worktree cannot pin a row.
-    pub(super) fn empty_trash_all(&mut self) {
+    /// `empty-trash`). A row whose last delete failed is forced when `force_failed`, and
+    /// one whose forced delete failed is removed from aoe without cleanup when
+    /// `drop_failed`; otherwise each retries at its previous level.
+    pub(super) fn empty_trash_all(&mut self, force_failed: bool, drop_failed: bool) {
         let mut trashed: Vec<Instance> = self
             .instances
             .values()
@@ -2072,10 +2159,20 @@ impl HomeView {
         for inst in trashed {
             let id = inst.id.clone();
             // A restart cascade still on the worker would race the teardown against the
-            // container it is creating; skip the row, as `delete_selected` does.
-            if self.restart_in_flight.contains(&id) {
+            // container it is creating; skip the row, as `delete_selected` does. A second
+            // delete would also overwrite the force level tracked for the first.
+            if self.restart_in_flight.contains(&id) || self.deletes_in_flight.contains_key(&id) {
                 continue;
             }
+            let force_delete = match self.failed_delete_forced(&inst) {
+                None => false,
+                Some(false) => force_failed,
+                Some(true) if drop_failed => {
+                    self.drop_failed_trashed_session(&inst);
+                    continue;
+                }
+                Some(true) => true,
+            };
 
             self.set_instance_status(&id, Status::Deleting);
 
@@ -2089,13 +2186,13 @@ impl HomeView {
             let delete_sandbox = inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
                 && config.sandbox.auto_cleanup;
 
-            self.deletion_poller.request_deletion(DeletionRequest {
+            self.request_deletion(DeletionRequest {
                 session_id: id.clone(),
                 instance: inst.clone(),
                 delete_worktree,
                 delete_branch,
                 delete_sandbox,
-                force_delete: true,
+                force_delete,
                 detach_hooks: true,
                 keep_scratch: false,
             });
@@ -2162,19 +2259,32 @@ impl HomeView {
         }
     }
 
-    /// Archive every active session under the selected group: tmux teardown
-    /// runs off-thread, persist runs inline. Confirmation upstream. See #1868.
+    /// Archive every active session under the selected group: persist runs inline, then tmux
+    /// teardown runs off-thread. Confirmation upstream. See #1868.
     pub(super) fn archive_selected_group(&mut self) -> anyhow::Result<()> {
         let ids = self.active_sessions_in_selected_group();
         if ids.is_empty() {
             return Ok(());
         }
-        // Off-thread tmux teardown so N x 4 shellouts don't block the input
-        // thread. Mirrors `force_remove_session`.
         let kill_targets: Vec<_> = ids
             .iter()
             .filter_map(|id| self.instances.get(id).cloned())
             .collect();
+        // Persist under every member's lifecycle lock so `aoe send` cannot relaunch or type
+        // into one mid-archive, and tear down only after: a send that won the lock finishes
+        // first and its pane is then killed. Locks go in sorted id order, like every other
+        // multi-lock holder (startup reservation cleanup), so two holders cannot close a cycle.
+        let mut lock_order: Vec<_> = kill_targets.iter().collect();
+        lock_order.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut lifecycle_locks = Vec::with_capacity(lock_order.len());
+        for inst in lock_order {
+            let storage = Storage::new(&inst.effective_profile(), self.file_watch.clone())?;
+            lifecycle_locks.push(storage.acquire_instance_lifecycle_lock(&inst.id)?);
+        }
+        self.bulk_apply_user_action(&ids, |inst| inst.archive())?;
+        drop(lifecycle_locks);
+        // Off-thread tmux teardown so N x 4 shellouts don't block the input
+        // thread. Mirrors `force_remove_session`.
         std::thread::spawn(move || {
             for inst in kill_targets {
                 if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2189,7 +2299,6 @@ impl HomeView {
                 }
             }
         });
-        self.bulk_apply_user_action(&ids, |inst| inst.archive())?;
         self.reveal_archived_section();
         self.rebuild_flat_items();
         // The project header vanishes once its last active member is archived, so the
@@ -2319,9 +2428,182 @@ fn restore_from_trash_with_storage(
     }
 }
 
+pub(in crate::tui) struct DropRequest {
+    instance: Instance,
+}
+
+pub(in crate::tui) struct DropResult {
+    instance: Instance,
+    dropped: anyhow::Result<bool>,
+}
+
+impl crate::tui::worker::SessionScoped for DropResult {
+    fn session_id(&self) -> &str {
+        &self.instance.id
+    }
+}
+
+/// Remove the durable row under its lifecycle lock and purge claim, and only while it is
+/// still in the trash lifecycle the failure was recorded in, so a peer restore between
+/// confirm and submit keeps the row and its processes.
+pub(super) fn perform_drop(request: DropRequest) -> DropResult {
+    let inst = request.instance;
+    let id = inst.id.as_str();
+    let dropped = (|| -> anyhow::Result<bool> {
+        let storage = Storage::open_unwatched(&inst.source_profile)?;
+        let _lifecycle_lock = storage.acquire_instance_lifecycle_lock(id)?;
+        let mut dropped = false;
+        storage.update(|instances, _groups| {
+            let same_lifecycle = instances
+                .iter()
+                .any(|stored| stored.id == id && stored.same_trash_lifecycle(&inst));
+            if same_lifecycle
+                && matches!(
+                    crate::session::claim::decide_purge_claim(
+                        instances,
+                        id,
+                        true,
+                        chrono::Utc::now()
+                    )?,
+                    crate::session::claim::PurgeClaimDecision::Claimed(_)
+                )
+            {
+                instances.retain(|stored| stored.id != id);
+                dropped = true;
+            }
+            Ok(())
+        })?;
+        Ok(dropped)
+    })();
+    DropResult {
+        instance: inst,
+        dropped,
+    }
+}
+
+/// Retain failed removal history only while its durable trash lifecycle remains current.
+fn should_clear_drop_retry_state(
+    dropped: &anyhow::Result<bool>,
+    requested: &Instance,
+    current: Option<&Instance>,
+) -> bool {
+    matches!(dropped, Ok(true))
+        || !current.is_some_and(|current| requested.same_trash_lifecycle(current))
+}
+
+/// Tear down a removed session's tmux and sandbox off-thread so a hung call cannot block
+/// input.
+fn spawn_force_teardown(inst: Instance) {
+    std::thread::spawn(move || {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inst.kill_all_tmux_sessions_without_lifecycle_row()
+        })) {
+            tracing::error!(
+                target: "session.delete",
+                session_id = %inst.id,
+                "force_remove tmux teardown panicked: {:?}",
+                panic
+            );
+        }
+        if inst.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
+            let container = crate::containers::DockerContainer::from_session_id(&inst.id);
+            if let crate::containers::Teardown::Failed(e) = container.teardown(&inst.id) {
+                tracing::warn!(
+                    target: "session.delete",
+                    session_id = %inst.id,
+                    "force_remove container teardown failed: {}",
+                    e
+                );
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Construct a real trash lifecycle with a deterministic clock value.
+    fn trashed_instance(trashed_at: chrono::DateTime<chrono::Utc>) -> Instance {
+        let mut instance = Instance::new("trashed", "/tmp/trashed");
+        instance.trash();
+        instance.trashed_at = Some(trashed_at);
+        instance
+    }
+
+    #[test]
+    fn drop_retry_state_survives_failed_or_declined_removal() {
+        let trashed_at = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0)
+            .expect("fixed test timestamp is valid");
+        let requested = trashed_instance(trashed_at);
+        let current = requested.clone();
+
+        assert!(!should_clear_drop_retry_state(
+            &Err(anyhow::anyhow!("storage error")),
+            &requested,
+            Some(&current),
+        ));
+        assert!(!should_clear_drop_retry_state(
+            &Ok(false),
+            &requested,
+            Some(&current),
+        ));
+    }
+
+    #[test]
+    fn drop_retry_state_clears_after_success_or_lifecycle_change() {
+        let trashed_at = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0)
+            .expect("fixed test timestamp is valid");
+        let requested = trashed_instance(trashed_at);
+        let current = requested.clone();
+        let restored = Instance::new("trashed", "/tmp/trashed");
+        let re_trashed = trashed_instance(trashed_at + chrono::Duration::seconds(1));
+
+        assert!(should_clear_drop_retry_state(
+            &Ok(true),
+            &requested,
+            Some(&current),
+        ));
+        assert!(should_clear_drop_retry_state(
+            &Ok(false),
+            &requested,
+            Some(&restored),
+        ));
+        assert!(should_clear_drop_retry_state(
+            &Err(anyhow::anyhow!("storage error")),
+            &requested,
+            Some(&re_trashed),
+        ));
+        assert!(should_clear_drop_retry_state(&Ok(false), &requested, None,));
+    }
+
+    #[test]
+    fn drop_retry_state_invalidates_retrash_even_when_timestamps_collide() {
+        let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let requested = trashed_instance(at);
+        let mut peer: Instance =
+            serde_json::from_str(&serde_json::to_string(&requested).unwrap()).unwrap();
+        peer.untrash();
+        peer.trash();
+        peer.trashed_at = requested.trashed_at;
+        let current: Instance =
+            serde_json::from_str(&serde_json::to_string(&peer).unwrap()).unwrap();
+        assert_ne!(current.trash_lifecycle_id, requested.trash_lifecycle_id);
+        for dropped in [Ok(false), Err(anyhow::anyhow!("storage error"))] {
+            assert!(should_clear_drop_retry_state(
+                &dropped,
+                &requested,
+                Some(&current),
+            ));
+        }
+        let mut unidentified = requested.clone();
+        unidentified.trash_lifecycle_id = None;
+        assert!(should_clear_drop_retry_state(
+            &Ok(false),
+            &unidentified,
+            Some(&unidentified),
+        ));
+    }
 
     // An Idle sandbox session whose container is still running is the #1927 follow-up:
     // the worktree dir is an active bind-mount source, so `git worktree move` fails with
@@ -2341,13 +2623,19 @@ mod tests {
     }
 
     #[test]
-    fn idle_non_sandbox_is_safe() {
-        // No container, nothing holds the dir; the move proceeds.
-        assert_eq!(worktree_rename_block(Status::Idle, false, false), None);
-    }
-
-    #[test]
-    fn active_status_blocks_as_active_agent() {
+    fn worktree_rename_block_checks_status_before_container() {
+        // (status, sandboxed, container running, expected block)
+        let mut cases = vec![
+            // No container, nothing holds the dir; the move proceeds.
+            (Status::Idle, false, false, None),
+            // A busy agent reports as ActiveAgent even with a live container.
+            (
+                Status::Running,
+                true,
+                true,
+                Some(WorktreeRenameBlock::ActiveAgent),
+            ),
+        ];
         for status in [
             Status::Running,
             Status::Waiting,
@@ -2355,21 +2643,14 @@ mod tests {
             Status::Creating,
             Status::Deleting,
         ] {
+            cases.push((status, false, false, Some(WorktreeRenameBlock::ActiveAgent)));
+        }
+        for (status, sandboxed, running, want) in cases {
             assert_eq!(
-                worktree_rename_block(status, false, false),
-                Some(WorktreeRenameBlock::ActiveAgent),
-                "{status:?} should block as ActiveAgent"
+                worktree_rename_block(status, sandboxed, running),
+                want,
+                "{status:?} sandboxed={sandboxed} running={running}"
             );
         }
-    }
-
-    #[test]
-    fn active_status_takes_precedence_over_container() {
-        // A busy agent reports as ActiveAgent even on a sandbox session with a
-        // live container; status is checked first.
-        assert_eq!(
-            worktree_rename_block(Status::Running, true, true),
-            Some(WorktreeRenameBlock::ActiveAgent)
-        );
     }
 }

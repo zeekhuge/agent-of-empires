@@ -13,35 +13,14 @@
 
 ## Commands
 
-## Build, Test, and Development Commands
-
-**Use nightly. Always build with `--features serve` for anything that ships to `~/bin/aoe`.** AoE builds reliably only on nightly on this machine; stable builds have been flaky in practice. The web dashboard (`aoe serve` and the browser UI) is gated behind the `serve` feature, and the deployed binary **must** include it, otherwise `aoe serve` errors with *"unrecognized subcommand 'serve'"* and the browser dashboard is unreachable. Plain `cargo build --release` (without `--features serve`) builds a binary that cannot run the web UI and is therefore not what you want on this machine. The `latest` worktree pins nightly via `rust-toolchain.toml`, so plain `cargo build` / `cargo build --release` already selects the right toolchain; you only need `+nightly` in another worktree.
-
-- `cargo build --release --features serve`: **the canonical release command** on this machine. TUI + web dashboard, lands at `target/release/aoe`. Needs Node.js + npm on `$PATH` (the build runs `npm install && npm run build` in `web/` via `build.rs`); without Node, the build fails with a `build script failed` error from `agent-of-empires-serve`.
-- `cargo build --release`: TUI-only. Do not ship this to `~/bin/aoe`; `aoe serve` will not exist in the resulting binary. Useful only for fast iteration when you are not touching the web dashboard.
-- `cargo build --profile dev-release --features serve`: optimized local builds without LTO; faster compile. Lands on the release namespace (app dir, tmux prefix, serve port), so it shares state with an installed release `aoe`. Use `--release` only when producing a shipping binary.
-- `cargo test`: unit + integration tests (some skip if `tmux` unavailable).
-- `cargo fmt` + `cargo clippy`: run before pushing; fix clippy warnings unless there's a strong reason not to.
-- Debug logging: `AGENT_OF_EMPIRES_DEBUG=1 cargo run` (writes `debug.log` in app data dir).
-- Running from source needs `tmux` installed.
-- Debug builds use an isolated namespace so they don't collide with an installed release `aoe`: app data dir is `~/.agent-of-empires-dev` (macOS/Windows) or `~/.config/agent-of-empires-dev` (Linux), tmux session prefix is `aoe_dev_`, and `aoe serve` defaults to port `8081`. Release builds keep the original `agent-of-empires` paths, `aoe_` prefix, and port `8080`.
-- Debug builds also run tmux on their own socket (`<app_dir>/tmux.sock`) rather than tmux's shared default, so a `cargo run` / e2e build can never poison an installed release build's tmux server (default-shell, base env); release builds keep the default socket. Set `AOE_TMUX_SOCKET=<path>` to force a specific socket (the e2e harness uses this to isolate each test).
-
-### Web Dashboard
-
-Build the dashboard into the binary with `--features serve` (see the canonical command above); without that flag the binary is TUI-only. The build runs `npm install && npm run build` in `web/` and bundles the assets into the resulting binary; an existing `web/dist/` is not required. The `cargo xtask dev` recipe (Unix) builds the serve binary and runs `aoe serve` (8081) plus the Vite dev server (5173, HMR) side-by-side. Build/run/dev-server recipes, the oxfmt-not-prettier CI gate, and the Playwright + Vitest suites are in `web/AGENTS.md` (loaded via its `web/CLAUDE.md` symlink when you work under `web/`).
-
-## Settings & Configuration
-
-Settings are single-source (#1692): a field is declared once on its `Config`
-sub-struct and every surface derives from that declaration. Adding a setting is
-one edit, the `#[setting(...)]` annotation on the field:
-
-```rust
-/// Doc comment becomes the field's description on every surface.
-#[serde(default)]
-#[setting(label = "My Setting", widget = "toggle")]
-pub my_setting: bool,
+```sh
+cargo build                         # TUI + daemon, no Node needed
+cargo build --features web          # web dashboard, requires Node and npm
+cargo build --profile dev-release   # optimized local build without LTO
+cargo test
+cargo fmt
+cargo clippy
+AGENT_OF_EMPIRES_DEBUG=1 cargo run
 ```
 
 Debug builds use an isolated app directory, tmux socket and `aoe_dev_` session
@@ -57,6 +36,10 @@ roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
 iteration.
+
+Run cargo in the foreground. Do not detach it with `&`, `nohup`, or
+`sh -c '...' &`: if that cargo is killed, its `rustc` children keep running
+under PID 1, each holding several GB of memory with no consumer.
 
 ## Code rules
 
@@ -85,6 +68,12 @@ parallel field registries or override structs.
 
 Use in-module unit tests for pure logic and `tests/` for integration behavior.
 Tests must be deterministic, isolated from user state, and clean up resources.
+CI runs the non-e2e suites with `cargo nextest run`, one process per test, so
+every test must pass when run alone. nextest skips doctests; write examples
+that need checking as unit tests.
+Tmux sockets isolate servers, not user configuration. Fixtures targeting `^.0`
+must use managed session creation or reuse `append_pane_base_index_args` from
+`src/tmux/utils.rs`.
 Use table cases inside one test when setup is shared. Do not test constants,
 derived implementations, trivial getters, or rendering without an asserted
 behavior.
@@ -113,14 +102,19 @@ for the harness API.
 
 ## Pull requests
 
-- Branch prefixes: `feature/`, `fix/`, `docs/`, `refactor/`.
-- Use conventional commit and PR titles.
-- Follow `.github/pull_request_template.md`; include what changed, why, tests,
-  and screenshots or recordings for UI changes.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branches, titles and the PR
+template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
+
 - Before review, run `cargo fmt`, `cargo clippy`, and `cargo test`, adding
   `--features web` when relevant.
 - For `web/` changes also run its format, lint, type, and applicable test checks
   from `web/AGENTS.md`, including the coverage matrix requirement.
+- Do not request reviewers; CODEOWNERS routes each PR.
+- Keep a PR within one owner area where possible; split changes that cross
+  areas.
+- When reviewing, tag each requested change P1, P2 or P3 per the
+  [rubric](CONTRIBUTING.md#review-rubric), say what would satisfy it, and file
+  P3s as issues.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
@@ -136,8 +130,8 @@ Persisted schema or path changes require a migration in `src/migrations/`; see
 
 `docs/cli/reference.md` is generated from clap help via `cargo xtask gen-docs`.
 Edit the CLI source and regenerate it. Documentation content lives in `docs/`;
-the website consumes it. Follow `docs/development/adding-a-website-page.md` for
-new pages.
+the website publishes only the pages listed in `website/scripts/sync-docs.mjs`.
+Follow `docs/development/adding-a-website-page.md` for new pages.
 
 Every non-Rust, non-TOML asset embedded with `include_*` must be added to
 `commonArgs.src` in `flake.nix`; CI checks this with
@@ -148,91 +142,19 @@ ignored paths for experiments.
 
 Read `DESIGN.md` before visual changes.
 
-## Skills
+## Agent skills
 
-<<<<<<< HEAD
-Agent-view live-daemon e2e (`tests/e2e/acp_focus_isolation_e2e.rs`) stands up a real `aoe serve --daemon` and attaches the native TUI structured view against it. It reuses the shared Node fake-ACP agent (`web/tests/helpers/fakeAcpAgent.mjs`) to drive a deterministic pending approval, so it needs `--features serve` and Node on `PATH` (it auto-skips via `require_node!` otherwise). The harness installs the fake as the `claude` / `claude-agent-acp` / `aoe-agent` shims (`install_acp_shim`), roots `$HOME` under `/tmp` (`new_in_tmp`, keeping the worker unix socket under the macOS `sun_path` limit), and stops the worker plus daemon on `Drop` (`stop_daemon_on_drop`).
+### Issue tracker
 
-Recording (for PR reviews): `RECORD_E2E=1 cargo test --features e2e-tests --test e2e -- --nocapture` locally (needs `asciinema` + `agg`, outputs to `target/e2e-recordings/`), or add the `needs-recording` label in CI.
+Issues live in GitHub Issues for `agent-of-empires/agent-of-empires`, via `gh`. See `docs/agents/issue-tracker.md`.
 
-### Web Dashboard Playwright Tests
+### Triage labels
 
-Two suites (mocked and live), which one to pick, the coverage-matrix mandate, and
-the mobile/touch recipe are in `web/AGENTS.md`.
+Only `needs-triage` and `ready-for-agent` exist. See `docs/agents/triage-labels.md`.
 
-## Commit & Pull Request Guidelines
+### Domain docs
 
-- Branch names: `feature/...`, `fix/...`, `docs/...`, `refactor/...`.
-- Commit messages: use conventional commit prefixes (`feat:`, `fix:`, `docs:`, `refactor:`).
-- PRs: follow the template in `.github/pull_request_template.md`. When creating PRs via `gh pr create`, read the template first and use its structure for the `--body` argument. Include a clear “what/why”, how you tested (`cargo test`, plus any manual tmux/TUI checks), and screenshots/recordings for UI changes.
-
-### Definition of done
-
-Before requesting review, every PR must clear:
-
-1. **`cargo fmt`, `cargo clippy`, `cargo test`** all clean (`--features serve` if the change touches the web dashboard or structured view). For any `web/` change, also **`cd web && npm run format:check && npm run lint`** (oxfmt + ESLint; both are CI gates, and neither ESLint nor tsc catches formatting).
-2. **Web tests when applicable.** If the change touches a user-facing dashboard flow listed in the coverage matrix mandate (auth, wizard, settings, profiles, sessions / sidebar, right panel / diff / notifications, directory browser, devices, git clone, connectivity, read-only), update `web/tests/coverage-matrix.json` and add or modify the appropriate Vitest / Playwright test. CI fails on a missing matrix entry.
-3. **Codecov checks.** See below.
-
-### Codecov requirements
-
-Coverage runs on every PR via the merge of Vitest + Playwright LCOVs (see `web/scripts/merge-coverage.mjs`). Current scope is `web/` only; a Rust backend coverage flag is queued as follow-up.
-
-**Two checks gate merges:**
-
-- **`codecov/patch`** (target: 75%). The lines your PR adds or changes must hit 75% coverage. This is the strict gate, sized so a small frontend PR with one missed line still passes.
-- **`codecov/project`** (target: auto). Overall repo coverage must not drop below `main`'s current level by more than the 1% threshold.
-
-**Components show up in the PR comment, not as status checks.** `codecov.yml` sets `component_management.default_rules.statuses: []`, so the per-component slices (App Shell, Auth, Structured View UI, etc.) appear under the components table in the Codecov PR comment but never post a separate GitHub status. The repo-wide `codecov/patch` and `codecov/project` checks are the only Codecov gates on the merge box. The component baselines are still being lifted by the foundation follow-ups (#1217 through #1224, threshold enforcement tracked in #1225); when you touch one of those surfaces, add tests that improve its number, but don't chase the comment-only component numbers on unrelated PRs.
-
-**Rust-only PRs.** Patch coverage is reported against `web/src/**` paths only, so a Rust-only diff is N/A for patch coverage and inherits the previous flag value via `carryforward: true`. The aggregate `codecov/patch` and `codecov/project` checks pass.
-
-## Git Configuration
-
-- Do not modify git configuration (e.g., `.gitconfig`, `.git/config`, `git config` commands) without explicit user approval.
-- The one exception: adding a new remote to fetch a contributor's fork during PR code review is allowed without asking.
-
-## Local Data & Configuration Tips
-
-- Runtime config/data location:
-  - **Linux**: `$XDG_CONFIG_HOME/agent-of-empires/` (defaults to `~/.config/agent-of-empires/`)
-  - **macOS**: `~/.agent-of-empires/` by default, or `$XDG_CONFIG_HOME/agent-of-empires/` when `XDG_CONFIG_HOME` is set or that dir already exists (issue #1948). Resolution is `get_app_dir_path` -> `macos_app_dir`; nothing is moved automatically, so an existing `~/.agent-of-empires/` keeps being used.
-  - **Windows**: `~/.agent-of-empires/`
-- Keep user data out of commits. For repo-local experiments, use ignored paths like `./.agent-of-empires/`, `.env`, and `.mcp.json`.
-- `aoe serve` writes several files to the app dir while running. All are owner-only (0600) where they contain secrets. The daemon cleans them up on shutdown; `daemon_pid()`'s stale-PID check sweeps them otherwise.
-  - `serve.pid`: daemon PID for `--stop` and reattach detection.
-  - `serve.url`: primary URL (includes the auth token) plus alternates.
-  - `serve.mode`: `tunnel` / `tailscale` / `local`.
-  - `serve.passphrase`: plaintext Tunnel passphrase, so the TUI can show it on reopen across restarts.
-  - `serve.last_mode`, `serve.last_port`: picker defaults across launches.
-  - `login_sessions.toml`: persisted dashboard login sessions (0600), so signed-in devices survive a daemon restart (#1235). Unlike the `serve.*` files it is intentionally NOT cleaned up on `--stop`; that would reproduce the re-prompt bug. Dropped on a passphrase change; gated by `auth.persist_sessions`.
-
-Daemon tracing and stdout/stderr now land in the configured `[logging].file_path` (default `~/.agent-of-empires/debug.log`) alongside the TUI and structured-view runners; see `docs/development/logging.md` for sinks and rotation.
-
-## Data Migrations
-
-Breaking changes to stored data (file locations, config schema) go through `src/migrations/`, not inline fallback/compat shims. A `.schema_version` file tracks state; `migrations::run_migrations()` runs pending ones in order on startup and bumps the version.
-
-Step-by-step recipe: `docs/development/adding-a-migration.md`.
-
-`docs/cli/reference.md` is auto-generated by `cargo xtask gen-docs`; edit the clap help in `src/cli/` and re-run instead. CI enforces it.
-
-## Embedded Assets and the Nix Build
-
-Every compile-time embedded asset (`include_bytes!`, `include_str!`, `include!`) that is not a `*.rs` or `*.toml` must be unioned into `commonArgs.src` in `flake.nix`; otherwise the Cargo source filter drops it and `nix build` fails on it while `cargo build` stays green (#3204). `scripts/check-nix-embedded-assets.py` validates this on every PR.
-
-## Website & Documentation
-
-The public website (agent-of-empires.com) is an Astro static site in `website/`.
-
-- **`docs/`** is the canonical source for all documentation and guide content. Edit docs here, never on the website side.
-- Astro component pages (`*.astro`) like `website/src/pages/guides/index.astro` are not generated; edit them directly.
-
-To add a new page to the website, follow `docs/development/adding-a-website-page.md`.
-
-## Design System
-
-Read `DESIGN.md` before any visual/UI change — fonts, colors, spacing, and aesthetic direction are defined there. Don't deviate without explicit approval; in QA mode, flag code that doesn't match.
+Single-context: root `CONTEXT.md` plus `docs/adr/`. See `docs/agents/domain.md`.
 
 ## Local Deployment Workflow (`latest` worktree)
 
@@ -251,9 +173,9 @@ holds.
   release tag.
 - `~/bin/aoe` -> `~/projects/agent-of-empires/latest/target/release/aoe`.
   Do not point this at anything else. The binary at this path must be
-  built with `--features serve` (see the canonical build command at the
-  top of this file); otherwise `aoe serve` and the web dashboard are
-  unavailable from the deployed binary.
+  built with `--features web` (the canonical flag; `--features serve`
+  is a deprecated alias kept for one release). Without `web`, `aoe
+  serve` errors and the browser dashboard is unreachable.
 - `latest/rust-toolchain.toml` pins the toolchain to `nightly`. This is
   not a stylistic choice; stable builds have failed on this machine
   while nightly succeeds. Do not run `cargo build --release` against
@@ -277,20 +199,23 @@ The current customizations are:
 - A `rust-toolchain.toml` pinning the channel to `nightly`.
 - A scrollable-wrapper fix in `web/src/components/acp/SessionConfigControls.tsx`
   for long model dropdowns (an early variant of upstream's own
-  `441132f7`).
+  `441132f7`). Upstream's vitest coverage is more thorough; on each
+  upgrade, prefer the upstream version of this file unless there is a
+  concrete reason to keep the local variant.
 
 When you add a new local change, commit it on the `latest` branch with
 a conventional-commit message and (per the Definition of done above)
-clear `cargo fmt` / `cargo clippy` / `cargo test` before rebuilding.
+clear `cargo fmt` / `cargo clippy` / `cargo nextest run` before
+rebuilding.
 
 ### Cutting a new version (upgrade procedure)
 
-When upstream tags a new release (e.g. `v1.15.0`):
+When upstream tags a new release (e.g. `v1.21.0`):
 
 1. **Fetch and inspect.** From anywhere in the repo:
    ```sh
    git fetch upstream --tags
-   git tag -l 'v1.*' | sort -V | tail -5
+   git tag -l 'v*' | sort -V | tail -5
    ```
 2. **Stage the upgrade in `latest/`.** The `latest` worktree holds any
    local commits on top of the old release, so a naive `reset --hard`
@@ -300,26 +225,31 @@ When upstream tags a new release (e.g. `v1.15.0`):
    git fetch upstream --tags
    git merge --no-ff v1.<new>    # resolve any conflicts vs local customizations
    ```
-   Expect a conflict in `web/src/components/acp/SessionConfigControls.{tsx,test.tsx}`
-   while the upstream scrollable-fix variant still diverges from the
-   local one; take the upstream version (their vitest is more thorough)
-   unless you have a reason to keep the local variant.
+   Conflicts are most likely in `AGENTS.md`, `rust-toolchain.toml`,
+   `web/package-lock.json`, and any `web/` component a local
+   customization touched. Take upstream for `package-lock.json` and let
+   `npm install` regenerate it; take upstream for any `web/` component
+   that has been structurally refactored upstream and re-port local
+   additions into the upstream architecture on top.
 3. **Rebuild and reinstall.** The symlink already points at
    `latest/target/release/aoe`, so a successful release build is all
    that's needed. The `rust-toolchain.toml` pin selects nightly for
-   you; do not pass `+stable`. The web dashboard is mandatory here,
-   so always pass `--features serve`:
+   you; do not pass `+stable`. Run tests with `cargo nextest run`
+   (non-e2e) and `cargo test --features e2e-tests --test e2e` (e2e);
+   the binary itself:
    ```sh
-   cargo build --release --features serve
+   cargo build --release --features web
    aoe --version    # should report the new version string
-   aoe serve --help # should list the serve subcommand; if 'unrecognized subcommand',
-                    # the binary was built without --features serve
+   aoe serve --help # should list the serve subcommand; if 'unrecognized
+                    # subcommand', the binary was built without
+                    # --features web
    ```
-   If `cargo build --release --features serve` fails partway, do not
-   retry with `cargo +stable build --release`. The nightly pin is the
-   only working configuration; debug the failure or revert the merge.
-   If the build script fails because `npm` is missing, install Node
-   first, then rebuild -- the failure is not a Rust toolchain problem.
+   If `cargo build --release --features web` fails partway, do not
+   retry with `cargo +stable build --release --features web`. The
+   nightly pin is the only working configuration; debug the failure
+   or revert the merge. If the build script fails because `npm` is
+   missing, install Node first, then rebuild -- the failure is not a
+   Rust toolchain problem.
 4. **Smoke-test.** `aoe` from a shell, attach a session, confirm the
    web dashboard comes up under `aoe serve --host 0.0.0.0`.
 
@@ -338,7 +268,7 @@ over".
   symlink.
 - Do not edit `latest/` and skip the rebuild. The symlink serves the
   binary on disk; an unbuilt edit is invisible to `aoe`.
-- Do not run `cargo build --release` (without `--features serve`) on
+- Do not run `cargo build --release` (without `--features web`) on
   `latest/`. The resulting binary will be TUI-only and `aoe serve`
   will fail with *"unrecognized subcommand 'serve'"*. If you need a
   TUI-only build for fast iteration, build it in a scratch worktree,
@@ -365,6 +295,3 @@ Key routing rules:
 - Architecture review → invoke plan-eng-review
 - Save progress, checkpoint, resume → invoke checkpoint
 - Code quality, health check → invoke health
-=======
-When an available skill matches the request, invoke it before doing the work.
->>>>>>> v1.17.1

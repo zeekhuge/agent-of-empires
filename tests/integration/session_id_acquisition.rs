@@ -6,7 +6,7 @@ use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-use crate::common::{setup_temp_home, tmux_socket};
+use crate::common::{disable_systemd_scopes, setup_temp_home, tmux_socket, TestHome};
 
 const VALID_CLAUDE_UUID: &str = "019342ab-1234-7def-8901-abcdef012345";
 
@@ -42,6 +42,35 @@ impl Drop for EnvRestore {
     }
 }
 
+/// A temp home whose aoe, in process or spawned, never reaches the
+/// developer's systemd user manager: scopes are off in its config, and the
+/// runtime dir and bus point nowhere, because the in-process settings are
+/// cached by whichever test reads them first.
+struct IsolatedHome {
+    _bus: EnvRestore,
+    _runtime: EnvRestore,
+    _runtime_dir: tempfile::TempDir,
+    home: TestHome,
+}
+
+impl IsolatedHome {
+    fn new() -> Self {
+        let home = setup_temp_home();
+        disable_systemd_scopes(&agent_of_empires::session::get_app_dir().unwrap());
+        let runtime_dir = tempfile::tempdir().unwrap();
+        Self {
+            _runtime: EnvRestore::set("XDG_RUNTIME_DIR", runtime_dir.path()),
+            _bus: EnvRestore::set("DBUS_SESSION_BUS_ADDRESS", ""),
+            _runtime_dir: runtime_dir,
+            home,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.home.path()
+    }
+}
+
 fn acknowledge_agent_hooks() {
     agent_of_empires::session::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
@@ -64,7 +93,7 @@ fn start_with_size_opts_returns_skipped_when_pane_preexists() {
         eprintln!("skipping: tmux not on PATH");
         return;
     }
-    let _temp = setup_temp_home();
+    let _temp = IsolatedHome::new();
     let mut inst = Instance::new("F1Regression", "/tmp/aoe-f1-regression");
     inst.tool = "claude".to_string();
     // Make is_existing=true the path acquire would take if reached, so any
@@ -111,7 +140,7 @@ fn start_with_size_opts_relaunches_a_dead_pane() {
         eprintln!("skipping: tmux not on PATH");
         return;
     }
-    let temp = setup_temp_home();
+    let temp = IsolatedHome::new();
     acknowledge_agent_hooks();
     let workdir = temp.path().join("workdir");
     std::fs::create_dir_all(&workdir).expect("create workdir");
@@ -180,7 +209,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
         eprintln!("skipping: tmux not on PATH");
         return;
     }
-    let temp = setup_temp_home();
+    let temp = IsolatedHome::new();
     acknowledge_agent_hooks();
     // The transcript probe reads this dir; an empty one is what makes the
     // stored sid launch fresh-pinned rather than with `--resume`. Restored on
@@ -229,10 +258,10 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
             agent: "claude".into(),
             stores: vec![temp.path().join(".claude")],
             configuration: Vec::new(),
-            exported_default_store: false,
             cwd: workdir.clone(),
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
+            exported_default_store: None,
         }),
         transcript_path: None,
     });
@@ -273,7 +302,7 @@ fn fork_child_publication_confirms_preallocated_identity() {
     if !tmux_available() {
         return;
     }
-    let temp = setup_temp_home();
+    let temp = IsolatedHome::new();
     acknowledge_agent_hooks();
     let project = temp.path().join("project");
     let bin = temp.path().join("bin");
@@ -384,4 +413,116 @@ fn wait_until(check: impl Fn() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     check()
+}
+
+/// Claude's Bash tool running `codex exec` fires Codex's `SessionStart` identity hook with the
+/// Claude pane's inherited `AOE_*` environment. The real `aoe __extract-session-id` must refuse a
+/// publisher that names another agent, or the pane would later resume a foreign conversation.
+#[test]
+#[serial]
+fn extract_session_id_refuses_a_different_agents_publisher() {
+    let _temp = IsolatedHome::new();
+    let aoe = env!("CARGO_BIN_EXE_aoe");
+    let euid = Command::new("id").arg("-u").output().unwrap();
+    let base = std::path::PathBuf::from(format!(
+        "/tmp/aoe-hooks-{}",
+        String::from_utf8_lossy(&euid.stdout).trim()
+    ));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sid = "019342ab-1234-7def-8901-abcdef0cafe1";
+    for (case, publisher, pane_agent, writes) in [
+        ("nested", "codex", "claude", false),
+        ("reverse", "claude", "codex", false),
+        ("own", "codex", "codex", true),
+    ] {
+        let id = format!("xagent-{case}-{nonce}");
+        let mut child = Command::new(aoe)
+            .args(["__extract-session-id", "--field", "session-id"])
+            .args(["--agent", publisher])
+            .env("AOE_INSTANCE_ID", &id)
+            .env("AOE_AGENT_BIN", pane_agent)
+            .env_remove("AOE_AGENT_PID")
+            .env_remove("AOE_SESSION_SOURCE")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            &mut child.stdin.take().unwrap(),
+            format!(r#"{{"session_id":"{sid}"}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success(), "{case}");
+        let sidecar = base.join(&id).join("session_id");
+        let written = std::fs::read_to_string(&sidecar).ok();
+        let _ = std::fs::remove_dir_all(base.join(&id));
+        assert_eq!(
+            written.as_deref(),
+            writes.then_some(sid),
+            "{case}: {publisher} hook in a {pane_agent} pane"
+        );
+    }
+}
+
+/// `company-codex` can be Codex itself under another name (here a symlink), so the pane's outer
+/// process is not named `codex`. A nested `codex exec` below it must still be refused: the launch
+/// names its program in `AOE_AGENT_PROGRAM`, and the real hook binary counts it on the walk.
+#[test]
+#[serial]
+fn extract_session_id_refuses_a_nested_agent_under_a_renamed_launch() {
+    if !std::path::Path::new("/proc/self/cmdline").exists() {
+        return;
+    }
+    let temp = IsolatedHome::new();
+    let aoe = env!("CARGO_BIN_EXE_aoe");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["company-codex", "codex"] {
+        std::os::unix::fs::symlink("/bin/sh", bin.join(name)).unwrap();
+    }
+    let euid = Command::new("id").arg("-u").output().unwrap();
+    let base = std::path::PathBuf::from(format!(
+        "/tmp/aoe-hooks-{}",
+        String::from_utf8_lossy(&euid.stdout).trim()
+    ));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sid = "019342ab-1234-7def-8901-abcdef0cafe2";
+    let publish = format!(
+        r#"printf '{{"session_id":"{sid}"}}' | {} __extract-session-id --field session-id --agent codex"#,
+        shell_words::quote(aoe)
+    );
+    // `$$` of the outer shell is the renamed agent the launch recorded as AOE_AGENT_PID.
+    let outer = |inner: &str| format!("export AOE_AGENT_PID=$$; {inner}; true");
+    let nested = format!(
+        "{} -c {}",
+        shell_words::quote(bin.join("codex").to_str().unwrap()),
+        shell_words::quote(&format!("{publish}; true"))
+    );
+    for (case, script, program, writes) in [
+        ("outer", outer(&publish), Some("company-codex"), true),
+        ("nested", outer(&nested), Some("company-codex"), false),
+        // Without the launched program's name the nested codex was the only one counted.
+        ("nested_unnamed", outer(&nested), None, true),
+    ] {
+        let id = format!("renamed-{case}-{nonce}");
+        let mut command = Command::new(bin.join("company-codex"));
+        command
+            .args(["-c", &script])
+            .env("AOE_INSTANCE_ID", &id)
+            .env("AOE_AGENT_BIN", "codex")
+            .env_remove("AOE_AGENT_PROGRAM")
+            .env_remove("AOE_SESSION_SOURCE");
+        if let Some(program) = program {
+            command.env("AOE_AGENT_PROGRAM", program);
+        }
+        assert!(command.status().unwrap().success(), "{case}");
+        let written = std::fs::read_to_string(base.join(&id).join("session_id")).ok();
+        let _ = std::fs::remove_dir_all(base.join(&id));
+        assert_eq!(written.as_deref(), writes.then_some(sid), "{case}");
+    }
 }

@@ -86,6 +86,23 @@ pub struct ListEditState {
     pub adding_new: bool,
 }
 
+/// Clickable parts of the expanded list editor, captured by render.
+#[derive(Default)]
+pub(super) struct ListEditHits {
+    /// Item index and screen rect per visible item row.
+    pub rows: Vec<(usize, ratatui::layout::Rect)>,
+    /// Header actions; a click acts like pressing the key.
+    pub actions: Vec<(crossterm::event::KeyCode, ratatui::layout::Rect)>,
+}
+
+impl ListEditHits {
+    pub fn rects(&self) -> Vec<ratatui::layout::Rect> {
+        let mut rects = crate::tui::dialogs::target_rects(&self.actions);
+        rects.extend(crate::tui::dialogs::target_rects(&self.rows));
+        rects
+    }
+}
+
 /// A field that matched the settings-search query, plus where it lives.
 #[derive(Debug, Clone)]
 pub(super) struct SearchHit {
@@ -212,6 +229,11 @@ pub struct SettingsView {
     /// Last hovered cell, kept apart from `selected_*` so the mouse never
     /// disturbs the keyboard cursor. Cleared on every keypress.
     pub(super) mouse_pos: Option<(u16, u16)>,
+    /// Expanded list editor hit rects; empty while no list is open.
+    pub(super) list_edit_hits: ListEditHits,
+    /// Visual only: `(d)elete` acts on the selection, which the pointer must
+    /// not retarget on its way to the header.
+    pub(super) list_hover: crate::tui::components::hover::HoverState,
 
     /// The command palette's plugin manager, hosted inline in the Plugins
     /// category.
@@ -296,6 +318,8 @@ impl SettingsView {
             field_rects: Vec::new(),
             scrollbar_area: ratatui::layout::Rect::default(),
             mouse_pos: None,
+            list_edit_hits: ListEditHits::default(),
+            list_hover: Default::default(),
             plugin_manager: crate::tui::dialogs::PluginManagerDialog::embedded(),
             plugins_fields_focus: false,
         };
@@ -340,6 +364,10 @@ impl SettingsView {
         if scope != SettingsScope::Repo {
             push_tab(&mut rows, SettingsCategory::Tmux);
         }
+        // Every systemd field is global-only, so other scopes would show an empty tab.
+        if scope == SettingsScope::Global {
+            push_tab(&mut rows, SettingsCategory::Systemd);
+        }
 
         push_section(&mut rows, "Notifications");
         if scope != SettingsScope::Repo {
@@ -370,31 +398,19 @@ impl SettingsView {
     /// selection.
     pub(super) fn hovered_scope(&self) -> Option<SettingsScope> {
         let (col, row) = self.mouse_pos?;
-        let pos = ratatui::layout::Position::from((col, row));
-        self.scope_tab_rects
-            .iter()
-            .find(|(_, rect)| rect.contains(pos))
-            .map(|(scope, _)| *scope)
+        crate::tui::dialogs::hit(&self.scope_tab_rects, col, row)
     }
 
     /// Category-row index under the mouse cursor, if any.
     pub(super) fn hovered_category(&self) -> Option<usize> {
         let (col, row) = self.mouse_pos?;
-        let pos = ratatui::layout::Position::from((col, row));
-        self.category_rects
-            .iter()
-            .find(|(_, rect)| rect.contains(pos))
-            .map(|(idx, _)| *idx)
+        crate::tui::dialogs::hit(&self.category_rects, col, row)
     }
 
     /// Field-row index under the mouse cursor, if any.
     pub(super) fn hovered_field(&self) -> Option<usize> {
         let (col, row) = self.mouse_pos?;
-        let pos = ratatui::layout::Position::from((col, row));
-        self.field_rects
-            .iter()
-            .find(|(_, rect)| rect.contains(pos))
-            .map(|(idx, _)| *idx)
+        crate::tui::dialogs::hit(&self.field_rects, col, row)
     }
 
     /// The category at `selected_category`, by invariant always a
@@ -632,6 +648,12 @@ impl SettingsView {
             .saturating_sub(self.fields_viewport_height)
     }
 
+    /// Whether the help overlay or instruction editor covers the panels, so
+    /// wheel and scrollbar input must not move the fields behind it.
+    pub(super) fn has_overlay(&self) -> bool {
+        self.show_help || self.custom_instruction_dialog.is_some()
+    }
+
     /// Move the fields viewport by the wheel. `up` scrolls toward the top.
     /// When the search popup is open the wheel drives its ranked-hit
     /// cursor instead, matching the Up/Down keys. Returns true when
@@ -647,6 +669,9 @@ impl SettingsView {
         // step lands mid-row and reads as jumpy. Line granularity keeps
         // the panel gliding.
         const STEP: u16 = 1;
+        if self.has_overlay() {
+            return false;
+        }
         if self.search_input.is_some() {
             if up {
                 if self.search_selected > 0 {
@@ -681,7 +706,7 @@ impl SettingsView {
     /// further left.
     pub fn hit_scrollbar(&self, col: u16, row: u16) -> bool {
         let bar = self.scrollbar_area;
-        if bar.width == 0 {
+        if bar.width == 0 || self.has_overlay() {
             return false;
         }
         let left = bar.x.saturating_sub(1);
@@ -1121,6 +1146,7 @@ mod categories_for_scope_tests {
 
     /// StatusHooks, Tmux and Sound are gated off Repo scope: their sections
     /// are not repo-overridable, so a Repo tab would strand edits at save.
+    /// Systemd holds only global-only fields, so it shows under Global alone.
     #[test]
     fn repo_scope_drops_non_repo_overridable_categories() {
         let has_tab = |rows: &[CategoryRow], cat| rows.iter().any(|r| r.as_tab() == Some(cat));
@@ -1141,6 +1167,10 @@ mod categories_for_scope_tests {
             has_tab(&repo, SettingsCategory::Sandbox),
             "repo-overridable"
         );
+        let profile = SettingsView::categories_for_scope(SettingsScope::Profile);
+        assert!(has_tab(&global, SettingsCategory::Systemd));
+        assert!(!has_tab(&profile, SettingsCategory::Systemd), "global-only");
+        assert!(!has_tab(&repo, SettingsCategory::Systemd), "global-only");
     }
 }
 
@@ -1184,10 +1214,11 @@ mod dirty_tracking_tests {
         (home, temp, view)
     }
 
-    /// The unsaved-changes flag is diff-based, not a one-way latch.
+    /// The unsaved-changes flag is diff-based, not a one-way latch, and a
+    /// save resets the baseline it diffs against.
     #[test]
     #[serial]
-    fn reverting_an_edit_clears_unsaved_changes() {
+    fn unsaved_changes_track_the_diff_from_the_last_save() {
         let (_home, _temp, mut view) = fresh_view();
         assert!(!view.has_changes, "a freshly loaded view is clean");
 
@@ -1203,13 +1234,8 @@ mod dirty_tracking_tests {
             !view.has_changes,
             "reverting the edit should clear unsaved changes"
         );
-    }
 
-    /// Saving adopts the live config as the new baseline.
-    #[test]
-    #[serial]
-    fn save_resets_the_baseline() {
-        let (_home, _temp, mut view) = fresh_view();
+        // Saving adopts the live config as the new baseline.
         view.scope = SettingsScope::Profile;
 
         view.profile_config.description = Some("from-save".to_string());
@@ -1497,10 +1523,11 @@ mod scroll_tests {
         );
     }
 
-    /// The hit test covers the bar plus the padding column to its left.
+    /// The hit test covers the bar plus the padding column to its left, and
+    /// a drag maps the track row onto the scroll range.
     #[test]
     #[serial]
-    fn hit_scrollbar_covers_the_bar_and_its_padding_column() {
+    fn scrollbar_hit_test_and_drag() {
         let (_t, _guard, mut view) = fresh_view();
         view.scrollbar_area = Rect::new(70, 3, 1, 10);
 
@@ -1513,13 +1540,8 @@ mod scroll_tests {
 
         view.scrollbar_area = Rect::default();
         assert!(!view.hit_scrollbar(70, 5), "no bar => no hit");
-    }
 
-    /// Dragging the thumb pins the offset to either end of the track.
-    #[test]
-    #[serial]
-    fn scrollbar_drag_maps_row_to_offset() {
-        let (_t, _guard, mut view) = fresh_view();
+        // Dragging the thumb pins the offset to either end of the track.
         make_overflowing(&mut view);
         let max = view.max_fields_scroll();
         view.scrollbar_area = Rect::new(70, 3, 1, 10); // rows 3..=12
