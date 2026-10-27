@@ -33,15 +33,17 @@ export interface ToolbarKeySpec {
   arrow?: "up" | "down" | "left" | "right";
 }
 
-/** Modifier toggles offered by the custom key picker. */
-export type ToolbarModifier = "ctrl" | "alt" | "shift";
+/** Modifier toggles offered by the custom key picker; "chord" is the backslash prefix, exclusive with the rest. */
+export type ToolbarModifier = "ctrl" | "alt" | "shift" | "chord";
 
 /** A picker combo stored inline in the row, so removing the key deletes the definition. */
 export interface CustomToolbarKey {
   /** One of the picker keys: a letter, digit, arrow, or f1 through f12. */
   key: string;
-  /** Alphabetically ordered, duplicate-free subset of ctrl/alt/shift; empty for a plain key. */
+  /** Alphabetically ordered, duplicate-free subset of ctrl/alt/shift/chord; empty for a plain key. */
   mods: ToolbarModifier[];
+  /** Optional keycap text; blank derives it from the combo. */
+  label?: string;
 }
 
 /** A row entry: either a catalog id or a custom combo. */
@@ -79,11 +81,15 @@ export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "ctr
 /** The row scrolls horizontally once it overflows; the cap bounds a hand-edited settings payload. */
 export const MAX_TOOLBAR_KEYS = 20;
 
+/** Keycaps and the settings list stay narrow, so custom labels are short. */
+export const MAX_CUSTOM_KEY_LABEL = 6;
+
 const SPECS = new Map<string, ToolbarKeySpec>(TOOLBAR_KEY_CATALOG.map((spec) => [spec.id, spec]));
 
-const MOD_GLYPH: Record<ToolbarModifier, string> = { ctrl: "^", alt: "⌥", shift: "⇧" };
-const MOD_NAME: Record<ToolbarModifier, string> = { ctrl: "Ctrl", alt: "Alt", shift: "Shift" };
-const MOD_NAME_ORDER: readonly ToolbarModifier[] = ["ctrl", "alt", "shift"];
+type RealModifier = Exclude<ToolbarModifier, "chord">;
+const MOD_GLYPH: Record<RealModifier, string> = { ctrl: "^", alt: "⌥", shift: "⇧" };
+const MOD_NAME: Record<RealModifier, string> = { ctrl: "Ctrl", alt: "Alt", shift: "Shift" };
+const MOD_NAME_ORDER: readonly RealModifier[] = ["ctrl", "alt", "shift"];
 const ARROW_KEYS = ["up", "down", "left", "right"] as const;
 type ArrowKey = (typeof ARROW_KEYS)[number];
 const ARROW_FINAL: Record<ArrowKey, string> = { up: "A", down: "B", right: "C", left: "D" };
@@ -127,10 +133,16 @@ function canonicalMods(value: unknown): ToolbarModifier[] | null {
   if (!Array.isArray(value)) return null;
   const mods = new Set<ToolbarModifier>();
   for (const mod of value) {
-    if (mod !== "ctrl" && mod !== "alt" && mod !== "shift") return null;
+    if (mod !== "ctrl" && mod !== "alt" && mod !== "shift" && mod !== "chord") return null;
     mods.add(mod);
   }
   return [...mods].sort();
+}
+
+function customLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().slice(0, MAX_CUSTOM_KEY_LABEL);
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function isCustomToolbarKey(value: unknown): value is CustomToolbarKey {
@@ -151,6 +163,17 @@ export function customToolbarKeySpec(def: CustomToolbarKey): ToolbarKeySpec | nu
   const ctrl = mods.includes("ctrl");
   const alt = mods.includes("alt");
   const shift = mods.includes("shift");
+  const id = `custom:${[...mods, key].join("+")}` as `custom:${string}`;
+  if (mods.includes("chord")) {
+    // The REPL binds a backslash followed by a plain letter, so the chord excludes real modifiers and other keys.
+    if (ctrl || alt || shift || !LETTERS.includes(key)) return null;
+    return {
+      id,
+      label: customLabel(def.label) ?? `\\${key}`,
+      name: `Chord ${key}`,
+      data: `\\${key}`,
+    };
+  }
   // xterm's modifier parameter: 1 plus 1 for Shift, 2 for Alt, 4 for Ctrl.
   const m = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
   const esc = (bytes: string) => (alt ? `\x1b${bytes}` : bytes);
@@ -191,8 +214,9 @@ export function customToolbarKeySpec(def: CustomToolbarKey): ToolbarKeySpec | nu
     return null;
   }
   return {
-    id: `custom:${[...mods, key].join("+")}`,
+    id,
     label:
+      customLabel(def.label) ??
       MOD_NAME_ORDER.filter((mod) => mods.includes(mod))
         .map((mod) => MOD_GLYPH[mod])
         .join("") + glyph,
@@ -232,7 +256,7 @@ export function normalizeToolbarKeys(value: unknown): ToolbarKeyEntry[] {
     const spec = customToolbarKeySpec(entry);
     if (!spec || seen.has(spec.id)) continue;
     seen.add(spec.id);
-    entries.push({ key: entry.key, mods: canonicalMods(entry.mods)! });
+    entries.push({ key: entry.key, mods: canonicalMods(entry.mods)!, label: customLabel(entry.label) });
   }
   return entries;
 }

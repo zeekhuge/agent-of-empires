@@ -112,6 +112,23 @@ describe("MobileTerminalToolbar keys", () => {
     expect(sendData.mock.calls).toEqual([["\x15"], ["\x1bx"], ["\x1b[15~"]]);
   });
 
+  it("renders a backslash chord as one tap, and a label without changing the bytes", () => {
+    const { sendData } = renderToolbar({
+      keys: [
+        { key: "r", mods: ["chord"] },
+        { key: "u", mods: ["ctrl"], label: "kill" },
+      ],
+    });
+    const chord = screen.getByLabelText("Chord r");
+    expect(chord.textContent).toBe("\\r");
+    const labeled = screen.getByLabelText("Ctrl+U");
+    expect(labeled.textContent).toBe("kill");
+
+    fireEvent.click(chord);
+    fireEvent.click(labeled);
+    expect(sendData.mock.calls).toEqual([["\\r"], ["\x15"]]);
+  });
+
   it("repeats a held custom arrow like the catalog arrows", () => {
     vi.useFakeTimers();
     const { sendData } = renderToolbar({ keys: [{ key: "right", mods: ["ctrl"] }] });

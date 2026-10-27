@@ -69,6 +69,37 @@ describe("MobileKeysSettings", () => {
     expect(stored().mobileToolbarKeys).not.toContainEqual({ key: "u", mods: ["alt", "ctrl"] });
   });
 
+  it("names a custom key with the optional label", () => {
+    render(<MobileKeysSettings />);
+    toggleMod("Ctrl");
+    chooseKey("u");
+    fireEvent.change(screen.getByLabelText("Custom key label"), { target: { value: "kill" } });
+    expect(addCustomButton().textContent).toBe("+ kill");
+
+    fireEvent.click(addCustomButton());
+    expect(rowLabels()).toContain("killCtrl+U");
+    expect(stored().mobileToolbarKeys).toContainEqual({ key: "u", mods: ["ctrl"], label: "kill" });
+  });
+
+  it("builds a backslash chord that excludes the real modifiers", () => {
+    render(<MobileKeysSettings />);
+    toggleMod("Ctrl");
+    toggleMod("Backslash");
+    expect(screen.getByRole("button", { name: "Ctrl", exact: true }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: "Backslash" }).getAttribute("aria-pressed")).toBe("true");
+
+    chooseKey("r");
+    expect(addCustomButton().textContent).toBe("+ \\r");
+    fireEvent.click(addCustomButton());
+    expect(rowLabels()).toContain("\\rChord r");
+    expect(stored().mobileToolbarKeys).toContainEqual({ key: "r", mods: ["chord"] });
+
+    // The chord prefixes a plain letter only.
+    fireEvent.click(screen.getByLabelText("Remove Chord r"));
+    chooseKey("up");
+    expect(addCustomButton()).toHaveProperty("disabled", true);
+  });
+
   it("refuses combos with no terminal bytes and duplicates of keys already in the row", () => {
     seed({ mobileToolbarKeys: ["ctrl-c", "compose"] });
     render(<MobileKeysSettings />);
@@ -97,9 +128,12 @@ describe("MobileKeysSettings", () => {
         { key: "u", mods: ["ctrl"] },
         "ctrl",
         { key: "f5" },
+        { key: "f6", label: "tools" },
+        { key: "f7", label: 123 },
         { key: "5", mods: ["shift"] },
         { key: "bogus" },
         { key: "u", mods: ["bogus"] },
+        { key: "r", mods: ["chord", "ctrl"] },
         "enter",
         "home",
         "end",
@@ -125,6 +159,11 @@ describe("MobileKeysSettings", () => {
     expect(rowLabels()).toHaveLength(MAX_TOOLBAR_KEYS);
     expect(rowLabels()).toContain("^UCtrl+U");
     expect(rowLabels()).toContain("F5F5");
+    // Labels survive when valid and trim away when blank or not a string.
+    expect(rowLabels()).toContain("toolsF6");
+    expect(rowLabels()).toContain("F7F7");
+    // A chord mixed with Ctrl is not a terminal key.
+    expect(rowLabels()).not.toContain("\\rChord r");
     expect(screen.getByLabelText("Add New")).toHaveProperty("disabled", true);
   });
 

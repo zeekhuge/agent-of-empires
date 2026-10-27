@@ -305,7 +305,7 @@
         "web/src/components/settings/MobileKeysSettings.tsx",
         "web/src/lib/terminalToolbarKeys.ts"
       ],
-      "reason": "Covers the custom key picker, byte resolution for picker combos, and the horizontal scrolling of an overflowing key row."
+      "reason": "Covers the custom key picker (modifier combos, backslash chords, optional labels), byte resolution for picker combos, and the horizontal scrolling of an overflowing key row."
     },
     {
       "id": "terminal.selection-hold",

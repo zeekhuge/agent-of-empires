@@ -4,6 +4,7 @@ import { useWebSettings } from "../../hooks/useWebSettings";
 import {
   CUSTOM_KEY_GROUPS,
   DEFAULT_TOOLBAR_KEYS,
+  MAX_CUSTOM_KEY_LABEL,
   MAX_TOOLBAR_KEYS,
   TOOLBAR_KEY_CATALOG,
   customToolbarKeySpec,
@@ -13,10 +14,11 @@ import {
   type ToolbarModifier,
 } from "../../lib/terminalToolbarKeys";
 
-const MOD_TOGGLES: ReadonlyArray<{ mod: ToolbarModifier; label: string }> = [
+const MOD_TOGGLES: ReadonlyArray<{ mod: ToolbarModifier; label: string; name?: string }> = [
   { mod: "ctrl", label: "Ctrl" },
   { mod: "alt", label: "Alt" },
   { mod: "shift", label: "Shift" },
+  { mod: "chord", label: "\\", name: "Backslash" },
 ];
 
 function RowButton({
@@ -50,6 +52,7 @@ export function MobileKeysSettings() {
   const setKeys = (next: ToolbarKeyEntry[]) => update({ mobileToolbarKeys: next });
   const [pickerMods, setPickerMods] = useState<ToolbarModifier[]>([]);
   const [pickerKey, setPickerKey] = useState("");
+  const [pickerLabel, setPickerLabel] = useState("");
   const move = (from: number, to: number) => {
     const next = [...keys];
     const [id] = next.splice(from, 1);
@@ -58,14 +61,22 @@ export function MobileKeysSettings() {
   };
   const available = TOOLBAR_KEY_CATALOG.filter((spec) => !keys.includes(spec.id));
   const full = keys.length >= MAX_TOOLBAR_KEYS;
-  const pickerSpec = pickerKey ? customToolbarKeySpec({ key: pickerKey, mods: pickerMods }) : null;
+  const pickerSpec = pickerKey
+    ? customToolbarKeySpec({ key: pickerKey, mods: pickerMods, label: pickerLabel.trim() || undefined })
+    : null;
   // The picker can rebuild combos the catalog already covers, like Ctrl+C; match on the bytes sent.
   const duplicate = pickerSpec !== null && keys.some((entry) => resolveToolbarKeySpec(entry).data === pickerSpec.data);
   const toggleMod = (mod: ToolbarModifier) =>
-    setPickerMods((mods) => (mods.includes(mod) ? mods.filter((m) => m !== mod) : [...mods, mod].sort()));
+    setPickerMods((mods) => {
+      if (mods.includes(mod)) return mods.filter((m) => m !== mod);
+      // The backslash chord prefixes a plain letter, so it and the real modifiers exclude each other.
+      const next: ToolbarModifier[] = mod === "chord" ? ["chord"] : [...mods.filter((m) => m !== "chord"), mod];
+      return next.sort();
+    });
   const addCustom = () => {
     if (!pickerSpec || duplicate || full) return;
-    setKeys([...keys, { key: pickerKey, mods: pickerMods }]);
+    setKeys([...keys, { key: pickerKey, mods: pickerMods, label: pickerLabel.trim() || undefined }]);
+    setPickerLabel("");
   };
 
   return (
@@ -127,11 +138,12 @@ export function MobileKeysSettings() {
         <div>
           <div className="text-[12px] text-text-muted mt-3 mb-1">Custom key</div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {MOD_TOGGLES.map(({ mod, label }) => (
+            {MOD_TOGGLES.map(({ mod, label, name }) => (
               <button
                 key={mod}
                 type="button"
                 aria-pressed={pickerMods.includes(mod)}
+                aria-label={name}
                 onClick={() => toggleMod(mod)}
                 className={`h-8 px-2 rounded-md border font-mono text-[12px] cursor-pointer transition-colors ${
                   pickerMods.includes(mod)
@@ -161,6 +173,14 @@ export function MobileKeysSettings() {
                 </optgroup>
               ))}
             </select>
+            <input
+              aria-label="Custom key label"
+              value={pickerLabel}
+              maxLength={MAX_CUSTOM_KEY_LABEL}
+              placeholder={pickerSpec ? pickerSpec.label : "Label"}
+              onChange={(e) => setPickerLabel(e.target.value)}
+              className="h-8 w-20 px-2 rounded-md border border-surface-700 bg-surface-800 font-mono text-[12px] text-text-primary placeholder:text-text-muted"
+            />
             <button
               type="button"
               aria-label="Add custom key"
@@ -174,7 +194,9 @@ export function MobileKeysSettings() {
           <p className="text-[11px] text-text-muted mt-1">
             {duplicate
               ? "That combination already has a key in the row."
-              : "Ctrl, Alt and Shift combine with the chosen key; Alt prefixes Escape."}
+              : pickerMods.includes("chord")
+                ? "Backslash prefixes the letter, like the catalog's \\n chord; it excludes Ctrl, Alt and Shift."
+                : "Ctrl, Alt and Shift combine with the chosen key; Alt prefixes Escape. The label is optional."}
           </p>
         </div>
         <p className="text-[11px] text-text-muted mt-1">
