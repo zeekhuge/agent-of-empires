@@ -257,7 +257,7 @@ export async function seedSettings(
     desktopFontSize?: number;
     autoOpenKeyboard?: boolean;
     persistentTerminals?: boolean;
-    mobileToolbarKeys?: string[];
+    mobileToolbarKeys?: Array<string | { key: string; mods?: string[] }>;
     showArrowJoystick?: boolean;
   },
 ) {

@@ -141,6 +141,44 @@ test.describe("Mobile keyboard detection and layout", () => {
   });
 });
 
+test.describe("Mobile toolbar key row", () => {
+  async function openWithFullRow(page: Page) {
+    const handle = await mockTerminalApis(page);
+    await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+    await openSession(page, handle, {
+      autoOpenKeyboard: false,
+      showArrowJoystick: false,
+      mobileToolbarKeys: [
+        "esc",
+        "tab",
+        "shift-tab",
+        "ctrl",
+        "backspace",
+        "enter",
+        "paste",
+        "compose",
+        "ctrl-c",
+        "ctrl-o",
+        { key: "u", mods: ["ctrl"] },
+        { key: "f5" },
+      ],
+    });
+    return handle;
+  }
+
+  test("scrolls horizontally once the keys overflow the screen", async ({ page }) => {
+    await openWithFullRow(page);
+    const bar = page.locator("[data-terminal-toolbar]");
+    await expect(bar).toBeVisible();
+    const overflow = await bar.evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(overflow).toBeGreaterThan(0);
+    await bar.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+    await expect.poll(() => bar.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+    // A key scrolled off to the right is still present in the row.
+    await expect(bar.getByRole("button", { name: "F5" })).toBeAttached();
+  });
+});
+
 test.describe("Mobile proxy input keydown handling", () => {
   async function setupProxySession(page: Page) {
     const handle = await mockTerminalApis(page);

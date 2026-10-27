@@ -3,7 +3,12 @@ import type { RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
-import { MAX_TOOLBAR_KEYS, toolbarKeySpec, type ToolbarKeyId, type ToolbarKeySpec } from "../lib/terminalToolbarKeys";
+import {
+  MAX_TOOLBAR_KEYS,
+  resolveToolbarKeySpec,
+  type ToolbarKeyEntry,
+  type ToolbarKeySpec,
+} from "../lib/terminalToolbarKeys";
 import { StrokeIcon } from "./icons";
 
 function execCommandPaste(): boolean {
@@ -16,7 +21,7 @@ function execCommandPaste(): boolean {
 
 interface Props {
   /** The configured row, in order. */
-  keys: readonly ToolbarKeyId[];
+  keys: readonly ToolbarKeyEntry[];
   sendData: (data: string) => boolean;
   sendPaste: (text: string, submit: boolean) => boolean;
   /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
@@ -32,8 +37,9 @@ interface Props {
 }
 
 // Uniform key caps: a framed surface reads as a key, and one height, label size, and icon weight keep the row calm.
+// The 40px floor keeps every cap tappable once the row overflows and starts scrolling.
 const KEY_BASE =
-  "flex-1 min-w-0 h-10 flex items-center justify-center rounded-md border shadow-[inset_0_-1px_0_rgb(0_0_0/0.3)] transition-colors duration-75 select-none touch-manipulation [-webkit-touch-callout:none]";
+  "flex-1 min-w-10 h-10 flex items-center justify-center rounded-md border shadow-[inset_0_-1px_0_rgb(0_0_0/0.3)] transition-colors duration-75 select-none touch-manipulation [-webkit-touch-callout:none]";
 const KEY_CLASS = `${KEY_BASE} border-surface-700/70 bg-surface-800 text-text-primary active:bg-surface-700 active:border-surface-600`;
 const LATCHED_KEY_CLASS = `${KEY_BASE} border-brand-500/80 bg-brand-600/30 text-brand-400`;
 // Compose is the primary action: a neutral cap with an accent glyph, so it never reads as latched.
@@ -43,6 +49,16 @@ const ARROW_ROTATION = { up: 0, right: 90, down: 180, left: 270 } as const;
 
 /** An icon where the mono font's glyph renders small or boxed, otherwise the label. */
 function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
+  if (spec.arrow) {
+    return (
+      <StrokeIcon size={18} strokeWidth="1.75" hidden>
+        <g transform={`rotate(${ARROW_ROTATION[spec.arrow]} 12 12)`}>
+          <path d="M12 19V5" />
+          <path d="m5 12 7-7 7 7" />
+        </g>
+      </StrokeIcon>
+    );
+  }
   switch (spec.id) {
     case "backspace":
       return (
@@ -57,18 +73,6 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
         <StrokeIcon size={18} strokeWidth="1.75" hidden>
           <path d="M20 4v7a4 4 0 0 1-4 4H4" />
           <path d="m9 10-5 5 5 5" />
-        </StrokeIcon>
-      );
-    case "up":
-    case "down":
-    case "left":
-    case "right":
-      return (
-        <StrokeIcon size={18} strokeWidth="1.75" hidden>
-          <g transform={`rotate(${ARROW_ROTATION[spec.id]} 12 12)`}>
-            <path d="M12 19V5" />
-            <path d="m5 12 7-7 7 7" />
-          </g>
         </StrokeIcon>
       );
     default:
@@ -224,7 +228,7 @@ export function MobileTerminalToolbar({
       // keys keep all of it. Without, they drop to 8px less than the inset and move in from the rounded corners.
       data-terminal-toolbar
       data-compact={compact || undefined}
-      className={`shrink-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 border-t border-surface-700/50 ${
+      className={`shrink-0 flex items-center gap-1.5 pt-1.5 bg-surface-900 border-t border-surface-700/50 overflow-x-auto overscroll-x-contain ${
         compact
           ? "px-[max(0.5rem,calc(env(safe-area-inset-bottom)*0.7))] pb-[max(0.375rem,calc(env(safe-area-inset-bottom)-0.5rem))] [&_button]:h-9 [&_svg]:size-4 [&_span]:text-[11px]"
           : "px-2 pb-[calc(env(safe-area-inset-bottom)+0.375rem)]"
@@ -232,7 +236,7 @@ export function MobileTerminalToolbar({
       // Prevent toolbar taps from stealing focus away from the proxy input.
       onMouseDown={(e) => e.preventDefault()}
     >
-      {row.map((id) => renderKey(toolbarKeySpec(id)))}
+      {row.map((entry) => renderKey(resolveToolbarKeySpec(entry)))}
     </div>
   );
 }

@@ -292,6 +292,22 @@
       "reason": "Checks received terminal bytes and real input focus after ordinary, interrupt, and held toolbar keys consume Ctrl."
     },
     {
+      "id": "terminal.mobile-toolbar-custom-keys",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/mobile-keyboard.spec.ts",
+        "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
+        "src/components/__tests__/MobileTerminalToolbar.test.tsx"
+      ],
+      "components": [
+        "web/src/components/MobileTerminalToolbar.tsx",
+        "web/src/components/settings/MobileKeysSettings.tsx",
+        "web/src/lib/terminalToolbarKeys.ts"
+      ],
+      "reason": "Covers the custom key picker, byte resolution for picker combos, and the horizontal scrolling of an overflowing key row."
+    },
+    {
       "id": "terminal.selection-hold",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3407,7 +3423,12 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/sidebar-profile-filter.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/sidebarProfileFilter.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/ProfileChipRow.tsx",
+        "web/src/components/sidebar/useProfileFilter.ts",
+        "web/src/lib/sidebarProfileFilter.ts"
+      ]
     },
     {
       "id": "story.sidebar-fold-group",
