@@ -2302,6 +2302,15 @@ pub struct WebConfig {
     #[serde(default = "default_true")]
     #[setting(label = "Notify on scheduled wake", widget = "toggle", global_only)]
     pub notify_on_wake_fire: bool,
+
+    /// Replace the dashboard's top header bar with a 3px boundary strip in
+    /// the header's surface color. Config-only on purpose (`skip`): the bar's
+    /// toggles vanish with it, so it must not be flipped from the settings
+    /// UI it hides; its controls stay reachable via the command palette and
+    /// keyboard shortcuts.
+    #[serde(default)]
+    #[setting(skip)]
+    pub hide_top_bar: bool,
 }
 
 impl Default for WebConfig {
@@ -2312,6 +2321,7 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
+            hide_top_bar: false,
         }
     }
 }

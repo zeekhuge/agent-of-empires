@@ -951,6 +951,8 @@ export interface ServerAbout {
   acp_compaction_reminder_percent: number;
   acp_notice_display: "persistent" | "timeout" | "hidden";
   acp_notice_timeout_secs: number;
+  /** Resolved `web.hide_top_bar`: replace the top header bar with a 3px boundary strip. */
+  web_hide_top_bar: boolean;
   build_flavor: "debug" | "release";
   /** Entry bundle name, compared against this page's own to detect a stale client. */
   web_build_id?: string | null;

@@ -1583,6 +1583,9 @@ pub struct ServerAbout {
     /// This daemon run's id, which the web client sends back as a create's
     /// `retry_origin` so a restarted daemon never re-runs an attempt it cannot see.
     pub create_boot_id: String,
+    /// Resolved `web.hide_top_bar`: the dashboard replaces its top header
+    /// bar with a 3px boundary strip in the header's surface color.
+    pub web_hide_top_bar: bool,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -1590,8 +1593,8 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let passphrase_enabled = state.login_manager.is_enabled();
     let auth_mode =
         crate::server::resolve_auth_mode(&state.token_manager, &state.login_manager).await;
-    let acp_cfg =
-        crate::session::config::profile_config::resolve_config_or_warn(&state.profile).acp;
+    let resolved = crate::session::config::profile_config::resolve_config_or_warn(&state.profile);
+    let acp_cfg = resolved.acp;
     let acp_show_tool_durations = acp_cfg.show_tool_durations;
     let acp_wrap_tool_output = acp_cfg.wrap_tool_output;
     let acp_replay_events = acp_cfg.replay_events;
@@ -1599,6 +1602,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let acp_compaction_reminder_percent = acp_cfg.compaction_reminder_percent;
     let acp_notice_display = acp_cfg.notice_display;
     let acp_notice_timeout_secs = acp_cfg.notice_timeout_secs;
+    let web_hide_top_bar = resolved.web.hide_top_bar;
     let snapshot = state
         .sleep_inhibit_snapshot
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -1631,6 +1635,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
+        web_hide_top_bar,
     })
 }
 

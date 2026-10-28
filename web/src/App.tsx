@@ -2315,10 +2315,17 @@ function AppContent({
     return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
   }
 
+  // `web.hide_top_bar` (config.toml only): the header bar collapses to a 3px
+  // boundary strip in the header's surface color. Its controls stay reachable
+  // via the command palette (Ctrl/Cmd+K) and the sidebar/panel shortcuts.
+  const hideTopBar = !!serverAbout?.web_hide_top_bar;
+
   // The header collapse is a phone affordance for the conversation view only:
   // at md and up there is room for both the bar and the transcript, and on the
   // dashboard / settings / diff panes the bar is the only navigation there is.
+  // It also never applies with the bar hidden: there is no bar left to fold.
   const headerCollapsible =
+    !hideTopBar &&
     singlePane &&
     !fullPageView &&
     !!activeWorkspace &&
@@ -2328,39 +2335,50 @@ function AppContent({
   return (
     <AcpPrefsProvider value={acpPrefs}>
       <div className="h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
-        {/* Wrapped unconditionally, not behind the `headerCollapsible`
-            ternary: swapping the element type at this position would remount
-            `TopBar` (and reset its overflow menu) every time the boundary
-            flips, e.g. opening settings on a phone. An expanded region is a
-            `1fr` grid row around a fixed-height bar, so the wrapper is inert
-            for every view that cannot collapse. */}
-        <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
-          <TopBar
-            activeWorkspace={activeWorkspace}
-            activeSession={activeSession ?? null}
-            onToggleSidebar={handleToggleSidebar}
-            onOpenPalette={() => setShowPalette(true)}
-            onToggleDiff={toggleDiff}
-            paneIds={allPaneIds}
-            paneDescriptor={paneDescriptor}
-            isPaneOpen={isPaneOpen}
-            onTogglePane={togglePaneAny}
-            onOpenHelp={handleOpenHelp}
-            onOpenAbout={handleOpenAbout}
-            onStartTutorial={tour.startTour}
-            unreadCount={unreadCount}
-            waitingCount={waitingCount}
-            attentionBadgeColors={attentionBadgeColors}
-            onLogout={onLogout}
-            loginRequired={loginRequired}
-            isOffline={!!error}
-            isDevBuild={isDebugBuild(serverAbout)}
-            onOpenTips={tips.open}
-            onGoDashboard={handleGoDashboard}
-            sidebarColumnVisible={!fullPageView && sidebarOpen}
-            rightColumnVisible={isMdUp && !fullPageView && !!activeWorkspace && !!activeSession && !rightDockCollapsed}
-          />
-        </CollapsibleRegion>
+        {hideTopBar ? (
+          /* The `web.hide_top_bar` boundary: the header's surface color as a
+             3px strip, so the page still reads as boxed-in at the very top.
+             Purely visual, so aria-hidden keeps it off the accessibility
+             tree. The mode is stable per load (`/api/about` resolves before
+             the shell renders), so the TopBar below never remounts mid-run. */
+          <div aria-hidden="true" data-testid="top-boundary-strip" className="h-[3px] shrink-0 bg-surface-850" />
+        ) : (
+          /* Wrapped unconditionally, not behind the `headerCollapsible`
+             ternary: swapping the element type at this position would remount
+             `TopBar` (and reset its overflow menu) every time the boundary
+             flips, e.g. opening settings on a phone. An expanded region is a
+             `1fr` grid row around a fixed-height bar, so the wrapper is inert
+             for every view that cannot collapse. */
+          <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
+            <TopBar
+              activeWorkspace={activeWorkspace}
+              activeSession={activeSession ?? null}
+              onToggleSidebar={handleToggleSidebar}
+              onOpenPalette={() => setShowPalette(true)}
+              onToggleDiff={toggleDiff}
+              paneIds={allPaneIds}
+              paneDescriptor={paneDescriptor}
+              isPaneOpen={isPaneOpen}
+              onTogglePane={togglePaneAny}
+              onOpenHelp={handleOpenHelp}
+              onOpenAbout={handleOpenAbout}
+              onStartTutorial={tour.startTour}
+              unreadCount={unreadCount}
+              waitingCount={waitingCount}
+              attentionBadgeColors={attentionBadgeColors}
+              onLogout={onLogout}
+              loginRequired={loginRequired}
+              isOffline={!!error}
+              isDevBuild={isDebugBuild(serverAbout)}
+              onOpenTips={tips.open}
+              onGoDashboard={handleGoDashboard}
+              sidebarColumnVisible={!fullPageView && sidebarOpen}
+              rightColumnVisible={
+                isMdUp && !fullPageView && !!activeWorkspace && !!activeSession && !rightDockCollapsed
+              }
+            />
+          </CollapsibleRegion>
+        )}
 
         <DisconnectBanner />
         <UpdateBanner />

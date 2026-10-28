@@ -103,6 +103,19 @@ mod tests {
     }
 
     #[test]
+    fn hide_top_bar_stays_out_of_the_schema() {
+        // `web.hide_top_bar` is config.toml-only on purpose: enabling it also
+        // removes the settings entry point that would otherwise host it, so
+        // it must never gain a settings surface. The section itself stays
+        // schematized for its other fields.
+        assert!(
+            descriptor("web", "hide_top_bar").is_none(),
+            "hide_top_bar must remain #[setting(skip)]"
+        );
+        assert!(section_in_schema("web"));
+    }
+
+    #[test]
     fn session_id_poller_max_threads_is_an_advanced_global_only_number() {
         let d = descriptor("session", "session_id_poller_max_threads")
             .expect("session_id_poller_max_threads descriptor");

@@ -891,6 +891,13 @@
       "components": ["web/src/components/TopBar.tsx", "web/src/components/plugin/PluginSlots.tsx"]
     },
     {
+      "id": "app-shell.top-bar-hidden",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/top-bar-hidden.spec.ts"],
+      "components": ["web/src/App.tsx", "web/src/components/TopBar.tsx"]
+    },
+    {
       "id": "app-shell.activity-bar",
       "kind": "vitest",
       "risk": "low",
