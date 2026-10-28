@@ -8,7 +8,7 @@ The dashboard is the home screen of the web app: a workspace sidebar on the left
 
 - **Workspace sidebar** lists every session with a live status glyph, grouped by repo. On phones it collapses behind a top-bar toggle.
 - **Main pane** shows the selected session: the agent terminal or structured view, with the diff and paired terminal reachable from the top bar.
-- **Top bar** carries the command palette, the right-panel picker, and the overflow menu.
+- **Top bar** carries the command palette, the right-panel picker, and the overflow menu. `web.hide_top_bar` in the config file replaces it with a 3px strip; see [Hiding the top bar](../configuration.md#hiding-the-top-bar).
 - **Home screen** (no session selected) shows a count of running, waiting, and error sessions.
 
 ## Creating a session

@@ -56,6 +56,7 @@ Existing examples: `theme-name` (dynamic select plus repaint), `sound-volume` (a
 - **`diff`** is schema-backed for the TUI, but the web Diff tab is intentionally client-local.
 - **`telemetry`** is in the schema, but the web toggle uses a dedicated consent endpoint that records "has responded" and honors `DO_NOT_TRACK`.
 - **`app_state`** is global-only runtime bookkeeping persisted to `state.toml` (see the [configuration reference](../guides/configuration.md#file-locations)). Read and write it through `update_app_state` / `AppStateConfig::load`, never `update_config`, which writes `config.toml` and strips `app_state` on save. Before adding a field shaped like this, reconsider whether it is a setting at all.
+- **`web.hide_top_bar`** collapses the dashboard's top bar, so the settings screen that would host the toggle disappears with the bar it controls. The flag stays in `config.toml` and the server reports it to the client through `/api/about` instead of the schema. See [Hiding the top bar](../guides/configuration.md#hiding-the-top-bar).
 
 A plugin declares its own settings in its `aoe-plugin.toml` instead, and the host turns each into a virtual `plugin:<id>` schema section that renders and validates through the same path.
 

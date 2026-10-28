@@ -2137,6 +2137,26 @@ mod tests {
         );
     }
 
+    /// The dashboard collapses its top bar when `web.hide_top_bar` is on, so
+    /// the flag has to survive the trip from config.toml to `/api/about`.
+    /// The value is resolved per request, so a config edit needs only a
+    /// reload of the dashboard.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn about_reports_the_resolved_hide_top_bar_flag() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+
+        let about = get_about(State(state.clone())).await.0;
+        assert!(!about.web_hide_top_bar, "the flag is off by default");
+
+        crate::session::config::update_config(|c| c.web.hide_top_bar = true).unwrap();
+
+        let about = get_about(State(state)).await.0;
+        assert!(about.web_hide_top_bar, "the flag follows config.toml");
+    }
+
     /// End to end through the handler with login on: without a recent
     /// passphrase a machine-wide leaf is refused, a plain profile leaf saves,
     /// and a save mixing both writes neither.

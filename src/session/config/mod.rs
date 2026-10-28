@@ -2305,9 +2305,10 @@ pub struct WebConfig {
 
     /// Replace the dashboard's top header bar with a 3px boundary strip in
     /// the header's surface color. Config-only on purpose (`skip`): the bar's
-    /// toggles vanish with it, so it must not be flipped from the settings
-    /// UI it hides; its controls stay reachable via the command palette and
-    /// keyboard shortcuts.
+    /// settings entry point would vanish with it, so the flag must not be
+    /// flippable from the UI it hides. The command palette and keyboard
+    /// shortcuts still reach the bar's controls, except its overflow items
+    /// (Tips, Show tutorial, plugin pages).
     #[serde(default)]
     #[setting(skip)]
     pub hide_top_bar: bool,

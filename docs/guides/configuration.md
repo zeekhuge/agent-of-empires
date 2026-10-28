@@ -401,6 +401,35 @@ update_check_mode = "notify"   # auto | notify | off
 
 Checks hit GitHub at most once a day; the dashboard re-polls the cached status hourly while open.
 
+## Web
+
+```toml
+[web]
+notifications_enabled = true   # server-wide push kill switch
+notify_on_waiting = true
+notify_on_idle = false
+notify_on_error = true
+notify_on_wake_fire = true
+hide_top_bar = false           # config file only
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `notifications_enabled` | `true` | Server-wide push kill switch. Off, `/api/push/*` returns 404 and nothing is delivered. Existing subscriptions persist, so turning it back on resumes delivery without a new opt-in. See [Push notifications](../push-notifications.md). Global only. |
+| `notify_on_waiting` | `true` | Push when a session goes Running to Waiting, meaning the agent is asking for input. A session can override it. Global only. |
+| `notify_on_idle` | `false` | Push when a session goes Running to Idle. Off by default because short sessions make it noisy; a session can opt in. Global only. |
+| `notify_on_error` | `true` | Push when a session goes Running to Error. Global only. |
+| `notify_on_wake_fire` | `true` | Push when an acp session's ScheduleWakeup timer fires, starting the next `/loop` turn. Suppressed if the TUI or the dashboard was active in the last 30s. Global only. |
+| `hide_top_bar` | `false` | Replace the dashboard's top bar with a 3px strip. Config file only; see [Hiding the top bar](#hiding-the-top-bar). |
+
+### Hiding the top bar
+
+`web.hide_top_bar = true` replaces the dashboard's top header bar with a 3px strip in the header's color, for a dashboard that is only the conversation.
+
+The flag is read from the config file on every `/api/about` request, so editing it needs only a reload of the dashboard. It is not in the settings screen, on the TUI or on the web: the bar's own settings entry point would disappear along with the bar, so the flag stays in the config file where it cannot be flipped from the UI it hides.
+
+The bar's controls stay reachable. The command palette (`Ctrl+K`) carries **Toggle sidebar** (`Ctrl+B`), **Toggle diff pane** (`D`), **Show help**, **About Agent of Empires**, **Sign out**, **Go to dashboard**, and **Open settings**, so a keyboard reaches the bar's main controls. The bar's overflow items do not survive: **Tips**, **Show tutorial**, and the plugin **Pages** menu live only in the bar and are gone for as long as it is hidden.
+
 ## Tools
 
 `[tools.*]` defines dev tools tied to each session's working directory. Each entry takes a `command`, an optional `hotkey` (`Alt+<char>`), and optional `background = true` for fire-and-forget commands.
