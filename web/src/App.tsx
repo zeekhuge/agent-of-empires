@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { Puzzle } from "lucide-react";
@@ -2334,14 +2335,23 @@ function AppContent({
 
   return (
     <AcpPrefsProvider value={acpPrefs}>
-      <div className="h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset">
+      <div
+        className="h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset"
+        style={hideTopBar ? ({ "--aoe-top-chrome-height": "3px" } as CSSProperties) : undefined}
+      >
         {hideTopBar ? (
           /* The `web.hide_top_bar` boundary: the header's surface color as a
-             3px strip, so the page still reads as boxed-in at the very top.
+             thin strip, so the page still reads as boxed-in at the very top.
              Purely visual, so aria-hidden keeps it off the accessibility
              tree. The mode is stable per load (`/api/about` resolves before
-             the shell renders), so the TopBar below never remounts mid-run. */
-          <div aria-hidden="true" data-testid="top-boundary-strip" className="h-[3px] shrink-0 bg-surface-850" />
+             the shell renders), so the TopBar below never remounts mid-run.
+             The strip's height is the --aoe-top-chrome-height the root
+             publishes, which the mobile drawers also inset below. */
+          <div
+            aria-hidden="true"
+            data-testid="top-boundary-strip"
+            className="h-(--aoe-top-chrome-height) shrink-0 bg-surface-850"
+          />
         ) : (
           /* Wrapped unconditionally, not behind the `headerCollapsible`
              ternary: swapping the element type at this position would remount

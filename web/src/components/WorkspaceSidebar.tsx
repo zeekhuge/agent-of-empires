@@ -220,11 +220,14 @@ export function WorkspaceSidebar(props: Props) {
     if (!filterOpen) requestAnimationFrame(() => filterRef.current?.focus());
   };
 
-  // The phone overlay starts under the header, which the app root insets below the status bar.
+  // The phone overlay starts below the top chrome -- the header bar, or the
+  // 3px boundary strip when `web.hide_top_bar` replaces it -- via the
+  // `--aoe-top-chrome-height` var the app root publishes, inset below the
+  // status bar like the rest of the app.
   return (
     <SidebarCompactContext.Provider value={compact}>
       <div
-        className={`fixed top-[calc(3rem+env(safe-area-inset-top))] inset-x-0 bottom-0 z-30 md:hidden transition-opacity duration-300 ${
+        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] inset-x-0 bottom-0 z-30 md:hidden transition-opacity duration-300 ${
           open ? "bg-black/50" : "opacity-0 pointer-events-none"
         }`}
         onClick={props.onToggle}
@@ -236,7 +239,7 @@ export function WorkspaceSidebar(props: Props) {
         tabIndex={-1}
         style={{ width: effectiveWidth }}
         data-compact={compact ? "true" : undefined}
-        className={`fixed top-[calc(3rem+env(safe-area-inset-top))] bottom-0 z-40 md:static md:z-auto bg-surface-800 border-surface-700/60 flex flex-col md:h-full shrink-0 transition-transform duration-300 ease-in-out md:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] bottom-0 z-40 md:static md:z-auto bg-surface-800 border-surface-700/60 flex flex-col md:h-full shrink-0 transition-transform duration-300 ease-in-out md:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
           rightSide ? "right-0 border-l md:border-l-0 md:border-r" : "left-0 border-r"
         } ${open ? "translate-x-0" : `${rightSide ? "translate-x-full" : "-translate-x-full"} md:hidden`}`}
       >

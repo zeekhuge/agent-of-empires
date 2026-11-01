@@ -424,7 +424,7 @@ hide_top_bar = false           # config file only
 
 ### Hiding the top bar
 
-`web.hide_top_bar = true` replaces the dashboard's top header bar with a 3px strip in the header's color, for a dashboard that is only the conversation.
+`web.hide_top_bar = true` replaces the dashboard's top header bar with a 3px strip in the header's color, for a dashboard that is only the conversation. On a phone-width viewport the sidebar and panel drawers open below the strip instead of below the bar, so they reach the top of the screen.
 
 The flag is read from the config file on every `/api/about` request, so editing it needs only a reload of the dashboard. It is not in the settings screen, on the TUI or on the web: the bar's own settings entry point would disappear along with the bar, so the flag stays in the config file where it cannot be flipped from the UI it hides.
 

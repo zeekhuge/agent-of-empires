@@ -208,6 +208,10 @@ html {
   /* Live right-panel width, published by ContentSplit for the symmetric
      treatment on the right. Default mirrors ContentSplit's DEFAULT_DIFF_WIDTH. */
   --aoe-right-panel-width: 380px;
+  /* Height of the chrome above the main content: the TopBar (`h-12`), or the
+     3px boundary strip when web.hide_top_bar replaces it (App.tsx overrides
+     the value there). The mobile drawers inset below it. */
+  --aoe-top-chrome-height: 3rem;
 }
 
 body {

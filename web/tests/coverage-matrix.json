@@ -895,7 +895,12 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/top-bar-hidden.spec.ts"],
-      "components": ["web/src/App.tsx", "web/src/components/TopBar.tsx"]
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/MobileRightPanelPicker.tsx"
+      ]
     },
     {
       "id": "app-shell.activity-bar",
