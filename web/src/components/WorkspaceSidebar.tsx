@@ -168,7 +168,6 @@ export function WorkspaceSidebar(props: Props) {
   );
 
   const ctx: ListContext = {
-    hasFilter,
     readOnly,
     offline,
     displayedActiveId: selection.displayedActiveId,

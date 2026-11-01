@@ -3446,8 +3446,8 @@
       "id": "story.sidebar-fold-group",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/sidebar-grouping.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "specs": ["tests/sidebar-grouping.spec.ts", "tests/sidebar-profile-filter.spec.ts"],
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/GroupLists.tsx"]
     },
     {
       "id": "story.sidebar-topbar-toggle",

@@ -17,6 +17,8 @@
 //   6. Selection survives a reload (localStorage persistence) and is
 //      hidden while the sidebar is in compact mode (without silently
 //      narrowing the list).
+//   7. Group headers keep folding while a filter is active, including the
+//      stuck state of a persisted chip with the panel closed.
 //
 // Filter wiring (chip rendering, predicate, AND-with-text composition,
 // compact-mode bypass) lives in WorkspaceSidebar.tsx; persistence lives
@@ -222,5 +224,31 @@ test.describe("sidebar profile filter", () => {
     await expect(page.locator(HEADER)).toHaveCount(1);
     await expect(page.getByText("repo-x")).toBeVisible();
     await expect(page.getByText("repo-y")).toBeHidden();
+  });
+
+  test("group headers keep folding while a profile filter is active", async ({ page }) => {
+    // The stuck-filter story: a chip picked earlier keeps the list narrowed
+    // with the panel closed (only the funnel dot shows it). Folding must
+    // keep working in that state instead of the chevron going inert.
+    await installSidebarMocks(page, { sessions: profileSessions() });
+    await gotoDesktop(page);
+
+    await openFilter(page);
+    await page.locator(PROFILE_CHIP("work")).click();
+    // Escape closes the panel, clearing only the text query; the chip
+    // selection persists.
+    await page.locator(FILTER_INPUT).press("Escape");
+    await expect(page.locator(FILTER_INPUT)).toHaveCount(0);
+    await expect(page.locator(ROW)).toHaveCount(2);
+
+    const fold = page.locator(HEADER).first().locator("button[aria-expanded]");
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    // One "work" row remains: the other group's header is still expanded.
+    await expect(page.locator(ROW)).toHaveCount(1);
+
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator(ROW)).toHaveCount(2);
   });
 });

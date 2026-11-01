@@ -22,7 +22,6 @@ import type { DragHandleProps } from "./types";
 type RowProps = Omit<ComponentProps<typeof SessionRow>, "indented">;
 
 export interface ListContext {
-  hasFilter: boolean;
   readOnly?: boolean;
   offline: boolean;
   displayedActiveId: string | null;
@@ -57,13 +56,13 @@ function GroupHeader({
   createsInRepo?: boolean;
   dragHandle?: DragHandleProps;
 }) {
-  const expanded = ctx.hasFilter || !full.collapsed;
+  const expanded = !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
       hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId)}
-      onClick={() => !ctx.hasFilter && onToggle()}
+      onClick={onToggle}
       onUpdateAppearance={ctx.onUpdateAppearance}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}
@@ -145,7 +144,7 @@ export function FlatGroupList({
           createsInRepo
           dragHandle={dragHandle}
         />
-        {(ctx.hasFilter || !group.collapsed) && (
+        {!group.collapsed && (
           <SortableContext items={live.map((v) => v.key)} strategy={verticalListSortingStrategy}>
             {live.map((v) => (
               <SortableSessionRow
@@ -213,7 +212,7 @@ export function NestedGroupList({
         pinnable
         createsInRepo
       />
-      {(ctx.hasFilter || !repo.collapsed) &&
+      {!repo.collapsed &&
         subgroups.filter(sidebarGroupHasLiveWorkspace).map((sg) => {
           const groupPath = sg.groupPath ?? "";
           const full =
@@ -227,7 +226,7 @@ export function NestedGroupList({
                 visible={sg.workspaces}
                 onToggle={() => onToggleSubgroup(repo.id, groupPath)}
               />
-              {(ctx.hasFilter || !sg.collapsed) &&
+              {!sg.collapsed &&
                 liveViews(sg).map((v) => (
                   <SessionRow key={`${repo.id}::${groupPath}::${v.key}`} {...ctx.rowProps(v)} indented />
                 ))}
@@ -260,7 +259,7 @@ export function OrgGroupList({
         visible={repos.flatMap((r) => r.workspaces)}
         onToggle={() => onToggleOrg(org.id)}
       />
-      {(ctx.hasFilter || !org.collapsed) &&
+      {!org.collapsed &&
         repos.filter(sidebarGroupShouldRender).map((repo) => {
           const full = fullRepoById.get(`${org.id}::${repo.id}`) ?? repo;
           return (
@@ -272,7 +271,7 @@ export function OrgGroupList({
                 onToggle={() => onToggleOrgRepo(org.id, repo.id)}
                 createsInRepo
               />
-              {(ctx.hasFilter || !repo.collapsed) &&
+              {!repo.collapsed &&
                 liveViews(repo).map((v) => (
                   <SessionRow key={`${org.id}::${repo.id}::${v.key}`} {...ctx.rowProps(v)} indented />
                 ))}
