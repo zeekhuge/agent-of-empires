@@ -105,18 +105,7 @@ export function WorkspaceSidebar(props: Props) {
     props.pluginSortRef != null &&
     pluginSorts.some((s) => s.pluginId === props.pluginSortRef!.pluginId && s.entryId === props.pluginSortRef!.entryId);
 
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [filterQuery, setFilterQuery] = useState("");
-  const [facetOpen, setFacetOpen] = useState(false);
-  const filterRef = useRef<HTMLInputElement>(null);
-  const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
-  // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
-  const activeFilterQuery = compact ? "" : filterQuery;
-  const q = activeFilterQuery.trim().toLowerCase();
-
-  const allWorkspaces = useMemo(() => uniqueWorkspaces(groups), [groups]);
-  const profileFilter = useProfileFilter(allWorkspaces, compact);
-  const hasFilter = !!q || facets.activeFacets.length > 0 || profileFilter.activeSelection.size > 0;
+  const profileFilter = useProfileFilter(groups, compact);
 
   // Reorder rebuilds order from the full list, so it is off whenever the visible order is computed or filtered,
   // and on axes (the user-group axis) whose groups cannot persist an order.
@@ -125,21 +114,36 @@ export function WorkspaceSidebar(props: Props) {
     props.sortMode === "lastActivity" ||
     pluginSortActive ||
     facets.activeFacets.length > 0 ||
-    profileFilter.activeSelection.size > 0 ||
+    profileFilter.active ||
     groups.some((g) => !g.capabilities.reorder);
   const dragSuppressRef = useRef<number>(0);
   useSuppressClickAfterDrag(dragSuppressRef);
 
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [facetOpen, setFacetOpen] = useState(false);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
+  // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
+  const activeFilterQuery = compact ? "" : filterQuery;
+  const q = activeFilterQuery.trim().toLowerCase();
+  const hasFilter = !!q || facets.activeFacets.length > 0;
+  // Profile chips narrow rows without force-expanding groups: `hasFilter` keeps
+  // upstream's transient semantics (query, facets), so a chip persisted across
+  // reloads never latches the fold chevrons open.
+  const hasRowFilter = hasFilter || profileFilter.active;
+
   const { matchesFacets } = facets;
   const { matchesProfile } = profileFilter;
   const [filteredGroups, filteredNested, filteredOrgGroups] = useMemo(() => {
-    if (!hasFilter) return [groups, nestedGroups, orgGroups] as const;
+    if (!hasRowFilter) return [groups, nestedGroups, orgGroups] as const;
     const keep = makeRowFilter(q, (ws) => matchesFacets(ws) && matchesProfile(ws));
     return [filterFlat(groups, keep), filterNested(nestedGroups, keep), filterOrg(orgGroups, keep)] as const;
-  }, [hasFilter, q, matchesFacets, matchesProfile, groups, nestedGroups, orgGroups]);
+  }, [hasRowFilter, q, matchesFacets, matchesProfile, groups, nestedGroups, orgGroups]);
   const isNested = axis === "repo+group";
   const isOrgAxis = axis === "org";
 
+  const allWorkspaces = useMemo(() => uniqueWorkspaces(groups), [groups]);
   const triage = useSidebarTriage(allWorkspaces);
   const orderedIds = useMemo(
     () => renderedOrder(filteredGroups, hasFilter, sunkExpanded),
@@ -168,6 +172,7 @@ export function WorkspaceSidebar(props: Props) {
   );
 
   const ctx: ListContext = {
+    hasFilter,
     readOnly,
     offline,
     displayedActiveId: selection.displayedActiveId,
@@ -256,7 +261,7 @@ export function WorkspaceSidebar(props: Props) {
           facetOpen={facetOpen}
           onToggleFacets={() => setFacetOpen((o) => !o)}
           filterOpen={filterOpen}
-          filterActive={profileFilter.activeSelection.size > 0}
+          filterActive={profileFilter.active}
           onToggleFilter={toggleFilter}
           offline={offline}
           onNew={props.onNew}
@@ -359,13 +364,13 @@ export function WorkspaceSidebar(props: Props) {
             />
           )}
 
-          {!hasResults && hasFilter && (
+          {!hasResults && hasRowFilter && (
             <div className="px-4 py-8 text-center">
               <p className="text-sm text-text-muted">No matches for &ldquo;{activeFilterQuery}&rdquo;</p>
             </div>
           )}
 
-          {!hasResults && !hasFilter && (
+          {!hasResults && !hasRowFilter && (
             <div className="px-4 py-10 text-center" data-testid="sidebar-empty-state">
               <p className="text-sm font-medium text-text-secondary">No sessions yet</p>
               <p className="mt-1 text-[13px] text-text-muted">Create a session to start working in a repo.</p>

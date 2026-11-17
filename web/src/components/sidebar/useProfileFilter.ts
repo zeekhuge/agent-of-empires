@@ -1,11 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
-import type { Workspace } from "../../lib/types";
+import type { SidebarGroup } from "../../lib/sidebarGroups";
 import {
   distinctProfiles,
   loadProfileFilter,
   saveProfileFilter,
   type ProfileFilterSelection,
 } from "../../lib/sidebarProfileFilter";
+import { uniqueWorkspaces } from "./filterGroups";
 
 /** Per-sidebar profile chip selection. Hydrated from localStorage so the user's
  *  last narrow survives a reload; compact mode drops the active selection
@@ -13,7 +14,7 @@ import {
  *  rail off restores exactly what the user had. Stored profile names that no
  *  longer exist are silently ignored by the predicate; the chip stays rendered
  *  so a saved selection is never lost when a profile is deleted. */
-export function useProfileFilter(workspaces: readonly Workspace[], compact: boolean) {
+export function useProfileFilter(groups: SidebarGroup[], compact: boolean) {
   const [selection, setSelection] = useState<ProfileFilterSelection>(() => loadProfileFilter());
 
   // Compact-mode bypass: hide the chips, treat any selection as empty so a
@@ -21,7 +22,7 @@ export function useProfileFilter(workspaces: readonly Workspace[], compact: bool
   // left untouched so leaving compact restores the chip state exactly.
   const activeSelection = useMemo(() => (compact ? new Set<string>() : selection), [compact, selection]);
 
-  const availableProfiles = useMemo(() => distinctProfiles(workspaces), [workspaces]);
+  const availableProfiles = useMemo(() => distinctProfiles(uniqueWorkspaces(groups)), [groups]);
 
   const toggle = useCallback((profile: string) => {
     setSelection((prev) => {
@@ -40,13 +41,14 @@ export function useProfileFilter(workspaces: readonly Workspace[], compact: bool
   }, []);
 
   const matchesProfile = useCallback(
-    (ws: Workspace) => activeSelection.size === 0 || ws.sessions.some((s) => activeSelection.has(s.profile)),
+    (ws: { sessions: readonly { profile: string }[] }) =>
+      activeSelection.size === 0 || ws.sessions.some((s) => activeSelection.has(s.profile)),
     [activeSelection],
   );
 
   return {
-    selection,
     activeSelection,
+    active: activeSelection.size > 0,
     availableProfiles,
     toggle,
     clear,
