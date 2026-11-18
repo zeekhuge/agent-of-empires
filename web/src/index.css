@@ -209,9 +209,30 @@ html {
      treatment on the right. Default mirrors ContentSplit's DEFAULT_DIFF_WIDTH. */
   --aoe-right-panel-width: 380px;
   /* Height of the chrome above the main content: the TopBar (`h-12`), or the
-     3px boundary strip when web.hide_top_bar replaces it (App.tsx overrides
-     the value there). The mobile drawers inset below it. */
+     3px boundary strip when web.hide_top_bar replaces it (the
+     .aoe-top-bar-hidden rule below overrides the value). The mobile drawers
+     inset below it. */
   --aoe-top-chrome-height: 3rem;
+}
+
+/* web.hide_top_bar: both pieces of chrome stay mounted and the root's class
+   swaps which one is on screen, so App.tsx mounts the strip unconditionally
+   instead of wrapping the header in a ternary. The class also publishes the
+   3px chrome height the drawers inset below. */
+.aoe-top-bar-hidden {
+  --aoe-top-chrome-height: 3px;
+}
+
+[data-testid="top-boundary-strip"] {
+  display: none;
+}
+
+.aoe-top-bar-hidden [data-testid="top-boundary-strip"] {
+  display: block;
+}
+
+.aoe-top-bar-hidden #conversation-header {
+  display: none;
 }
 
 body {

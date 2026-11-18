@@ -22,11 +22,11 @@ test.describe("web.hide_top_bar", () => {
     await expect(strip).toHaveCSS("height", "3px");
     await expect(strip).toHaveClass(/bg-surface-850/);
 
-    // The bar itself (and its controls) is gone from the chrome; the default
-    // (flag off) rendering is covered by the sidebar-toggle specs in
-    // dashboard.spec.ts.
-    await expect(page.locator('[data-tour="topbar"]')).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toHaveCount(0);
+    // The bar itself (and its controls) is off the screen and out of the tab
+    // order; the default (flag off) rendering is covered by the sidebar-toggle
+    // specs in dashboard.spec.ts.
+    await expect(page.locator('[data-tour="topbar"]')).toBeHidden();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeHidden();
   });
 
   test("keyboard navigation still works without the bar", async ({ page }) => {

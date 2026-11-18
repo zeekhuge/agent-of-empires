@@ -7,7 +7,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type ReactNode,
 } from "react";
 import { Puzzle } from "lucide-react";
@@ -121,6 +120,7 @@ import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { TopBar } from "./components/TopBar";
+import { TopBoundaryStrip } from "./components/TopBoundaryStrip";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
 import { ContentSplit } from "./components/ContentSplit";
 import { TerminalSessionStack } from "./components/TerminalSessionStack";
@@ -2336,59 +2336,42 @@ function AppContent({
   return (
     <AcpPrefsProvider value={acpPrefs}>
       <div
-        className="h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset"
-        style={hideTopBar ? ({ "--aoe-top-chrome-height": "3px" } as CSSProperties) : undefined}
+        className={`h-(--app-height) flex flex-col bg-surface-900 text-text-primary overflow-hidden safe-area-inset${hideTopBar ? " aoe-top-bar-hidden" : ""}`}
       >
-        {hideTopBar ? (
-          /* The `web.hide_top_bar` boundary: the header's surface color as a
-             thin strip, so the page still reads as boxed-in at the very top.
-             Purely visual, so aria-hidden keeps it off the accessibility
-             tree. The mode is stable per load (`/api/about` resolves before
-             the shell renders), so the TopBar below never remounts mid-run.
-             The strip's height is the --aoe-top-chrome-height the root
-             publishes, which the mobile drawers also inset below. */
-          <div
-            aria-hidden="true"
-            data-testid="top-boundary-strip"
-            className="h-(--aoe-top-chrome-height) shrink-0 bg-surface-850"
+        <TopBoundaryStrip />
+        {/* Wrapped unconditionally, not behind the `headerCollapsible`
+            ternary: swapping the element type at this position would remount
+            `TopBar` (and reset its overflow menu) every time the boundary
+            flips, e.g. opening settings on a phone. An expanded region is a
+            `1fr` grid row around a fixed-height bar, so the wrapper is inert
+            for every view that cannot collapse. */}
+        <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
+          <TopBar
+            activeWorkspace={activeWorkspace}
+            activeSession={activeSession ?? null}
+            onToggleSidebar={handleToggleSidebar}
+            onOpenPalette={() => setShowPalette(true)}
+            onToggleDiff={toggleDiff}
+            paneIds={allPaneIds}
+            paneDescriptor={paneDescriptor}
+            isPaneOpen={isPaneOpen}
+            onTogglePane={togglePaneAny}
+            onOpenHelp={handleOpenHelp}
+            onOpenAbout={handleOpenAbout}
+            onStartTutorial={tour.startTour}
+            unreadCount={unreadCount}
+            waitingCount={waitingCount}
+            attentionBadgeColors={attentionBadgeColors}
+            onLogout={onLogout}
+            loginRequired={loginRequired}
+            isOffline={!!error}
+            isDevBuild={isDebugBuild(serverAbout)}
+            onOpenTips={tips.open}
+            onGoDashboard={handleGoDashboard}
+            sidebarColumnVisible={!fullPageView && sidebarOpen}
+            rightColumnVisible={isMdUp && !fullPageView && !!activeWorkspace && !!activeSession && !rightDockCollapsed}
           />
-        ) : (
-          /* Wrapped unconditionally, not behind the `headerCollapsible`
-             ternary: swapping the element type at this position would remount
-             `TopBar` (and reset its overflow menu) every time the boundary
-             flips, e.g. opening settings on a phone. An expanded region is a
-             `1fr` grid row around a fixed-height bar, so the wrapper is inert
-             for every view that cannot collapse. */
-          <CollapsibleRegion id="conversation-header" collapsed={headerCollapsible && headerCollapsed}>
-            <TopBar
-              activeWorkspace={activeWorkspace}
-              activeSession={activeSession ?? null}
-              onToggleSidebar={handleToggleSidebar}
-              onOpenPalette={() => setShowPalette(true)}
-              onToggleDiff={toggleDiff}
-              paneIds={allPaneIds}
-              paneDescriptor={paneDescriptor}
-              isPaneOpen={isPaneOpen}
-              onTogglePane={togglePaneAny}
-              onOpenHelp={handleOpenHelp}
-              onOpenAbout={handleOpenAbout}
-              onStartTutorial={tour.startTour}
-              unreadCount={unreadCount}
-              waitingCount={waitingCount}
-              attentionBadgeColors={attentionBadgeColors}
-              onLogout={onLogout}
-              loginRequired={loginRequired}
-              isOffline={!!error}
-              isDevBuild={isDebugBuild(serverAbout)}
-              onOpenTips={tips.open}
-              onGoDashboard={handleGoDashboard}
-              sidebarColumnVisible={!fullPageView && sidebarOpen}
-              rightColumnVisible={
-                isMdUp && !fullPageView && !!activeWorkspace && !!activeSession && !rightDockCollapsed
-              }
-            />
-          </CollapsibleRegion>
-        )}
+        </CollapsibleRegion>
 
         <DisconnectBanner />
         <UpdateBanner />
