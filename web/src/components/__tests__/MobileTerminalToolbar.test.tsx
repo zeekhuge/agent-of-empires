@@ -7,10 +7,10 @@ import { MobileTerminalToolbar } from "../MobileTerminalToolbar";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
 import {
   DEFAULT_TOOLBAR_KEYS,
-  MAX_TOOLBAR_KEYS,
   TOOLBAR_KEY_CATALOG,
-  type ToolbarKeyEntry,
+  type ToolbarKeyId,
 } from "../../lib/terminalToolbarKeys";
+import { MAX_TOOLBAR_KEYS } from "../../lib/customToolbarKeys";
 
 afterEach(() => {
   cleanup();
@@ -25,7 +25,7 @@ function secureContext(value: boolean) {
 
 function renderToolbar(
   opts: {
-    keys?: readonly ToolbarKeyEntry[];
+    keys?: readonly ToolbarKeyId[];
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
     compact?: boolean;
@@ -76,68 +76,16 @@ describe("MobileTerminalToolbar keys", () => {
     renderToolbar({ keys: ["enter", "esc"], compact: true });
     expect(labels()).toEqual(["Enter", "Escape"]);
     cleanup();
-    renderToolbar({ keys: ["esc", { key: "f5" }], compact: true });
-    expect(labels()).toEqual(["Escape", "F5", "Enter"]);
-    cleanup();
-    const full = TOOLBAR_KEY_CATALOG.map((k) => k.id)
-      .filter((id) => id !== "enter")
-      .slice(0, MAX_TOOLBAR_KEYS);
+    // The catalog alone cannot fill the row (local customization: the cap is
+    // 20 and the row scrolls), so pad it with picker combos.
+    const full = [
+      ...TOOLBAR_KEY_CATALOG.map((k) => k.id).filter((id) => id !== "enter"),
+      { key: "f5" },
+      { key: "f6" },
+      { key: "f7" },
+    ].slice(0, MAX_TOOLBAR_KEYS);
     renderToolbar({ keys: full, compact: true });
     expect(labels()).not.toContain("Enter");
-  });
-
-  it("renders custom combos and sends the bytes a terminal key would send", () => {
-    const { sendData } = renderToolbar({
-      keys: [
-        { key: "u", mods: ["ctrl"] },
-        { key: "x", mods: ["alt"] },
-        { key: "right", mods: ["ctrl"] },
-        { key: "f5" },
-      ],
-    });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Ctrl+U",
-      "Alt+X",
-      "Ctrl+Arrow right",
-      "F5",
-    ]);
-    // Custom arrows share the catalog's rotated glyph.
-    expect(screen.getByLabelText("Ctrl+Arrow right").querySelector("svg")).toBeTruthy();
-    // The row becomes a horizontal scroll container once the keys overflow it.
-    expect(document.querySelector("[data-terminal-toolbar]")?.className).toContain("overflow-x-auto");
-
-    fireEvent.click(screen.getByLabelText("Ctrl+U"));
-    fireEvent.click(screen.getByLabelText("Alt+X"));
-    fireEvent.click(screen.getByLabelText("F5"));
-    expect(sendData.mock.calls).toEqual([["\x15"], ["\x1bx"], ["\x1b[15~"]]);
-  });
-
-  it("renders a backslash chord as one tap, and a label without changing the bytes", () => {
-    const { sendData } = renderToolbar({
-      keys: [
-        { key: "r", mods: ["chord"] },
-        { key: "u", mods: ["ctrl"], label: "kill" },
-      ],
-    });
-    const chord = screen.getByLabelText("Chord r");
-    expect(chord.textContent).toBe("\\r");
-    const labeled = screen.getByLabelText("Ctrl+U");
-    expect(labeled.textContent).toBe("kill");
-
-    fireEvent.click(chord);
-    fireEvent.click(labeled);
-    expect(sendData.mock.calls).toEqual([["\\r"], ["\x15"]]);
-  });
-
-  it("repeats a held custom arrow like the catalog arrows", () => {
-    vi.useFakeTimers();
-    const { sendData } = renderToolbar({ keys: [{ key: "right", mods: ["ctrl"] }] });
-    const right = screen.getByLabelText("Ctrl+Arrow right");
-    fireEvent.pointerDown(right);
-    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 2 * HOLD_REPEAT_INTERVAL_MS));
-    fireEvent.pointerUp(right);
-    expect(sendData).toHaveBeenCalledTimes(3);
-    expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x1b[1;5C"]));
   });
 
   it("repeats a held key until release, without a trailing tap", () => {

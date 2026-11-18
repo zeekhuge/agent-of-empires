@@ -8,7 +8,7 @@ import {
   normalizePersistentTerminalLimit,
 } from "../lib/persistentTerminals";
 import { FontSizeControl } from "./settings/FontSizeControl";
-import { MobileKeysSettings } from "./settings/MobileKeysSettings";
+import { CustomKeysSettings } from "./settings/CustomKeysSettings";
 
 export function TerminalSettings() {
   const { settings, update } = useWebSettings();
@@ -159,7 +159,7 @@ export function TerminalSettings() {
           </div>
         </div>
 
-        <MobileKeysSettings />
+        <CustomKeysSettings />
       </div>
     </div>
   );

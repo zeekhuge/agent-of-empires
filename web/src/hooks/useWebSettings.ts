@@ -3,7 +3,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { DEFAULT_CONVERSATION_FONT_SIZE, normalizeConversationFontSize } from "../lib/conversationFontSize";
 import { DEFAULT_PERSISTENT_TERMINALS, normalizePersistentTerminalLimit } from "../lib/persistentTerminals";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
-import { DEFAULT_TOOLBAR_KEYS, normalizeToolbarKeys, type ToolbarKeyEntry } from "../lib/terminalToolbarKeys";
+import { DEFAULT_TOOLBAR_KEYS, normalizeToolbarKeys, type ToolbarKeyEntry } from "../lib/customToolbarKeys";
 
 const STORAGE_KEY = "aoe-web-settings";
 

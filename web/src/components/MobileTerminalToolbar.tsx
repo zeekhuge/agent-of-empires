@@ -6,9 +6,9 @@ import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
 import {
   MAX_TOOLBAR_KEYS,
   resolveToolbarKeySpec,
+  type CustomToolbarKeySpec,
   type ToolbarKeyEntry,
-  type ToolbarKeySpec,
-} from "../lib/terminalToolbarKeys";
+} from "../lib/customToolbarKeys";
 import { StrokeIcon } from "./icons";
 
 function execCommandPaste(): boolean {
@@ -48,7 +48,8 @@ const COMPOSE_KEY_CLASS = `${KEY_BASE} border-surface-700/70 bg-surface-800 text
 const ARROW_ROTATION = { up: 0, right: 90, down: 180, left: 270 } as const;
 
 /** An icon where the mono font's glyph renders small or boxed, otherwise the label. */
-function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
+function KeyFace({ spec }: { spec: CustomToolbarKeySpec }) {
+  // A picker combo resolves to an arrow glyph too, so custom arrows match the catalog's.
   if (spec.arrow) {
     return (
       <StrokeIcon size={18} strokeWidth="1.75" hidden>
@@ -75,12 +76,24 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
           <path d="m9 10-5 5 5 5" />
         </StrokeIcon>
       );
+    case "up":
+    case "down":
+    case "left":
+    case "right":
+      return (
+        <StrokeIcon size={18} strokeWidth="1.75" hidden>
+          <g transform={`rotate(${ARROW_ROTATION[spec.id]} 12 12)`}>
+            <path d="M12 19V5" />
+            <path d="m5 12 7-7 7 7" />
+          </g>
+        </StrokeIcon>
+      );
     default:
       return <span className="font-mono text-[12px] font-medium tracking-tight">{spec.label}</span>;
   }
 }
 
-function RepeatKey({ spec, onSend }: { spec: ToolbarKeySpec; onSend: (data: string) => void }) {
+function RepeatKey({ spec, onSend }: { spec: CustomToolbarKeySpec; onSend: (data: string) => void }) {
   const handlers = useHoldRepeat(() => onSend(spec.data!));
   return (
     <button type="button" aria-label={spec.name} className={KEY_CLASS} {...handlers}>
@@ -144,7 +157,7 @@ export function MobileTerminalToolbar({
     sendPaste(text, false);
   };
 
-  const renderKey = (spec: ToolbarKeySpec) => {
+  const renderKey = (spec: CustomToolbarKeySpec) => {
     switch (spec.id) {
       case "ctrl":
         return (
