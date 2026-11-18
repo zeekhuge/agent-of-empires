@@ -1,8 +1,7 @@
-// Model and reasoning-effort pickers from the agent's config options. Pessimistic:
-// the current value changes only when the adapter confirms; the pending choice is disabled.
+// Config pickers stay on the confirmed value while the pending choice is disabled.
 
 import { ChevronUp } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import type { ConfigOptionChoice, ConfigOptionDescriptor, AcpState } from "../../lib/acpTypes";
 
@@ -47,6 +46,12 @@ function findByCategory(
   return options.find((o) => o.category === category);
 }
 
+/** Fast mode and Ultracode arrive as `model_config` selects with exactly on/off choices. */
+function isModelConfigToggle(option: ConfigOptionDescriptor): boolean {
+  const values = option.options.map((o) => o.value).sort();
+  return option.category === "model_config" && values.length === 2 && values[0] === "off" && values[1] === "on";
+}
+
 /** Reuses the config-option dropdown so the provider pick gets its placement,
  *  keyboard handling and pending state for free. While unpinned the list leads
  *  with a non-selectable entry naming that state: the dropdown already refuses
@@ -75,8 +80,9 @@ export function SessionConfigControls({
 }: Props) {
   const model = findByCategory(configOptions, "model");
   const effort = findByCategory(configOptions, "thought_level");
+  const toggles = configOptions.filter(isModelConfigToggle);
 
-  if (!model && !effort && !onSetProvider) return null;
+  if (!model && !effort && toggles.length === 0 && !onSetProvider) return null;
 
   return (
     <div data-testid="session-config-controls" className="flex flex-wrap items-center gap-1.5">
@@ -94,12 +100,20 @@ export function SessionConfigControls({
           onSelect={(value) => onSetConfigOption(effort.id, value)}
         />
       )}
+      {toggles.map((toggle) => (
+        <ModelConfigToggle
+          key={toggle.id}
+          option={toggle}
+          pending={pendingConfigOption?.configId === toggle.id ? pendingConfigOption.value : null}
+          onSelect={(value) => onSetConfigOption(toggle.id, value)}
+        />
+      ))}
       {onSetProvider && (
         <ModelDropdown
           option={providerDescriptor(provider)}
           pending={providerPending ?? null}
           onSelect={(value) => onSetProvider(value)}
-          lockedReason={providerLockedReason}
+          lockedReason={providerLockedReason ?? (providerPending ? "Switching provider" : null)}
         />
       )}
     </div>
@@ -145,11 +159,58 @@ function computeMenuLayout(rect: DOMRect, viewportHeight: number, viewportTop = 
 
 function ModelDropdown({ option, pending, onSelect, lockedReason }: SubProps) {
   const [open, setOpen] = useState(false);
+  if (lockedReason && open) setOpen(false);
+  const [query, setQuery] = useState("");
   const [menuLayout, setMenuLayout] = useState<MenuLayout>(DEFAULT_MENU_LAYOUT);
   const ref = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const currentOptionRef = useRef<HTMLButtonElement | null>(null);
   const menuId = `config-option-menu-${option.id}`;
   const current = option.options.find((o) => o.value === option.current_value) ?? option.options[0];
   const label = current?.name ?? option.current_value;
+  const searchable = option.category === "model";
+  const terms = query.trim().toLowerCase().split(/\s+/);
+  const filteredOptions = searchable
+    ? option.options.filter((opt) => {
+        const text = `${opt.name} ${opt.value}`.toLowerCase();
+        return terms.every((term) => text.includes(term));
+      })
+    : option.options;
+
+  const onMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!searchable) return;
+    // Composition keys belong to the IME, not the menu. Safari ends the composition before the Enter that
+    // commits it, leaving isComposing false, so keyCode 229 is the only marker left on that event. Escape
+    // additionally has to be kept from the document listener below, which would close the picker.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+      if (e.key === "Escape") e.stopPropagation();
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    const currentIndex = query.trim() ? -1 : items.findIndex((item) => item === currentOptionRef.current);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (items.length === 0) return;
+      const focusedIndex = items.findIndex((item) => item === document.activeElement);
+      const index = focusedIndex < 0 ? currentIndex : focusedIndex;
+      const next = e.key === "ArrowDown" ? (index + 1) % items.length : (index <= 0 ? items.length : index) - 1;
+      items[next]?.focus({ preventScroll: true });
+      items[next]?.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+      e.preventDefault();
+      items[Math.max(0, currentIndex)]?.click();
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -189,11 +250,28 @@ function ModelDropdown({ option, pending, onSelect, lockedReason }: SubProps) {
     };
   }, [open]);
 
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !searchable || !menu) return;
+    const selected = currentOptionRef.current;
+    if (query.trim() || !selected) {
+      menu.scrollTop = 0;
+      return;
+    }
+    const itemRect = selected.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    menu.scrollTop += itemRect.top - menuRect.top - (menu.clientHeight - itemRect.height) / 2;
+  }, [open, searchable, query, option.current_value, menuLayout.maxHeight]);
+
   return (
     <div ref={ref} className="relative">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setQuery("");
+          setOpen((v) => !v);
+        }}
         disabled={!!lockedReason}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -214,28 +292,51 @@ function ModelDropdown({ option, pending, onSelect, lockedReason }: SubProps) {
       {open && (
         <div
           id={menuId}
+          onKeyDown={onMenuKeyDown}
           className={[
             "absolute left-0 z-30 flex w-64 flex-col overflow-hidden rounded-md border border-surface-700 bg-surface-850 shadow-xl",
             menuLayout.direction === "up" ? "bottom-full mb-1" : "top-full mt-1",
           ].join(" ")}
           style={{ maxHeight: menuLayout.maxHeight }}
-          role="menu"
         >
-          <div className="border-b border-surface-800 px-3 py-1.5 text-[10px] uppercase tracking-wider text-text-dim">
+          <div className="shrink-0 border-b border-surface-800 px-3 py-1.5 text-[10px] uppercase tracking-wider text-text-dim">
             {option.name}
           </div>
-          <div className="overflow-y-auto">
-            {option.options.map((opt) => {
+          {searchable && (
+            <div className="shrink-0 border-b border-surface-800 p-2">
+              <input
+                type="text"
+                autoFocus
+                autoComplete="off"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Search models"
+                placeholder="Search models..."
+                className="w-full rounded border border-surface-700 bg-surface-900 px-2 py-1.5 text-xs text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+              />
+            </div>
+          )}
+          <div ref={menuRef} role="menu" aria-label={option.name} className="min-h-0 overflow-y-auto">
+            {searchable && filteredOptions.length === 0 && (
+              <div role="status" className="px-3 py-2 text-xs text-text-dim">
+                {query.trim() ? "No models match your search." : "No models available."}
+              </div>
+            )}
+            {filteredOptions.map((opt) => {
               const isCurrent = opt.value === option.current_value;
               const isPending = pending === opt.value;
               return (
                 <button
                   key={opt.value}
+                  ref={isCurrent ? currentOptionRef : undefined}
                   type="button"
                   role="menuitem"
-                  disabled={isPending}
-                  onClick={() => {
-                    if (isPending || isCurrent) {
+                  disabled={!!lockedReason || isPending}
+                  onClick={(e) => {
+                    // Keyboard activation (detail 0, native or the search field's click()) unmounts the
+                    // focused element, so hand focus back to the trigger before the menu goes away.
+                    if (e.detail === 0) triggerRef.current?.focus({ preventScroll: true });
+                    if (lockedReason || isPending || isCurrent) {
                       setOpen(false);
                       return;
                     }
@@ -277,6 +378,33 @@ function EffortControl(props: SubProps) {
   return useSegmented ? <EffortSegmented {...props} /> : <ModelDropdown {...props} />;
 }
 
+/** Shows the confirmed value; a rejected flip never shows as on. */
+function ModelConfigToggle({ option, pending, onSelect }: SubProps) {
+  const isOn = option.current_value === "on";
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={isOn}
+      aria-label={option.name}
+      disabled={pending !== null}
+      onClick={() => void onSelect(isOn ? "off" : "on")}
+      title={option.description ?? `${option.name}: ${isOn ? "On" : "Off"}`}
+      data-testid={`config-option-${option.id}`}
+      className={[
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+        isOn
+          ? "border-brand-600/60 bg-brand-600/20 text-text-primary"
+          : "border-surface-700 bg-surface-800/60 text-text-secondary hover:text-text-primary",
+        pending !== null ? "cursor-not-allowed opacity-50" : "",
+      ].join(" ")}
+    >
+      {option.name}
+      <span className="text-[10px] uppercase">{pending !== null ? "…" : isOn ? "On" : "Off"}</span>
+    </button>
+  );
+}
+
 function EffortSegmented({ option, pending, onSelect }: SubProps) {
   return (
     <div
@@ -303,7 +431,7 @@ function EffortSegmented({ option, pending, onSelect }: SubProps) {
             data-testid={`config-option-${option.id}-value-${opt.value}`}
             className={[
               "rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
-              isCurrent ? "bg-surface-700 text-text-primary" : "text-text-secondary hover:text-text-primary",
+              isCurrent ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:text-text-primary",
               isPending ? "cursor-not-allowed opacity-50" : "",
             ].join(" ")}
           >

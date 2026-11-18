@@ -4,7 +4,7 @@ AoE forwards your configured [MCP](https://modelcontextprotocol.io) servers to s
 
 ## Configuration
 
-Create `mcp.json` in the AoE app directory (`$XDG_CONFIG_HOME/agent-of-empires/mcp.json` on Linux, `~/.agent-of-empires/mcp.json` otherwise). It uses the standard `mcpServers` shape, so definitions you keep elsewhere can be reused verbatim:
+Create `mcp.json` in the AoE app directory (`$XDG_CONFIG_HOME/agent-of-empires/mcp.json` on Linux, `~/.agent-of-empires/mcp.json` otherwise). It uses the standard `mcpServers` shape for the fields AoE forwards:
 
 ```json
 {
@@ -25,6 +25,10 @@ Create `mcp.json` in the AoE app directory (`$XDG_CONFIG_HOME/agent-of-empires/m
 
 Each entry is **stdio** (the default; `command` required, `args` and `env` optional), **http**, or **sse** (`url` required, `headers` optional). The same list is forwarded for fresh and resumed sessions, but only the agent-native layer of a resumed conversation is read from the store it recorded rather than from the current entry.
 
+For remote servers, AoE expands `${NAME}` in header values from the effective session environment (profile environment and `before_session` hook values), then forwards the resulting URL and headers through ACP. It does not inherit the daemon environment wholesale. Sandboxed sessions pass no host environment to this expansion step, so their references remain unresolved. If a reference is missing, AoE logs only the server, header, and variable names; an unresolved `Authorization` header is omitted so the receiving agent can use URL-based auth, while unresolved non-Authorization placeholders remain literal. Project-local `.mcp.json` headers are not expanded because repo trust review shows header names, not referenced environment variables; the server remains configured and its unresolved `Authorization` header is omitted.
+
+ACP has no field for an MCP server's OAuth grant, refresh token, or credential-store reference, so AoE does not transfer OAuth credentials from a native CLI config or store. The receiving agent may authenticate independently; otherwise configure a valid static header (for example, `Authorization: Bearer <token>`).
+
 ## Layers and precedence
 
 Servers come from up to four sources, merged per server name:
@@ -33,7 +37,7 @@ Servers come from up to four sources, merged per server name:
 agent-native  <  mcp.json (global)  <  profile mcp.json  <  project-local .mcp.json (trusted)
 ```
 
-- **Agent-native config** is read (never written) so you need not copy servers in: `~/.claude.json` (`mcpServers`), `~/.gemini/settings.json` (transport chosen by which key the entry sets), and `~/.codex/config.toml` (`[mcp_servers.<name>]`, honoring Codex's `enabled` flag). Claude's directory is the one the launched CLI reads: the store the conversation recorded, then a `session.agent_config_dir` entry, then `CLAUDE_CONFIG_DIR` from the session's environment, then from AoE's own, then `~`; a recorded store outranks the entry because a conversation resumes in the store it was captured in, see [Native Session Resume](session-resume.md#swapping-the-engine-on-a-restart). The dashboard and `aoe mcp list` resolve per agent rather than per conversation, so they read the entry without that first tier.
+- **Agent-native config** is read (never written) so you need not copy servers in: `~/.claude.json` (`mcpServers`), `~/.gemini/settings.json` (transport chosen by which key the entry sets), and `~/.codex/config.toml` (`[mcp_servers.<name>]`, honoring Codex's `enabled` flag and, for the session's working directory, Claude's per-project `disabledMcpServers` from `/mcp`). Claude's directory is the one the launched CLI reads: the store the conversation recorded, then a `session.agent_config_dir` entry, then `CLAUDE_CONFIG_DIR` from the session's environment, then from AoE's own, then `~`; a recorded store outranks the entry because a conversation resumes in the store it was captured in, see [Native Session Resume](session-resume.md#swapping-the-engine-on-a-restart). The dashboard and `aoe mcp list` resolve per agent rather than per conversation, so they read the entry without that first tier. A `session.agent_config_dir` entry for Codex moves its file to `<dir>/config.toml`, the directory exported as `CODEX_HOME`. A `CODEX_HOME` or `HOME` set only by a hook, with no entry, is not followed.
 - **`<app_dir>/profiles/<name>/mcp.json`** adds to or overrides the global file for sessions under that profile. A missing file is normal.
 - **Project-local `.mcp.json`** at the repository root is highest, but only after you trust the repo (see below).
 
@@ -45,7 +49,7 @@ A project stdio server would launch its `command` the moment a session starts, s
 
 Creating a session for a repo whose `.mcp.json` you have not approved shows a prompt listing each server's name, transport, command and arguments or URL, and the **names** of its env vars and headers. Values are never shown. Approving records the trust; declining creates the session without those servers. The trust fingerprint includes env and header values, so rotating a secret re-prompts, and trust is re-checked on every session start, with changed servers skipped until you approve again.
 
-The file is read from the repository root (for a worktree session, the main repository it was created from), so the servers you reviewed are the servers forwarded. Two current limits: the prompt exists only in the TUI and `aoe add`, so sessions created from the dashboard skip project servers until you approve the repo elsewhere; and per-worktree divergence is unsupported, so use a per-profile `mcp.json` for servers that should differ per worktree.
+The file is read from the repository root (for a worktree session, the main repository it was created from; for a workspace, the repository it was launched from), so the servers you reviewed are the servers forwarded. A workspace agent runs in the workspace directory, so its project servers need absolute or `PATH`-resolved commands and absolute paths in their arguments. TUI, CLI, and dashboard session creation all require a fingerprinted review of the exact hook and MCP configuration before approval; if that fingerprint changes, creation is refused and the configuration must be reviewed again. Per-worktree divergence remains unsupported, so use a per-profile `mcp.json` for servers that should differ per worktree.
 
 ## Inspecting the effective set
 

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import { useCommandActions, buildConversationActions } from "../useCommandActions";
 import type { SessionResponse } from "../../lib/types";
+import { publishLivePane, type LivePaneControl } from "../../lib/liveControl";
 
 type Args = Parameters<typeof useCommandActions>[0];
 
@@ -31,9 +32,85 @@ function baseArgs(overrides: Partial<Args> = {}): Args {
     onGoDashboard: vi.fn(),
     onToggleSidebar: vi.fn(),
     onLogout: vi.fn(),
+    focusMode: false,
+    onEnterFocusMode: vi.fn(),
+    onOpenFocusWindow: vi.fn(),
+    onExitFocusMode: vi.fn(),
     ...overrides,
   };
 }
+
+describe("useCommandActions focus mode", () => {
+  const sessions = ["a", "b"].map((id) => ({ id, title: id, project_path: `/tmp/${id}` })) as SessionResponse[];
+  const SWITCHING = [
+    "action:new-session",
+    "action:new-scratch-session",
+    "action:go-dashboard",
+    "action:jump-attention",
+    "action:toggle-sidebar",
+    "session:b",
+  ];
+
+  it("offers the session alone in this window and in its own window as separate commands, beside switching", () => {
+    const onEnterFocusMode = vi.fn();
+    const onOpenFocusWindow = vi.fn();
+    const actions = actionsFor({
+      sessions,
+      activeSessionId: "a",
+      hasAttentionSession: true,
+      onEnterFocusMode,
+      onOpenFocusWindow,
+    });
+    expect(actions.map((a) => a.id)).toEqual(expect.arrayContaining(SWITCHING));
+    expect(find(actions, "action:exit-focus-mode")).toBeUndefined();
+
+    const enter = find(actions, "action:enter-focus-mode")!;
+    expect(enter.title).toBe("Show only this Session");
+    enter.perform();
+    expect(onEnterFocusMode).toHaveBeenCalledWith("a");
+    expect(onOpenFocusWindow).not.toHaveBeenCalled();
+
+    const open = find(actions, "action:open-focus-window")!;
+    expect(open.title).toBe("Open in its own window");
+    // The former names still find them.
+    expect(open.keywords).toEqual(expect.arrayContaining(["focus", "pop out"]));
+    open.perform();
+    expect(onOpenFocusWindow).toHaveBeenCalledWith("a");
+    expect(onEnterFocusMode).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers neither command for a trashed session", () => {
+    const trashed = { ...sessions[0]!, trashed_at: "2026-01-01T00:00:00Z" } as SessionResponse;
+    const ids = actionsFor({ sessions, activeSessionId: "a", activeSession: trashed }).map((a) => a.id);
+    expect(ids).not.toContain("action:enter-focus-mode");
+    expect(ids).not.toContain("action:open-focus-window");
+  });
+
+  it("leaves out the own-window command where a second window cannot open", () => {
+    const ids = actionsFor({ sessions, activeSessionId: "a", onOpenFocusWindow: undefined }).map((a) => a.id);
+    expect(ids).toContain("action:enter-focus-mode");
+    expect(ids).not.toContain("action:open-focus-window");
+  });
+
+  it("drops every switching command in a focus window and offers to exit", () => {
+    const onExitFocusMode = vi.fn();
+    const actions = actionsFor({
+      sessions,
+      activeSessionId: "a",
+      hasAttentionSession: true,
+      focusMode: true,
+      onExitFocusMode,
+    });
+    const ids = actions.map((a) => a.id);
+    for (const id of SWITCHING) expect(ids).not.toContain(id);
+    expect(ids).not.toContain("action:enter-focus-mode");
+    expect(ids).not.toContain("action:open-focus-window");
+    const exit = find(actions, "action:exit-focus-mode")!;
+    expect(exit.title).toBe("Show all Sessions");
+    exit.perform();
+    expect(onExitFocusMode).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("useCommandActions creation and attention commands", () => {
   it("offers New scratch session right after New session, dispatching onNewScratch", () => {
@@ -143,5 +220,37 @@ describe("useCommandActions: active-session triage toggles", () => {
 
   it("omits the toggles in read-only mode", () => {
     expect(stateIds({}, { readOnly: true })).toEqual([]);
+  });
+});
+
+describe("useCommandActions Take control", () => {
+  const pane = (over: Partial<LivePaneControl>): LivePaneControl => ({
+    sessionId: "a",
+    surface: "agent",
+    terminalIndex: 0,
+    viewOnly: true,
+    claim: vi.fn(),
+    slow: null,
+    ...over,
+  });
+  afterEach(() => {
+    for (const key of ["a:agent:0", "a:paired-host:0", "b:agent:0"]) publishLivePane(key, null);
+  });
+
+  it("is offered only while the active Session has a view-only pane, and claims the agent pane first", () => {
+    expect(find(actionsFor({ activeSessionId: "a" }), "action:take-control")).toBeUndefined();
+
+    const paired = pane({ surface: "paired-host" });
+    const agent = pane({});
+    publishLivePane("a:paired-host:0", paired);
+    publishLivePane("a:agent:0", agent);
+    publishLivePane("b:agent:0", pane({ sessionId: "b" }));
+    find(actionsFor({ activeSessionId: "a" }), "action:take-control")!.perform();
+    expect(agent.claim).toHaveBeenCalledTimes(1);
+    expect(paired.claim).not.toHaveBeenCalled();
+
+    publishLivePane("a:agent:0", pane({ viewOnly: false }));
+    publishLivePane("a:paired-host:0", pane({ surface: "paired-host", viewOnly: false }));
+    expect(find(actionsFor({ activeSessionId: "a" }), "action:take-control")).toBeUndefined();
   });
 });

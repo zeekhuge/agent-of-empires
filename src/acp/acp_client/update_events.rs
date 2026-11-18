@@ -2,29 +2,33 @@
 //! consolidated restatement of text it already streamed.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta;
 use crate::acp::approvals::is_destructive;
 use crate::acp::state::{
-    AvailableCommand, ConfigOptionDescriptor, Event, Plan, PlanStep, SessionMode, SessionUsage,
-    ToolCall, UsageCost,
+    AvailableCommand, ConfigOptionDescriptor, Event, MemoryRecall, Plan, PlanStep, SessionMode,
+    SessionUsage, ToolCall, UsageCost,
 };
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::schema::MaybeUndefined;
+use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, SessionId,
     SessionUpdate, TextContent,
 };
-use agent_client_protocol::schema::MaybeUndefined;
 use tracing::debug;
 
 use super::config_options::map_acp_config_option;
 use super::lifecycle::{detect_off_protocol_work_completed, OffProtocolWorkKind};
-use super::plan::{extract_plan_from_switch_mode, map_plan_status, plan_status_to_str};
+use super::plan::{
+    extract_plan_from_switch_mode, map_plan_status, plan_from_markdown, plan_status_to_str,
+};
 use super::raw_input::{
     background_agent_launched_from_value, background_command_launched_from_value,
-    monitor_event_from_raw, wakeup_event_from_raw,
+    background_task_started_from_value, background_task_stopped_from_value, monitor_event_from_raw,
+    wakeup_event_from_raw,
 };
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
-    extract_tool_output_blocks, preview_args, preview_optional_args, raw_event, tool_kind_str,
-    write_diff_from_meta,
+    extract_tool_output_blocks, full_prompt, preview_args, preview_optional_args, raw_event,
+    tool_kind_str, write_diff_from_meta,
 };
 
 /// Keeps synthetic tool-call ids minted in the same millisecond distinct.
@@ -316,6 +320,7 @@ pub(super) fn map_update_to_events(
             ContentBlock::Text(text) => {
                 let mut events = vec![Event::AgentMessageChunk {
                     text: text.text.clone(),
+                    message_id: chunk.message_id.map(|id| id.0.to_string()),
                 }];
                 if is_compact_start(&text.text) {
                     events.push(Event::ConversationCompactionStarted);
@@ -331,9 +336,10 @@ pub(super) fn map_update_to_events(
             }
             other => vec![raw_event(&other)],
         },
-        // Only seen on replay (#2276): live prompts record UserPromptSent.
+        // Import replay (#2276) and Remote Control messages typed outside AoE; `Shared` drops echoes of AoE prompts.
         SessionUpdate::UserMessageChunk(chunk) => match chunk.content {
             ContentBlock::Text(text) => vec![Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 text: text.text,
                 attachments: Vec::new(),
                 prompt_id: None,
@@ -342,12 +348,22 @@ pub(super) fn map_update_to_events(
             }],
             other => vec![raw_event(&other)],
         },
-        SessionUpdate::AgentThoughtChunk(_) => vec![Event::ThinkingStarted],
+        SessionUpdate::AgentThoughtChunk(chunk) => match chunk.content {
+            ContentBlock::Text(text) => vec![Event::AgentThoughtChunk {
+                text: text.text,
+                message_id: chunk.message_id.map(|id| id.0.to_string()),
+            }],
+            _ => vec![Event::ThinkingStarted],
+        },
         SessionUpdate::ToolCall(tc) => {
             let raw_args = tc.raw_input.clone().unwrap_or(serde_json::Value::Null);
             // Empty rather than "null" without raw_input (#1713).
             let args_preview = preview_optional_args(tc.raw_input.as_ref());
-            let parent_tool_call_id = profile.parent_tool_use_id_from_meta(&tc.meta);
+            let aoe = aoe_meta::envelope_of(&tc.meta);
+            let parent_tool_call_id = aoe
+                .as_ref()
+                .and_then(|e| e.parent_tool_call.clone())
+                .or_else(|| profile.parent_tool_use_id_from_meta(&tc.meta));
             if let Some(parent) = parent_tool_call_id.as_deref() {
                 debug!(
                     target: "acp.protocol",
@@ -357,10 +373,16 @@ pub(super) fn map_update_to_events(
                     "subagent child tool_call linked to parent via _meta.claudeCode.parentToolUseId"
                 );
             }
-            let memory_recall = if profile.supports_memory_recall_tool() {
-                extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
-            } else {
-                None
+            let memory_recall = match aoe.as_ref().and_then(|e| e.memory_recall.clone()) {
+                Some(m) => Some(MemoryRecall {
+                    mode: m.mode,
+                    paths: m.paths,
+                    synthesized_text: m.synthesized_text,
+                }),
+                None if profile.supports_memory_recall_tool() => {
+                    extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
+                }
+                None => None,
             };
             let diffs = extract_diffs_from_content(&tc.content);
             let tool_call = ToolCall {
@@ -368,20 +390,45 @@ pub(super) fn map_update_to_events(
                 name: tc.title.clone(),
                 kind: tool_kind_str(&tc.kind),
                 args_preview: args_preview.clone(),
+                prompt: tc.raw_input.as_ref().and_then(full_prompt),
                 started_at: chrono::Utc::now(),
                 parent_tool_call_id,
                 memory_recall,
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
+            // History replay reports a final status on the initial call (#5206).
+            use agent_client_protocol::v1::schema::ToolCallStatus;
+            if matches!(
+                tc.status,
+                ToolCallStatus::Completed | ToolCallStatus::Failed
+            ) {
+                events.push(Event::ToolCallCompleted {
+                    tool_call_id: tc.tool_call_id.0.to_string(),
+                    is_error: matches!(tc.status, ToolCallStatus::Failed),
+                    content: extract_tool_content_text(&tc.content),
+                    output: extract_tool_output_blocks(&tc.content),
+                    completed_at: chrono::Utc::now(),
+                    async_subagent: tc.status == ToolCallStatus::Completed
+                        && matches!(
+                            detect_off_protocol_work_completed(&tc.content),
+                            Some(OffProtocolWorkKind::AsyncAgent)
+                        ),
+                });
+            }
             if is_destructive(&tc.title, &args_preview) {
                 debug!(target: "acp.protocol", "tool {} flagged destructive on tool_call ingest", tc.title);
             }
-            // ExitPlanMode arrives as a switch_mode tool, not a Plan update.
-            if profile.supports_exit_plan_mode
+            if let Some(plan) = aoe
+                .as_ref()
+                .and_then(|e| e.plan_proposal.as_ref())
+                .and_then(|p| plan_from_markdown(&p.markdown))
+            {
+                events.push(Event::PlanUpdated { plan });
+            } else if profile.supports_exit_plan_mode
                 && matches!(
                     tc.kind,
-                    agent_client_protocol::schema::v1::ToolKind::SwitchMode
+                    agent_client_protocol::v1::schema::ToolKind::SwitchMode
                 )
             {
                 if let Some(plan) = extract_plan_from_switch_mode(&raw_args) {
@@ -396,7 +443,7 @@ pub(super) fn map_update_to_events(
             if profile.emits_heartbeat_keepalives && is_heartbeat_tool_call_id(&id) {
                 return Vec::new();
             }
-            use agent_client_protocol::schema::v1::ToolCallStatus;
+            use agent_client_protocol::v1::schema::ToolCallStatus;
             // `InProgress` re-stamps `started_at` so durations measure the
             // tool, not adapter scheduling (#1060).
             let (is_error, completed, in_progress) = match update.fields.status {
@@ -422,6 +469,12 @@ pub(super) fn map_update_to_events(
                     (!diffs.is_empty()).then_some(diffs)
                 })
                 .or_else(|| write_diff_from_meta(&update.meta));
+            let new_prompt = update
+                .fields
+                .raw_input
+                .as_ref()
+                .filter(|value| !value.is_null())
+                .and_then(full_prompt);
             let new_args_preview = update
                 .fields
                 .raw_input
@@ -449,13 +502,16 @@ pub(super) fn map_update_to_events(
                     tool_call_id: id.clone(),
                     title: new_title,
                     args_preview: new_args_preview,
+                    prompt: new_prompt,
                     started_at: in_progress.then(chrono::Utc::now),
                     diffs: new_diffs,
                 });
             }
             if completed {
                 let async_subagent = matches!(
-                    detect_off_protocol_work_completed(&update.fields.content),
+                    detect_off_protocol_work_completed(
+                        update.fields.content.as_deref().unwrap_or_default()
+                    ),
                     Some(OffProtocolWorkKind::AsyncAgent)
                 );
                 events.push(Event::ToolCallCompleted {
@@ -479,6 +535,8 @@ pub(super) fn map_update_to_events(
                     None => {
                         if profile.supports_wakeup_tools {
                             events.extend(background_command_launched_from_value(&payload));
+                            events.extend(background_task_started_from_value(&payload));
+                            events.extend(background_task_stopped_from_value(&payload));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -526,6 +584,7 @@ pub(super) fn map_update_to_events(
             vec![
                 Event::ToolCallStarted {
                     tool_call: ToolCall {
+                        prompt: None,
                         id: tool_id.clone(),
                         name: "TodoWrite".to_string(),
                         kind: "think".to_string(),
@@ -586,14 +645,21 @@ pub(super) fn map_update_to_events(
             vec![Event::UsageUpdated { usage }]
         }
         SessionUpdate::AvailableCommandsUpdate(u) => {
-            use agent_client_protocol::schema::v1::AvailableCommandInput;
+            use agent_client_protocol::v1::schema::AvailableCommandInput;
             let commands: Vec<AvailableCommand> = u
                 .available_commands
                 .into_iter()
-                .map(|c| AvailableCommand {
-                    name: c.name,
-                    description: c.description,
-                    accepts_input: matches!(c.input, Some(AvailableCommandInput::Unstructured(_))),
+                .map(|c| {
+                    let hint = match c.input {
+                        Some(AvailableCommandInput::Unstructured(u)) => Some(u.hint),
+                        _ => None,
+                    };
+                    AvailableCommand {
+                        name: c.name,
+                        description: c.description,
+                        accepts_input: hint.is_some(),
+                        input_hint: hint.map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()),
+                    }
                 })
                 .collect();
             debug!(
@@ -663,13 +729,56 @@ mod tests {
     use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
     use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
     use crate::acp::state::ConfigOptionCategory;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         Content, ContentChunk, TextContent, ToolCall as AcpToolCall, ToolCallContent,
         ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     };
 
     fn claude(update: SessionUpdate) -> Vec<Event> {
         map_update_to_events(update, &agent_profiles::CLAUDE)
+    }
+
+    /// The ACP message id survives into the stored event, and history
+    /// stored before the field existed still loads.
+    #[test]
+    fn agent_message_chunk_keeps_its_message_id() {
+        use super::super::test_helpers::text_chunk;
+        for id in [Some("m-1"), None] {
+            let events = claude(text_chunk("hi", id));
+            assert!(
+                matches!(events.as_slice(), [Event::AgentMessageChunk { text, message_id }] if text == "hi" && message_id.as_deref() == id),
+                "{id:?}: {events:?}"
+            );
+            let stored = serde_json::to_string(&events[0]).unwrap();
+            assert_eq!(stored.contains("message_id"), id.is_some(), "{stored}");
+        }
+        let old: Event = serde_json::from_str(r#"{"AgentMessageChunk":{"text":"hi"}}"#).unwrap();
+        assert!(matches!(
+            old,
+            Event::AgentMessageChunk {
+                message_id: None,
+                ..
+            }
+        ));
+    }
+
+    /// #5088: a text thought keeps its text and id; other content only
+    /// signals thinking.
+    #[test]
+    fn agent_thought_chunk_keeps_text_and_message_id() {
+        use agent_client_protocol::v1::schema::ImageContent;
+        let thought = |content| SessionUpdate::AgentThoughtChunk(ContentChunk::new(content));
+        let text = ContentChunk::new(ContentBlock::Text(TextContent::new("hmm"))).message_id("m-1");
+        let events = claude(SessionUpdate::AgentThoughtChunk(text));
+        assert!(
+            matches!(events.as_slice(), [Event::AgentThoughtChunk { text, message_id }] if text == "hmm" && message_id.as_deref() == Some("m-1")),
+            "{events:?}"
+        );
+        let image = ContentBlock::Image(ImageContent::new("BASE64IMG", "image/png"));
+        assert!(matches!(
+            claude(thought(image)).as_slice(),
+            [Event::ThinkingStarted]
+        ));
     }
 
     fn tool_update(id: &'static str, fields: ToolCallUpdateFields) -> SessionUpdate {
@@ -731,6 +840,27 @@ mod tests {
                 };
                 assert_eq!(tool_call.parent_tool_call_id.as_deref(), want);
             }
+        }
+    }
+
+    /// EnterPlanMode is a `switch_mode` tool with no plan: a tool card only.
+    #[test]
+    fn switch_mode_emits_a_plan_only_when_the_input_carries_one() {
+        for (raw_input, want) in [
+            (
+                serde_json::json!({ "mode": "plan" }),
+                vec!["tool_call_started"],
+            ),
+            (
+                serde_json::json!({ "plan": "- a\n- b" }),
+                vec!["tool_call_started", "plan_updated"],
+            ),
+        ] {
+            let mut tc = AcpToolCall::new("tc-plan", "EnterPlanMode");
+            tc.kind = agent_client_protocol::v1::schema::ToolKind::SwitchMode;
+            tc.raw_input = Some(raw_input.clone());
+            let events = claude(SessionUpdate::ToolCall(tc));
+            assert_eq!(kinds(&events), want, "{raw_input}");
         }
     }
 
@@ -1158,6 +1288,14 @@ mod tests {
             (
                 Event::AgentMessageChunk {
                     text: "Compacting...".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (
+                Event::AgentThoughtChunk {
+                    text: "hmm".into(),
+                    message_id: None,
                 },
                 true,
             ),
@@ -1173,6 +1311,108 @@ mod tests {
             let kind = transcript_event_kind(&event);
             assert_eq!(is_transcript_event(&event), expected, "{kind}");
         }
+    }
+
+    /// #5206: replay reports the final status on the initial `tool_call`.
+    #[test]
+    fn initial_tool_call_with_final_status_is_closed() {
+        for (status, want_kinds, want_error) in [
+            (
+                ToolCallStatus::Completed,
+                vec!["tool_call_started", "tool_call_completed"],
+                false,
+            ),
+            (
+                ToolCallStatus::Failed,
+                vec!["tool_call_started", "tool_call_completed"],
+                true,
+            ),
+            (ToolCallStatus::Pending, vec!["tool_call_started"], false),
+            (ToolCallStatus::InProgress, vec!["tool_call_started"], false),
+        ] {
+            let mut tc = AcpToolCall::new("tc-replay", "Read");
+            tc.status = status;
+            tc.content = vec![ToolCallContent::Content(Content::new("file body"))];
+            let events = claude(SessionUpdate::ToolCall(tc));
+            assert_eq!(kinds(&events), want_kinds, "{status:?}");
+            if let Some(Event::ToolCallCompleted {
+                tool_call_id,
+                is_error,
+                content,
+                ..
+            }) = events.get(1)
+            {
+                assert_eq!(tool_call_id, "tc-replay");
+                assert_eq!(*is_error, want_error);
+                assert_eq!(content, "file body");
+            }
+        }
+
+        let marker = "Async agent launched successfully\nagentId: a1";
+        for (status, want) in [
+            (ToolCallStatus::Completed, true),
+            (ToolCallStatus::Failed, false),
+        ] {
+            let mut tc = AcpToolCall::new("tc-async", "Agent");
+            tc.status = status;
+            tc.content = vec![ToolCallContent::Content(Content::new(marker))];
+            let events = claude(SessionUpdate::ToolCall(tc));
+            assert!(
+                matches!(events.get(1), Some(Event::ToolCallCompleted { async_subagent, .. }) if *async_subagent == want),
+                "{status:?} {events:?}"
+            );
+        }
+    }
+
+    /// A replayed `Monitor` or `ScheduleWakeup` re-arms nothing: it would read
+    /// as a live watch, or a wakeup dated from the replay, after every respawn.
+    #[test]
+    fn load_replay_drops_monitor_and_wakeup_arms() {
+        for armed in [
+            Event::MonitorArmed { description: None },
+            Event::WakeupScheduled {
+                at: chrono::Utc::now(),
+                reason: None,
+            },
+        ] {
+            assert!(is_transcript_event(&armed), "{armed:?}");
+        }
+    }
+
+    #[test]
+    fn available_commands_keep_input_hint() {
+        use agent_client_protocol::v1::schema::{
+            AvailableCommand as Wire, AvailableCommandInput, AvailableCommandsUpdate,
+            UnstructuredCommandInput,
+        };
+        let input = |hint: &str| {
+            Some(AvailableCommandInput::Unstructured(
+                UnstructuredCommandInput::new(hint),
+            ))
+        };
+        let mut mcp = Wire::new("mcp", "MCP servers");
+        mcp.input = input(" [reconnect|enable|disable] ");
+        let mut blank = Wire::new("blank", "");
+        blank.input = input("  ");
+        let plain = Wire::new("help", "");
+        let events = claude(SessionUpdate::AvailableCommandsUpdate(
+            AvailableCommandsUpdate::new(vec![mcp, blank, plain]),
+        ));
+        let [Event::AvailableCommandsUpdated { commands }] = events.as_slice() else {
+            panic!("expected AvailableCommandsUpdated, got {events:?}");
+        };
+        let got: Vec<_> = commands
+            .iter()
+            .map(|c| (c.accepts_input, c.input_hint.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (true, Some("[reconnect|enable|disable]")),
+                (true, None),
+                (false, None)
+            ]
+        );
     }
 
     #[test]
@@ -1271,7 +1511,7 @@ mod tests {
         }
 
         {
-            use agent_client_protocol::schema::v1::{Diff, ToolKind};
+            use agent_client_protocol::v1::schema::{Diff, ToolKind};
             let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
             let codex = |update| map_update_to_events(update, &agent_profiles::CODEX);
 
@@ -1346,7 +1586,7 @@ mod tests {
 
     #[test]
     fn mode_and_config_option_updates() {
-        use agent_client_protocol::schema::v1::CurrentModeUpdate;
+        use agent_client_protocol::v1::schema::CurrentModeUpdate;
         for (id, want) in [
             ("yolo", SessionMode::BypassPermissions),
             ("auto_edit", SessionMode::AcceptEdits),
@@ -1372,7 +1612,7 @@ mod tests {
         }
 
         {
-            use agent_client_protocol::schema::v1::{
+            use agent_client_protocol::v1::schema::{
                 ConfigOptionUpdate, SessionConfigOption, SessionConfigOptionCategory,
                 SessionConfigSelectOption,
             };
@@ -1534,14 +1774,100 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::MonitorArmed { description: None }))
         };
+        let started = |events: &[Event]| {
+            events.iter().any(|e| {
+                matches!(e, Event::BackgroundTaskStarted { task_id, tool_call_id, .. }
+                    if task_id == "byiee4aex" && tool_call_id.as_deref() == Some("tc-1"))
+            })
+        };
         let claude_events = claude(launch());
         assert!(armed(&claude_events));
+        assert!(started(&claude_events));
         assert!(matches!(
             claude_events.last(),
             Some(Event::RawAgentUpdate { .. })
         ));
         let codex = map_update_to_events(launch(), &agent_profiles::CODEX);
         assert!(!armed(&codex));
+        assert!(!started(&codex));
         assert_eq!(kinds(&codex), ["raw_agent_update"]);
+    }
+
+    /// The `_meta.aoe` form of a Claude sequence, mapped with no Claude
+    /// profile, reduces to the same events as the `claudeCode` form.
+    #[test]
+    fn aoe_primitives_match_the_claude_meta_events() {
+        use agent_client_protocol::v1::schema::{ToolCallLocation, ToolKind};
+        use serde_json::json;
+
+        fn tool_call(
+            meta: serde_json::Value,
+            locations: Vec<ToolCallLocation>,
+            plan_args: bool,
+        ) -> SessionUpdate {
+            let mut tc = AcpToolCall::new("t1", "Tool").locations(locations);
+            if plan_args {
+                tc = tc
+                    .kind(ToolKind::SwitchMode)
+                    .raw_input(json!({"plan": "- first\n- second"}));
+            }
+            tc.meta = meta.as_object().cloned();
+            SessionUpdate::ToolCall(tc)
+        }
+        // Wall-clock fields differ per call.
+        fn stable(events: Vec<Event>) -> serde_json::Value {
+            fn scrub(v: &mut serde_json::Value) {
+                match v {
+                    serde_json::Value::Object(m) => {
+                        m.remove("started_at");
+                        m.remove("plan_id");
+                        m.values_mut().for_each(scrub);
+                    }
+                    serde_json::Value::Array(a) => a.iter_mut().for_each(scrub),
+                    _ => {}
+                }
+            }
+            let mut v = serde_json::to_value(events).unwrap();
+            scrub(&mut v);
+            v
+        }
+        let path = || vec![ToolCallLocation::new("/m/a.md")];
+        let aoe = |primitive: serde_json::Value| {
+            let mut aoe = json!({"v": 1, "key": "k1"});
+            aoe.as_object_mut()
+                .unwrap()
+                .extend(primitive.as_object().unwrap().clone());
+            json!({ "aoe": aoe })
+        };
+        // (name, claudeCode meta, locations on that form, aoe primitive)
+        let cases = [
+            (
+                "parent",
+                json!({"claudeCode": {"parentToolUseId": "p1"}}),
+                vec![],
+                json!({"parent_tool_call": "p1"}),
+            ),
+            (
+                "memory recall",
+                json!({"claudeCode": {"toolName": "memory_recall", "toolResponse": {"mode": "recall"}}}),
+                path(),
+                json!({"memory_recall": {"mode": "recall", "paths": ["/m/a.md"]}}),
+            ),
+            (
+                "plan",
+                json!({}),
+                vec![],
+                json!({"plan_proposal": {"markdown": "- first\n- second"}}),
+            ),
+        ];
+        for (name, claude_meta, locations, primitive) in cases {
+            let plan_args = name == "plan";
+            let claude_events = claude(tool_call(claude_meta, locations, plan_args));
+            let aoe_events = map_update_to_events(
+                tool_call(aoe(primitive), Vec::new(), plan_args),
+                &agent_profiles::DEFAULT,
+            );
+            assert_eq!(stable(aoe_events), stable(claude_events), "{name}");
+        }
     }
 }

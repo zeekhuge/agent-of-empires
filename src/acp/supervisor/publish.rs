@@ -2,22 +2,23 @@
 
 use tracing::info;
 
-use super::{next_seq, BroadcastSink, PromptDisposition, SeqMap, Supervisor, WorkerKind};
+use super::{
+    publish_next_persisted, publish_with_next_seq, BroadcastSink, PromptDisposition,
+    PublishedPrompt, SeqMap, Supervisor, WorkerKind,
+};
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
-use crate::acp::state::{BackgroundAgentStatus, Event};
+use crate::acp::state::{BackgroundAgentStatus, Event, SubagentState};
 
 impl<S: BroadcastSink> Supervisor<S> {
     pub(super) fn publish_next(&self, session_id: &str, event: &Event) -> u64 {
-        let seq = next_seq(&self.next_seqs, session_id);
-        self.sink.publish(session_id, seq, event);
-        seq
+        publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, event).0
     }
 
     /// Publish an `AgentStartupError` for a session whose worker never came online.
     pub fn publish_startup_error(&self, session_id: &str, message: String) {
-        self.publish_next(session_id, &Event::AgentStartupError { message });
+        self.publish_next(session_id, &Event::startup_error(message));
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the
@@ -29,23 +30,26 @@ impl<S: BroadcastSink> Supervisor<S> {
         reason: &str,
         expected_seq: u64,
     ) -> bool {
-        let seq = {
-            let mut guard = super::lock_recover(&self.next_seqs);
-            let current = guard.get(session_id).copied().unwrap_or(0);
-            if current != expected_seq {
-                return false;
+        let counter = super::session_seq(&self.next_seqs, session_id);
+        let persisted = super::sink::blocking_io(|| {
+            let mut last = super::lock_recover(&counter);
+            if *last != expected_seq {
+                return None;
             }
-            let seq = current.saturating_add(1);
-            guard.insert(session_id.to_string(), seq);
-            seq
+            *last = last.saturating_add(1);
+            Some(self.sink.queue_persisted(
+                session_id,
+                *last,
+                &Event::Stopped {
+                    reason: reason.to_string(),
+                },
+            ))
+        });
+        let Some(persisted) = persisted else {
+            return false;
         };
-        self.sink.publish(
-            session_id,
-            seq,
-            &Event::Stopped {
-                reason: reason.to_string(),
-            },
-        );
+        // A failed save is already broadcast as an AgentStartupError.
+        persisted.wait();
         true
     }
 
@@ -105,8 +109,9 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     pub async fn publish_user_prompt(&self, session_id: &str, text: String) -> PromptDisposition {
-        self.publish_user_prompt_with_attachments(session_id, text, &[], None, false, None)
+        self.publish_user_prompt_with_attachments(session_id, text, &[], Vec::new(), false, None)
             .await
+            .disposition
     }
 
     /// Record a `UserPromptSent` (attachments stored as blobs keyed to its seq)
@@ -118,10 +123,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         text: String,
         attachments: &[AttachmentBlob],
-        prompt_id: Option<String>,
+        prompt_ids: Vec<String>,
         synthesized: bool,
         origin_plugin: Option<String>,
-    ) -> PromptDisposition {
+    ) -> PublishedPrompt {
+        // Before any await or store, so an idle stop cannot claim the worker in between.
+        super::lock_recover(&self.lifecycle).note_admission(session_id);
         let agent_key = self.agent_key_for_session(session_id).await;
         let profile = crate::acp::agent_profiles::resolve(&agent_key);
         let is_clear = profile.is_clear_command(&text);
@@ -130,37 +137,47 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             PromptDisposition::Forward
         };
-        let seq = next_seq(&self.next_seqs, session_id);
-        let mut refs = Vec::with_capacity(attachments.len());
-        for blob in attachments {
-            if !self.sink.record_attachment(session_id, seq, blob) {
-                self.sink.delete_attachments_for_seq(session_id, seq);
-                return disposition;
-            }
-            refs.push(crate::daemon::PromptAttachmentRef {
-                id: blob.id.clone(),
-                kind: blob.kind,
-                mime_type: blob.mime_type.clone(),
-                name: blob.name.clone(),
-                size: blob.data.len() as u64,
-            });
-        }
+        let unrecorded = PublishedPrompt {
+            disposition,
+            seq: None,
+        };
+        // The first id names the transcript row; the rest were folded into it by a queue drain or send-now.
+        let mut prompt_ids = prompt_ids.into_iter();
         let event = Event::UserPromptSent {
             text,
-            attachments: refs,
-            prompt_id,
+            attachments: attachments
+                .iter()
+                .map(|blob| crate::daemon::PromptAttachmentRef {
+                    id: blob.id.clone(),
+                    kind: blob.kind,
+                    mime_type: blob.mime_type.clone(),
+                    name: blob.name.clone(),
+                    size: blob.data.len() as u64,
+                })
+                .collect(),
+            prompt_id: prompt_ids.next(),
+            merged_prompt_ids: prompt_ids.collect(),
             synthesized,
             origin_plugin,
         };
-        if !self.sink.publish_persisted(session_id, seq, &event) {
+        let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
+            (
+                seq,
+                self.sink.queue_prompt(session_id, seq, attachments, &event),
+            )
+        });
+        if !persisted.wait() {
             // Roll back so refs never point at blobs that were not published.
             self.sink.delete_attachments_for_seq(session_id, seq);
-            return disposition;
+            return unrecorded;
         }
         if is_clear && disposition == PromptDisposition::Forward {
             self.publish_next(session_id, &Event::SessionCleared);
         }
-        disposition
+        PublishedPrompt {
+            disposition,
+            seq: Some(seq),
+        }
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
@@ -173,6 +190,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
     ) {
+        super::lock_recover(&self.lifecycle).note_admission(session_id);
         self.publish_next(
             session_id,
             &Event::UserDiffCommentsPrompt {
@@ -231,6 +249,20 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
     session_id: &str,
     warning: &str,
 ) {
+    for task_id in sink.unresolved_background_task_ids(session_id) {
+        publish_next_persisted(
+            sink,
+            next_seqs,
+            session_id,
+            &Event::BackgroundTaskFinished {
+                task_id,
+                ended_at: Some(chrono::Utc::now()),
+            },
+        );
+    }
+    for event in cancelled_open_subagents(sink, session_id) {
+        publish_next_persisted(sink, next_seqs, session_id, &event);
+    }
     let stale_ids = sink.unresolved_background_agent_ids(session_id);
     if stale_ids.is_empty() {
         return;
@@ -246,6 +278,22 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
     }
 }
 
+/// A dead worker's working subagents will never report their idle, so each
+/// closes as cancelled.
+pub(super) fn cancelled_open_subagents<S: BroadcastSink>(sink: &S, session_id: &str) -> Vec<Event> {
+    sink.open_subagents(session_id)
+        .into_iter()
+        .map(|mut subagent| {
+            subagent.state = SubagentState::Idle;
+            subagent.stop_reason = Some("cancelled".into());
+            Event::SubagentUpdated {
+                subagent,
+                at: chrono::Utc::now(),
+            }
+        })
+        .collect()
+}
+
 fn publish_background_agent_detached<S: BroadcastSink>(
     sink: &S,
     next_seqs: &SeqMap,
@@ -253,9 +301,10 @@ fn publish_background_agent_detached<S: BroadcastSink>(
     agent_id: String,
     warning: &str,
 ) {
-    sink.publish(
+    publish_next_persisted(
+        sink,
+        next_seqs,
         session_id,
-        next_seq(next_seqs, session_id),
         &Event::BackgroundAgentCompleted {
             agent_id,
             status: BackgroundAgentStatus::Detached,
@@ -301,7 +350,9 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
     next_seqs: &SeqMap,
     session_id: &str,
 ) {
-    let publish = |event: Event| sink.publish(session_id, next_seq(next_seqs, session_id), &event);
+    let publish = |event: Event| {
+        publish_next_persisted(sink, next_seqs, session_id, &event);
+    };
     let approvals = sink.unresolved_approval_nonces(session_id);
     if !approvals.is_empty() {
         info!(
@@ -359,7 +410,7 @@ mod tests {
             3
         );
         assert_eq!(
-            next_seq(&sup.next_seqs, "s-2"),
+            publish_with_next_seq(&sup.next_seqs, "s-2", |seq| seq),
             1,
             "sessions count separately"
         );
@@ -384,8 +435,8 @@ mod tests {
             Event::RateLimitAutoResumed { resets_at: ts, .. } if *ts == resets_at
         ));
 
-        sup.forget_session("s-1");
-        assert_eq!(next_seq(&sup.next_seqs, "s-1"), 1);
+        sup.forget_session("s-1").unwrap();
+        assert_eq!(publish_with_next_seq(&sup.next_seqs, "s-1", |seq| seq), 1);
     }
 
     #[tokio::test]
@@ -580,7 +631,7 @@ mod tests {
             "s-1",
             "resent after rate limit".into(),
             &[],
-            None,
+            Vec::new(),
             true,
             None,
         )
@@ -597,5 +648,174 @@ mod tests {
             })
             .collect();
         assert_eq!(flags, [false, true]);
+    }
+
+    /// A queue drain folds several rows into one turn: the first id names the
+    /// event and the rest ride in `merged_prompt_ids` so a client settles all of them (#5401).
+    #[tokio::test]
+    async fn publish_user_prompt_splits_leading_id_from_merged_ids() {
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        for ids in [vec![], vec!["a"], vec!["a", "b", "c"]] {
+            let ids: Vec<String> = ids.into_iter().map(String::from).collect();
+            sup.publish_user_prompt_with_attachments("s-1", "t".into(), &[], ids, false, None)
+                .await;
+        }
+
+        let got: Vec<(Option<String>, Vec<String>)> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, event)| match event {
+                Event::UserPromptSent {
+                    prompt_id,
+                    merged_prompt_ids,
+                    ..
+                } => (prompt_id.clone(), merged_prompt_ids.clone()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                (None, vec![]),
+                (Some("a".into()), vec![]),
+                (Some("a".into()), s(&["b", "c"])),
+            ]
+        );
+    }
+
+    /// The published seq is the `UserPromptSent` event's, and there is none when the
+    /// event did not reach the store; the text is still routed either way.
+    #[tokio::test]
+    async fn publish_user_prompt_reports_the_seq_it_recorded() {
+        struct RefusesToPersist;
+        impl BroadcastSink for RefusesToPersist {
+            fn publish(&self, _: &str, _: u64, _: &Event) {}
+            fn publish_persisted(&self, _: &str, _: u64, _: &Event) -> bool {
+                false
+            }
+        }
+
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        sup.publish_user_prompt("s-1", "first".into()).await;
+        let published = sup
+            .publish_user_prompt_with_attachments(
+                "s-1",
+                "second".into(),
+                &[],
+                Vec::new(),
+                false,
+                None,
+            )
+            .await;
+        let recorded = sink.frames.lock().unwrap().last().unwrap().1;
+        assert_eq!(
+            published,
+            PublishedPrompt {
+                disposition: PromptDisposition::Forward,
+                seq: Some(recorded),
+            }
+        );
+
+        let sup = Supervisor::new(std::sync::Arc::new(RefusesToPersist));
+        let published = sup
+            .publish_user_prompt_with_attachments(
+                "s-1",
+                "lost".into(),
+                &[],
+                Vec::new(),
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(
+            published,
+            PublishedPrompt {
+                disposition: PromptDisposition::Forward,
+                seq: None,
+            }
+        );
+    }
+
+    /// Records, for each broadcast, whether its session's seq counter was held.
+    #[derive(Default)]
+    struct LockProbeSink {
+        seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
+        held: std::sync::Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl BroadcastSink for LockProbeSink {
+        fn publish(&self, session_id: &str, seq: u64, _event: &Event) {
+            let counter = super::super::session_seq(self.seqs.get().unwrap(), session_id);
+            let held = matches!(counter.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            self.held.lock().unwrap().push((seq, held));
+        }
+    }
+
+    /// Records the running epoch's admission count as each prompt event is stored.
+    #[derive(Default)]
+    struct AdmissionProbeSink {
+        lease: std::sync::OnceLock<crate::acp::runner_lifecycle::Lease>,
+        seen: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl BroadcastSink for AdmissionProbeSink {
+        fn publish(&self, _: &str, _: u64, event: &Event) {
+            if matches!(
+                event,
+                Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. }
+            ) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(self.lease.get().unwrap().admissions());
+            }
+        }
+    }
+
+    /// An idle stop claimed between a prompt's persistence and its admission
+    /// count would stop the worker the prompt was just recorded for (#5048), so
+    /// the count must already stand when the event is stored.
+    #[tokio::test]
+    async fn prompts_are_admitted_before_they_are_stored() {
+        let sink = std::sync::Arc::new(AdmissionProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sup.test_insert_worker("s-1").await;
+        sink.lease.set(sup.running_lease("s-1").unwrap()).unwrap();
+
+        sup.publish_user_prompt("s-1", "typed".into()).await;
+        sup.publish_user_diff_comments_prompt(
+            "s-1",
+            String::new(),
+            String::new(),
+            false,
+            Vec::new(),
+            "review".into(),
+        )
+        .await;
+
+        assert_eq!(*sink.seen.lock().unwrap(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn each_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+
+        sup.publish_startup_error("s-1", "boom".into());
+        sup.publish_user_prompt("s-1", "prompt".into()).await;
+        assert!(sup.publish_stopped_if_seq("s-1", "user_stopped", 2));
+
+        assert_eq!(
+            *sink.held.lock().unwrap(),
+            [(1, true), (2, true), (3, true)]
+        );
     }
 }

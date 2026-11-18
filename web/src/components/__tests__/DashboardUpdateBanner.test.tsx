@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen } from "@testing-library/react";
 
 import { DashboardUpdateBanner } from "../DashboardUpdateBanner";
+import { useDashboardUpdate } from "../../hooks/useDashboardUpdate";
 import * as api from "../../lib/api";
 import type { ServerAbout } from "../../lib/api";
 
-function aboutWith(webBuildId: string | null): ServerAbout {
+function aboutWith(webBuildId: string | null, version = "1.0.0"): ServerAbout {
   return {
-    version: "1.0.0",
+    version,
     auth_required: false,
     passphrase_enabled: false,
     auth_mode: "none",
@@ -45,17 +46,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function Banner() {
+  const version = useDashboardUpdate();
+  return version !== null ? <DashboardUpdateBanner version={version} /> : null;
+}
+
 describe("DashboardUpdateBanner", () => {
   it("shows the reload prompt when the server's bundle differs", async () => {
-    vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith("index-NewerBuild.js"));
-    render(<DashboardUpdateBanner />);
-    expect(await screen.findByRole("status", { name: "Dashboard update available" })).toBeDefined();
+    vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith("index-NewerBuild.js", "1.22.1"));
+    render(<Banner />);
+    const banner = await screen.findByRole("status", { name: "Dashboard update available" });
+    // #5514: the banner names the version the Daemon now serves.
+    expect(banner.textContent).toContain("Dashboard updated to v1.22.1.");
     expect(screen.getByRole("button", { name: "Reload now" })).toBeDefined();
   });
 
   it("renders nothing when the server does not report a build id (older binary)", async () => {
     vi.spyOn(api, "fetchAbout").mockResolvedValue(aboutWith(null));
-    const { container } = render(<DashboardUpdateBanner />);
+    const { container } = render(<Banner />);
     await act(async () => {});
     expect(container.firstChild).toBeNull();
   });
@@ -65,7 +73,7 @@ describe("DashboardUpdateBanner", () => {
       .spyOn(api, "fetchAbout")
       .mockResolvedValueOnce(aboutWith("index-PageBuild.js"))
       .mockResolvedValue(aboutWith("index-NewerBuild.js"));
-    render(<DashboardUpdateBanner />);
+    render(<Banner />);
     await act(async () => {});
     expect(screen.queryByRole("status")).toBeNull();
 

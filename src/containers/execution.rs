@@ -84,6 +84,21 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
+    /// Stops container `id` on this endpoint; an absent container is already stopped.
+    pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
+        let runtime = self.runtime();
+        let output = runtime
+            .base
+            .probe_output(&mut self.command(&["stop".to_owned(), id.to_owned()]))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::ensure!(
+            output.status.success() || runtime.base.is_not_found(&stderr),
+            "stop failed: {}",
+            stderr.trim()
+        );
+        Ok(())
+    }
+
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .runtime()
@@ -124,10 +139,21 @@ impl RuntimeExecutionSnapshot {
     }
 
     pub(crate) fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
+        Self::capture_with(runtime, &[])
+    }
+
+    /// `overrides` replace the ambient value of a routing key, as a child env does.
+    pub(crate) fn capture_with(
+        runtime: &ContainerRuntime,
+        overrides: &[(String, String)],
+    ) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
         let routing = RUNTIME_ROUTING_KEYS
             .iter()
             .map(|key| {
+                if let Some((_, value)) = overrides.iter().find(|(name, _)| name == key) {
+                    return Ok(((*key).to_owned(), Some(value.clone())));
+                }
                 let value = std::env::var_os(key)
                     .map(|value| {
                         value.into_string().map_err(|_| {
@@ -410,6 +436,31 @@ printf '%s%s\n' "$PWD" "$suffix""#;
             "container path resolver returned a relative path"
         );
         Ok(path)
+    }
+
+    /// Whether `path` exists inside the container, symlinks included. A path under an
+    /// unsearchable directory is an error, not absent.
+    pub(crate) fn path_exists(&self, name: &str, path: &std::path::Path) -> anyhow::Result<bool> {
+        anyhow::ensure!(path.is_absolute(), "container path must be absolute");
+        let path = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("container path is not UTF-8"))?;
+        let script = r#"PATH=/usr/bin:/bin; export PATH
+p=$1
+while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${p%/*}; [ -n "$p" ] || p=/; done
+[ "$p" = "$1" ] && exit 0
+if [ -d "$p" ] && [ ! -x "$p" ]; then exit 4; fi
+exit 3"#;
+        let args = ["/bin/sh", "-c", script, "aoe-path", path].map(str::to_owned);
+        let output = self
+            .runtime()
+            .base
+            .probe_output(&mut self.exec(name, "/", &args))?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(3) => Ok(false),
+            _ => anyhow::bail!("container path could not be probed"),
+        }
     }
 }
 

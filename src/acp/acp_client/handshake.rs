@@ -1,16 +1,17 @@
 //! The `initialize` request aoe sends and the wait for the agent's reply.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
     ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ElicitationCapabilities,
     ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
-    NoticeCapabilities,
+    NoticeCapabilities, SubagentCapabilities,
 };
-use agent_client_protocol::schema::ProtocolVersion;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
 use tracing::warn;
 
 use super::errors::AcpError;
+use crate::acp::agent_profiles::AgentProfile;
 
 /// A fork needs both a requested parent and the agent's fork capability;
 /// otherwise the normal new/load handshake runs, which surfaces an unfulfilled
@@ -21,7 +22,7 @@ pub(crate) fn should_fork(fork_from: Option<&str>, agent_advertises_fork: bool) 
 
 /// `client_info` is mandatory: a strict backend rejects the empty strings that
 /// omitting it serializes to (#2767).
-pub(super) fn build_initialize_request() -> InitializeRequest {
+pub(super) fn build_initialize_request(profile: &AgentProfile) -> InitializeRequest {
     let capabilities = ClientCapabilities::new()
         .fs(FileSystemCapabilities::new()
             .read_text_file(true)
@@ -40,7 +41,9 @@ pub(super) fn build_initialize_request() -> InitializeRequest {
             ClientSessionCapabilities::new()
                 .notices(NoticeCapabilities::new())
                 .compaction(CompactionCapabilities::new()),
-        );
+        )
+        // Each subagent then arrives as a child session on this connection.
+        .subagents(profile.supports_subagents.then(SubagentCapabilities::new));
     InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(capabilities)
         .client_info(
@@ -57,9 +60,11 @@ pub(super) async fn wait_for_handshake(
     ready_rx: oneshot::Receiver<Result<(), AcpError>>,
     child: Option<&Arc<Mutex<tokio::process::Child>>>,
     install_binary: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<(), AcpError> {
     let timeout = std::time::Duration::from_secs(30);
-    match tokio::time::timeout(timeout, ready_rx).await {
+    let end = deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+    match tokio::time::timeout_at(end, ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(e))) => {
             warn!(target: "acp.protocol", session = %session_label, "ACP handshake failed: {e}");
@@ -69,6 +74,7 @@ pub(super) async fn wait_for_handshake(
         Ok(Err(_canceled)) => Err(AcpError::Spawn(
             "ACP connection task ended before completing the initialize handshake".into(),
         )),
+        Err(_) if deadline.is_some() => Err(AcpError::AttachTimedOut),
         Err(_elapsed) => {
             warn!(
                 target: "acp.protocol",
@@ -110,7 +116,7 @@ mod tests {
     /// #2767: a strict backend rejects an empty client_name/client_version.
     #[test]
     fn handshake_wire_shapes() {
-        let req = build_initialize_request();
+        let req = build_initialize_request(&crate::acp::agent_profiles::CLAUDE);
         let info = req.client_info.expect("client_info must be set");
         assert_eq!(info.name, "agent-of-empires");
         assert!(!info.version.is_empty());
@@ -120,7 +126,7 @@ mod tests {
         // downgrade) or fail the response parse, and the fake agent sends these
         // exact keys, so it would otherwise mask the drift.
         {
-            use agent_client_protocol::schema::v1::{ForkSessionResponse, SessionCapabilities};
+            use agent_client_protocol::v1::schema::{ForkSessionResponse, SessionCapabilities};
 
             let caps: SessionCapabilities =
                 serde_json::from_value(serde_json::json!({ "fork": {} })).expect("caps parse");
@@ -137,17 +143,52 @@ mod tests {
         }
     }
 
+    /// Any `_meta.jetbrains.air` makes claude-agent-acp treat aoe as the AIR
+    /// client, which strips the text and `rawOutput` of a Read that names a
+    /// path (the Read card would show only "completed").
+    #[test]
+    fn initialize_does_not_declare_the_air_extension() {
+        let wire = serde_json::to_value(build_initialize_request(
+            &crate::acp::agent_profiles::CLAUDE,
+        ))
+        .expect("serialize");
+        assert_eq!(
+            wire.pointer("/clientCapabilities/_meta/jetbrains"),
+            None,
+            "AIR client mode changes tool output: {wire}"
+        );
+    }
+
     /// The adapter silently falls back to untyped text unless these exact keys
     /// are advertised (#4242 for notices). Every other test builds its own
     /// update, so a drift here would kill the feature with the suite green.
     #[test]
     fn initialize_advertises_the_session_capabilities() {
-        let wire = serde_json::to_value(build_initialize_request()).expect("serialize");
+        let wire = serde_json::to_value(build_initialize_request(
+            &crate::acp::agent_profiles::CLAUDE,
+        ))
+        .expect("serialize");
         for key in ["notices", "compaction"] {
             assert_eq!(
                 wire.pointer(&format!("/clientCapabilities/session/{key}")),
                 Some(&serde_json::json!({})),
                 "session {key} capability missing from {wire}"
+            );
+        }
+    }
+
+    /// Declaring `subagents` moves every child's traffic off the root session
+    /// id, so only profiles that handle child sessions may advertise it.
+    #[test]
+    fn initialize_advertises_subagents_only_for_supporting_profiles() {
+        use crate::acp::agent_profiles::{CLAUDE, CODEX};
+        for (profile, expected) in [(&CLAUDE, Some(serde_json::json!({}))), (&CODEX, None)] {
+            let wire = serde_json::to_value(build_initialize_request(profile)).expect("serialize");
+            assert_eq!(
+                wire.pointer("/clientCapabilities/subagents").cloned(),
+                expected,
+                "{}: {wire}",
+                profile.key
             );
         }
     }

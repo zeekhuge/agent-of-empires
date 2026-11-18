@@ -1,21 +1,22 @@
 import { useState } from "react";
 import type { ProjectInfo } from "../lib/types";
-import { createProject, updateProject } from "../lib/api";
+import { createProject, projectTarget, updateProject } from "../lib/api";
 import { DirectoryBrowser } from "./DirectoryBrowser";
+import { type PluginSettingsDraft, ProjectPluginSettings } from "./ProjectPluginSettings";
 
 interface Props {
-  /** The project to edit, or null/undefined to add a new one. */
+  profile: string;
+  /** Editing preserves the registration identity and scope. */
   initial?: ProjectInfo | null;
   onClose: () => void;
-  /** Called after a successful create/update so the caller can refresh the registry. */
+  /** Refresh the registry before closing after a commit. */
   onSaved: () => void | Promise<void>;
 }
 
 const lockedFieldClass =
   "w-full px-3 py-2 text-sm bg-surface-900/60 border border-surface-700/30 rounded-md text-text-dim cursor-not-allowed mb-3";
 
-// Add / edit form for a registered project, shared by the sidebar Projects section.
-export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
+export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {
   const isEdit = initial != null;
   const [path, setPath] = useState(initial?.path ?? "");
   const [name, setName] = useState(initial?.name ?? "");
@@ -35,6 +36,7 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
   const [worktreeOverride, setWorktreeOverride] = useState<OverrideChoice>(initialWorktreeChoice);
   const [smartRenameOverride, setSmartRenameOverride] = useState<OverrideChoice>(initialSmartRenameChoice);
   const [sandboxOverride, setSandboxOverride] = useState<OverrideChoice>(initialSandboxChoice);
+  const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
 
   const close = () => {
     if (submitting) return;
@@ -48,15 +50,22 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
       const overridesChanged =
         worktreeOverride !== initialWorktreeChoice ||
         smartRenameOverride !== initialSmartRenameChoice ||
-        sandboxOverride !== initialSandboxChoice;
+        sandboxOverride !== initialSandboxChoice ||
+        Object.keys(pluginDraft).length > 0;
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
-      const result = overridesChanged
-        ? await updateProject(initial.name, initial.scope, baseBranch.trim() || null, {
-            worktree_enabled: toPatchValue(worktreeOverride),
-            smart_rename: toPatchValue(smartRenameOverride),
-            sandbox_enabled: toPatchValue(sandboxOverride),
-          })
-        : await updateProject(initial.name, initial.scope, baseBranch.trim() || null);
+      const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
+        default_base_branch: baseBranch.trim() || null,
+        ...(overridesChanged
+          ? {
+              overrides: {
+                worktree_enabled: toPatchValue(worktreeOverride),
+                smart_rename: toPatchValue(smartRenameOverride),
+                sandbox_enabled: toPatchValue(sandboxOverride),
+                ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
+              },
+            }
+          : {}),
+      });
       if (!result.ok) {
         setSubmitting(false);
         setError(result.error || "Update failed");
@@ -75,12 +84,14 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
       path: trimmedPath,
       name: name.trim() || undefined,
       scope,
+      profile,
       allow_override: allowOverride || undefined,
       default_base_branch: baseBranch.trim() || undefined,
       overrides: {
         worktree_enabled: worktreeOverride === "inherit" ? undefined : worktreeOverride === "on",
         smart_rename: smartRenameOverride === "inherit" ? undefined : smartRenameOverride === "on",
         sandbox_enabled: sandboxOverride === "inherit" ? undefined : sandboxOverride === "on",
+        plugin_settings: Object.keys(pluginDraft).length > 0 ? pluginDraft : undefined,
       },
     });
     if (!result.ok) {
@@ -212,6 +223,12 @@ export function ProjectFormModal({ initial, onClose, onSaved }: Props) {
           <option value="on">On</option>
           <option value="off">Off</option>
         </select>
+
+        <ProjectPluginSettings
+          stored={initial?.overrides?.plugin_settings}
+          draft={pluginDraft}
+          onChange={setPluginDraft}
+        />
 
         <label className="block text-[12px] text-text-dim mb-1">Scope</label>
         {isEdit ? (

@@ -1,6 +1,7 @@
 //! `AcpState`: the structured view session state, folded from `Event`s by a single writer.
 
 use crate::daemon::PromptAttachmentRef;
+use crate::session::Status;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,6 +46,9 @@ pub struct Todo {
     pub completed: bool,
 }
 
+/// Ends an `args_preview` that was cut at the ingest cap.
+pub(crate) const ARGS_CUT_MARKER: &str = "\u{2026}[truncated]";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
@@ -54,6 +58,9 @@ pub struct ToolCall {
     pub kind: String,
     /// Capped at 16 KB at ingest, control chars stripped.
     pub args_preview: String,
+    /// The `prompt` argument in full, set only when `args_preview` was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     pub started_at: DateTime<Utc>,
     /// The sub-agent `Task` call this call runs under, from `_meta.claudeCode.parentToolUseId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +132,7 @@ pub struct ThinkingSignal {
     pub started_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RateLimitInfo {
     pub status: String,
     /// When the quota window clears, if the agent reported it.
@@ -261,7 +268,13 @@ pub struct AvailableCommand {
     pub description: String,
     #[serde(default)]
     pub accepts_input: bool,
+    /// Argument hint the agent advertises, e.g. `[reconnect|enable|disable]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
 }
+
+/// The `Other` category claude-agent-acp uses for Fast mode and Ultracode.
+pub const MODEL_CONFIG_CATEGORY: &str = "model_config";
 
 /// Semantic category of an ACP `SessionConfigOption`; unknown values round-trip as `Other`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -294,11 +307,39 @@ pub struct ConfigOptionDescriptor {
     pub options: Vec<ConfigOptionChoice>,
 }
 
+impl ConfigOptionDescriptor {
+    /// A `model_config` option whose only choices are `on` and `off`.
+    pub fn is_model_config_toggle(&self) -> bool {
+        let mut values: Vec<&str> = self.options.iter().map(|o| o.value.as_str()).collect();
+        values.sort_unstable();
+        self.category == ConfigOptionCategory::Other(MODEL_CONFIG_CATEGORY.into())
+            && values == ["off", "on"]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigOptionSwitchFailure {
     pub config_id: String,
     pub value: String,
     pub reason: String,
+}
+
+/// A startup failure aoe has diagnosed; clients branch on it instead of the message.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StartupCause {
+    /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
+    ContainerMissing,
+}
+
+impl Event {
+    /// An [`Event::AgentStartupError`] with no diagnosed cause.
+    pub fn startup_error(message: impl Into<String>) -> Self {
+        Self::AgentStartupError {
+            message: message.into(),
+            cause: None,
+        }
+    }
 }
 
 /// Why aoe refused a session whose adapter failed the compatibility check
@@ -339,6 +380,22 @@ pub enum StartupErrorDetail {
         expected: String,
         received: String,
     },
+    /// The adapter's proxy sent a `_meta.aoe.proxy` hello core cannot accept.
+    InvalidProxyHello {
+        reason: String,
+    },
+}
+
+/// Why a proxied session's integration was lost mid-session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IntegrationLostReason {
+    /// A `_meta.aoe` frame broke the contract.
+    ContractViolation { detail: String },
+    /// Too many frames waited on an adapter sequence that never arrived.
+    HoldOverflow,
+    /// The proxy held more leases than any real agent does.
+    LeaseOverflow,
 }
 
 /// Lifecycle status of an async background sub-agent.
@@ -348,7 +405,13 @@ pub enum BackgroundAgentStatus {
     Running,
     /// No transcript growth for the idle window.
     Stalled,
+    /// A subagent session is blocked on the user (RFD `requires_action`).
+    RequiresAction,
+    /// The agent cannot say what the subagent is doing (RFD `unknown`).
+    Unknown,
     Completed,
+    /// Cancelled before it finished.
+    Stopped,
     /// The parent session ended before the agent finished.
     Detached,
     /// The transcript could not be read or parsed.
@@ -357,13 +420,143 @@ pub enum BackgroundAgentStatus {
 
 impl BackgroundAgentStatus {
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Detached | Self::Error)
+        matches!(
+            self,
+            Self::Completed | Self::Stopped | Self::Detached | Self::Error
+        )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTaskLaunch {
+    pub task_id: String,
+    pub tool_call_id: Option<String>,
+    pub workflow: Option<WorkflowLaunch>,
+    /// What the log already recorded for the workflow's agents, so a resumed
+    /// journal read neither repeats nor misses an event.
+    pub workflow_agents: WorkflowAgents,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowAgents {
+    pub launched: std::collections::HashSet<String>,
+    pub completed: std::collections::HashSet<String>,
+}
+
+/// A Claude `Workflow` run, from its launch result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowLaunch {
+    pub run_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Host directory holding the run's journal and agent transcripts.
+    /// Stripped before any client-facing frame, like
+    /// `BackgroundAgentLaunched::output_file`.
+    #[serde(default)]
+    pub transcript_dir: String,
+}
+
+/// A workflow run of the session, kept like `background_agents` so a client
+/// whose replay window misses its launch or finish still ties the task to its
+/// tool call and end time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRecord {
+    pub task_id: String,
+    pub tool_call_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Closed by its task's finish, or by a later start reusing the task id.
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Finished shells kept for the Background panel's Recent group.
+pub const MAX_FINISHED_BACKGROUND_SHELLS: usize = 20;
+
+/// A Bash `run_in_background` task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundShellRecord {
+    pub task_id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished: bool,
+}
+
+/// The workflow run and phase a background sub-agent belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRef {
+    pub run_id: String,
+    pub name: String,
+    pub phase: String,
+}
+
+/// Work state of a subagent session, from the ACP subagents RFD snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    Running,
+    RequiresAction,
+    /// Ready for another prompt; `SubagentRecord::stop_reason` says why.
+    Idle,
+    /// Also the state before the agent has reported one.
+    #[default]
+    Unknown,
+}
+
+impl SubagentState {
+    /// Still working: it holds its parent busy until it idles.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::RequiresAction)
+    }
+}
+
+/// One subagent session announced by its parent. The event carries the whole
+/// merged snapshot, so replay is last-write-wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub session_id: String,
+    pub parent_session_id: String,
+    /// The card for the delegation message that launched it (its message id).
+    /// Unset renders the child in a flat roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: SubagentState,
+    /// Open string: the RFD reserves values for future stop reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// The error message an `error` stop carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Whether `session/cancel` may target this child.
+    #[serde(default)]
+    pub cancel_capable: bool,
+    /// Read-only: the child's own model selector, never set by aoe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Launched in the background: its card stays open until it goes idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// One tool call a background sub-agent made, parsed from its transcript.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundAgentTool {
+    /// The transcript's `tool_use` id, a stable key while the list grows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     /// Short label from the tool input (command, file path, pattern).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +564,12 @@ pub struct BackgroundAgentTool {
     /// `None` while running, then whether it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
+    /// Transcript timestamp of the call; `None` when the line carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Transcript timestamp of the matching result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 /// One async background sub-agent, built up from `BackgroundAgent*` events.
@@ -382,6 +581,8 @@ pub struct BackgroundAgentRecord {
     pub description: String,
     pub prompt: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRef>,
     pub status: BackgroundAgentStatus,
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +602,17 @@ pub struct BackgroundAgentRecord {
     /// Non-fatal note, e.g. an unrecognized transcript format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+/// What the main turn is doing for the sidebar. Kept apart from `turn_active`,
+/// which dispatch reads and which must not follow display-only signals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarPhase {
+    #[default]
+    Idle,
+    Active,
+    Waiting,
+    Error,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -437,6 +649,8 @@ pub struct AcpState {
     pub last_agent_switch: Option<AgentSwitchInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<StartupErrorDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_lost: Option<IntegrationLostReason>,
     /// Full snapshot of the adapter's per-session selectors.
     #[serde(default)]
     pub config_options: Vec<ConfigOptionDescriptor>,
@@ -448,6 +662,16 @@ pub struct AcpState {
     pub session_notices: Vec<SessionNotice>,
     #[serde(default)]
     pub background_agents: Vec<BackgroundAgentRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentRecord>,
+    /// Ids of running background tasks that are not sub-agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<String>,
+    /// Background shells, running and recently finished, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_shells: Vec<BackgroundShellRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_runs: Vec<WorkflowRunRecord>,
 
     /// Whether the main turn is in flight. Dispatch (`acp::dispatch::decide`)
     /// and the queue drain gate on this directly, so it tracks only the main
@@ -455,6 +679,9 @@ pub struct AcpState {
     /// `has_active_background_agent()`.
     #[serde(default)]
     pub turn_active: bool,
+    /// Sidebar projection input; rebuilt from the log, so never serialized.
+    #[serde(skip)]
+    pub sidebar_phase: SidebarPhase,
     /// A mid-turn prompt is injected into the running turn rather than queued.
     #[serde(default)]
     pub steering: bool,
@@ -546,6 +773,9 @@ pub enum Event {
         title: Option<String>,
         #[serde(default)]
         args_preview: Option<String>,
+        /// The `prompt` argument in full when `args_preview` was cut.
+        #[serde(default)]
+        prompt: Option<String>,
         #[serde(default)]
         started_at: Option<DateTime<Utc>>,
         /// Replaces the call's diffs when present (Codex sends them on updates).
@@ -646,6 +876,8 @@ pub enum Event {
         /// before any client-facing frame (`protocol::strip_transcript_path`).
         #[serde(default)]
         output_file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow: Option<WorkflowRef>,
         started_at: DateTime<Utc>,
     },
     /// Throttled snapshot of a running background sub-agent.
@@ -673,12 +905,47 @@ pub enum Event {
         warning: Option<String>,
         ended_at: DateTime<Utc>,
     },
+    /// A subagent session was announced or its snapshot changed.
+    SubagentUpdated {
+        subagent: SubagentRecord,
+        at: DateTime<Utc>,
+    },
+    /// A background task that is not a sub-agent (Bash `run_in_background`, or
+    /// a `Workflow` run) started, from the tool result's `toolResponse`. Its
+    /// end is read from the session transcript (`acp::task_transcript`).
+    BackgroundTaskStarted {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// The Bash command, or the workflow's name.
+        description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow: Option<WorkflowLaunch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+    },
+    /// A background task reached a terminal state.
+    BackgroundTaskFinished {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<DateTime<Utc>>,
+    },
     /// The adapter runtime failed a prompt before emitting any transcript.
     PromptRuntimeError {
         message: String,
     },
     AgentMessageChunk {
         text: String,
+        /// The ACP message this chunk belongs to; a change starts a new message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// Summarized model thinking. Never fed back as context.
+    AgentThoughtChunk {
+        text: String,
+        /// The ACP message this chunk belongs to; a change starts a new thought.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     /// aoe sent `session/cancel` and armed the escalation watchdog.
     CancelRequested {
@@ -690,10 +957,18 @@ pub enum Event {
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
         message: String,
+        /// Set when aoe knows why, so clients never match `message` text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<StartupCause>,
     },
     /// `initialize` completed but the adapter failed the compatibility policy.
     IncompatibleAgent {
         detail: StartupErrorDetail,
+    },
+    /// A proxied agent broke the `_meta.aoe` contract mid-session; core stops
+    /// interpreting its frames.
+    IntegrationLost {
+        reason: IntegrationLostReason,
     },
     UserPromptSent {
         text: String,
@@ -702,6 +977,10 @@ pub enum Event {
         /// Client-minted id so a web client reconciles its optimistic row.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_id: Option<String>,
+        /// Ids of the other queued rows folded into this turn (queue drain or
+        /// send-now), so a web client settles each of their optimistic rows.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        merged_prompt_ids: Vec<String>,
         /// True when the daemon queued this turn itself (a rate-limit resume
         /// continuation) rather than the user typing it just now. The
         /// transcript model skips rendering a row for it: the user already
@@ -799,20 +1078,55 @@ impl AcpState {
         }
     }
 
-    /// Whether any background sub-agent is still in flight. Keyed on
-    /// `ended_at`, not `status`: a terminal `BackgroundAgentCompleted` can
-    /// carry `status: Stalled` (the tailer's abort timeout gives up without a
-    /// clean `end_turn`), and that record is done like any other (#4001).
+    /// Whether any background sub-agent, subagent session or task is still in
+    /// flight. Agents are keyed on `ended_at`, not `status`: a terminal
+    /// `BackgroundAgentCompleted` can carry `status: Stalled` (the tailer's
+    /// abort timeout gives up without a clean `end_turn`), and that record is
+    /// done like any other (#4001).
     pub fn has_active_background_agent(&self) -> bool {
-        self.background_agents.iter().any(|a| a.ended_at.is_none())
+        !self.background_tasks.is_empty()
+            || self.background_agents.iter().any(|a| a.ended_at.is_none())
+            || self.subagents.iter().any(|s| s.state.is_active())
     }
 
-    /// Apply a single event; returns the new `last_seq`.
-    pub fn apply_event(&mut self, event: Event) -> Result<u64, StateError> {
+    /// Task ids can be reused, so only the run still open on `task_id` closes.
+    fn close_workflow_run(&mut self, task_id: &str, ended_at: Option<DateTime<Utc>>) {
+        if let Some(run) = self
+            .workflow_runs
+            .iter_mut()
+            .find(|run| run.task_id == task_id && !run.finished)
+        {
+            run.finished = true;
+            run.ended_at = ended_at;
+        }
+    }
+
+    /// The sidebar status this state implies. A live background agent keeps
+    /// the row `Running` between main turns.
+    pub fn sidebar_status(&self) -> Status {
+        match self.sidebar_phase {
+            SidebarPhase::Error => Status::Error,
+            SidebarPhase::Waiting => Status::Waiting,
+            // Subagent and late parent events re-arm `Active` while a question is open.
+            SidebarPhase::Active if self.has_pending_request() => Status::Waiting,
+            SidebarPhase::Active => Status::Running,
+            SidebarPhase::Idle if self.has_active_background_agent() => Status::Running,
+            SidebarPhase::Idle => Status::Idle,
+        }
+    }
+
+    fn has_pending_request(&self) -> bool {
+        !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
+    }
+
+    pub fn apply_event(&mut self, seq: u64, event: Event) -> Result<u64, StateError> {
         match event {
             Event::PlanUpdated { plan } => self.current_plan = Some(plan),
             Event::TodoListUpdated { todos } => self.todos = todos,
-            Event::ToolCallStarted { tool_call } => self.start_tool_call(tool_call),
+            Event::ToolCallStarted { tool_call } => {
+                self.sidebar_phase = SidebarPhase::Active;
+                self.start_tool_call(tool_call)
+            }
             Event::ToolCallCompleted { tool_call_id, .. } => {
                 if self
                     .in_flight_tool
@@ -830,6 +1144,7 @@ impl AcpState {
                 tool_call_id,
                 title,
                 args_preview,
+                prompt,
                 started_at,
                 diffs,
             } => {
@@ -842,6 +1157,11 @@ impl AcpState {
                         tool.name = title;
                     }
                     if let Some(args_preview) = args_preview {
+                        // An uncut preview means the prompt is no longer oversized; a cut
+                        // one with no prompt is a deduplicated repeat of the stored prompt.
+                        if prompt.is_some() || !args_preview.ends_with(ARGS_CUT_MARKER) {
+                            tool.prompt = prompt;
+                        }
                         tool.args_preview = args_preview;
                     }
                     if let Some(started_at) = started_at {
@@ -852,7 +1172,10 @@ impl AcpState {
                     }
                 }
             }
-            Event::ApprovalRequested { approval } => self.pending_approvals.push(approval),
+            Event::ApprovalRequested { approval } => {
+                self.sidebar_phase = SidebarPhase::Waiting;
+                self.pending_approvals.push(approval)
+            }
             Event::ApprovalResolved { nonce, .. } => {
                 let pos = self
                     .pending_approvals
@@ -862,6 +1185,7 @@ impl AcpState {
                 if self.pending_approvals.remove(pos).resolved.is_some() {
                     return Err(StateError::ApprovalAlreadyResolved(nonce));
                 }
+                self.sidebar_phase = SidebarPhase::Active;
             }
             Event::ElicitationRequested { elicitation } => {
                 // The asking tool call is now waiting on the user, not running.
@@ -871,10 +1195,12 @@ impl AcpState {
                 {
                     self.in_flight_tool = None;
                 }
+                self.sidebar_phase = SidebarPhase::Waiting;
                 self.pending_elicitations.push(elicitation)
             }
             Event::ElicitationResolved { nonce, .. } => {
                 self.pending_elicitations.retain(|e| e.nonce != nonce);
+                self.sidebar_phase = SidebarPhase::Active;
             }
             Event::DiffEmitted { diff } => {
                 self.recent_diffs.push(diff);
@@ -884,11 +1210,12 @@ impl AcpState {
                     .saturating_sub(Self::MAX_RECENT_DIFFS);
                 self.recent_diffs.drain(..excess);
             }
-            Event::ThinkingStarted => {
+            Event::ThinkingStarted | Event::AgentThoughtChunk { .. } => {
                 self.thinking = Some(ThinkingSignal {
                     started_at: Utc::now(),
                 });
                 self.turn_active = true;
+                self.sidebar_phase = SidebarPhase::Active;
             }
             Event::ThinkingEnded => self.thinking = None,
             Event::RateLimit { info } => self.rate_limit = Some(info),
@@ -899,7 +1226,7 @@ impl AcpState {
                 key,
             } => {
                 let notice = SessionNotice {
-                    id: notice_id(key.as_deref(), self.last_seq.saturating_add(1)),
+                    id: notice_id(key.as_deref(), seq),
                     severity,
                     title,
                     description,
@@ -952,19 +1279,36 @@ impl AcpState {
                     reason,
                 });
             }
-            Event::PromptRuntimeError { .. } | Event::AgentStartupError { .. } => {
+            Event::PromptRuntimeError { .. } => {
                 self.turn_active = false;
                 self.cancelling = false;
             }
+            Event::AgentStartupError { .. } => {
+                self.turn_active = false;
+                self.cancelling = false;
+                self.sidebar_phase = SidebarPhase::Error;
+            }
             Event::CancelRequested { .. } => self.cancelling = true,
             Event::Stopped { reason } => self.end_turn(&reason),
-            Event::IncompatibleAgent { detail } => self.startup_error = Some(detail),
+            Event::IncompatibleAgent { detail } => {
+                self.startup_error = Some(detail);
+                self.sidebar_phase = SidebarPhase::Error;
+            }
+            Event::IntegrationLost { reason } => {
+                self.integration_lost = Some(reason);
+                self.turn_active = false;
+                self.cancelling = false;
+                self.sidebar_phase = SidebarPhase::Error;
+            }
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => self.open_turn(),
             Event::PromptCapabilities { steering, .. } => self.steering = steering,
             Event::AcpSessionAssigned { .. } => {
                 self.startup_error = None;
+                self.integration_lost = None;
                 self.rate_limit = None;
+                self.heal_sidebar_phase();
             }
+            Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => self.usage = None,
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
@@ -993,23 +1337,34 @@ impl AcpState {
                 prompt,
                 model,
                 output_file: _,
+                workflow,
                 started_at,
-            } => self.launch_background_agent(BackgroundAgentRecord {
-                agent_id,
-                tool_call_id,
-                description,
-                prompt,
-                model,
-                status: BackgroundAgentStatus::Running,
-                started_at,
-                ended_at: None,
-                tool_count: 0,
-                tools: Vec::new(),
-                last_tool: None,
-                last_text: None,
-                result: None,
-                warning: None,
-            }),
+            } => {
+                let mut record = BackgroundAgentRecord {
+                    agent_id,
+                    tool_call_id,
+                    description,
+                    prompt,
+                    model,
+                    workflow,
+                    status: BackgroundAgentStatus::Running,
+                    started_at,
+                    ended_at: None,
+                    tool_count: 0,
+                    tools: Vec::new(),
+                    last_tool: None,
+                    last_text: None,
+                    result: None,
+                    warning: None,
+                };
+                // A child's snapshot may predate the launch event.
+                if let Some(child) = self.subagents.iter().find(|s| {
+                    s.parent_tool_call_id.as_deref() == Some(record.tool_call_id.as_str())
+                }) {
+                    record.reconcile(child, started_at);
+                }
+                self.launch_background_agent(record);
+            }
             Event::BackgroundAgentProgress {
                 agent_id,
                 status,
@@ -1053,19 +1408,70 @@ impl AcpState {
                     }
                 }
             }
+            Event::SubagentUpdated { subagent, at } => self.apply_subagent(subagent, at),
+            Event::BackgroundTaskStarted {
+                task_id,
+                tool_call_id,
+                description,
+                workflow,
+                started_at,
+            } => {
+                // A reused task id replaces whatever run held it.
+                self.close_workflow_run(&task_id, None);
+                self.background_shells.retain(|s| s.task_id != task_id);
+                if workflow.is_none() {
+                    self.background_shells.push(BackgroundShellRecord {
+                        task_id: task_id.clone(),
+                        command: description,
+                        started_at,
+                        ended_at: None,
+                        finished: false,
+                    });
+                }
+                if let (Some(workflow), Some(tool_call_id)) = (workflow, tool_call_id) {
+                    self.workflow_runs.push(WorkflowRunRecord {
+                        task_id: task_id.clone(),
+                        tool_call_id,
+                        name: workflow.name,
+                        summary: workflow.summary,
+                        finished: false,
+                        ended_at: None,
+                    });
+                }
+                if !self.background_tasks.contains(&task_id) {
+                    self.background_tasks.push(task_id);
+                }
+            }
+            Event::BackgroundTaskFinished { task_id, ended_at } => {
+                self.close_workflow_run(&task_id, ended_at);
+                self.background_tasks.retain(|id| *id != task_id);
+                if let Some(shell) = self
+                    .background_shells
+                    .iter_mut()
+                    .find(|s| s.task_id == task_id)
+                {
+                    shell.finished = true;
+                    shell.ended_at = ended_at;
+                }
+                let finished = self.background_shells.iter().filter(|s| s.finished).count();
+                for _ in MAX_FINISHED_BACKGROUND_SHELLS..finished {
+                    if let Some(i) = self.background_shells.iter().position(|s| s.finished) {
+                        self.background_shells.remove(i);
+                    }
+                }
+            }
             // Titles live on `Instance`; wakeups and monitors are read from the log.
+            Event::AgentMessageChunk { .. } => self.sidebar_phase = SidebarPhase::Active,
             Event::SessionTitleSuggested { .. }
             | Event::ToolCallContent { .. }
-            | Event::RateLimitAutoResumed { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
-            | Event::AgentMessageChunk { .. }
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. }
             | Event::WakeupScheduled { .. }
             | Event::MonitorArmed { .. } => {}
         }
-        self.last_seq = self.last_seq.saturating_add(1);
+        self.last_seq = seq;
         self.updated_at = Utc::now();
         Ok(self.last_seq)
     }
@@ -1093,6 +1499,7 @@ impl AcpState {
     fn open_turn(&mut self) {
         let steered = self.turn_active && self.steering;
         self.turn_active = true;
+        self.sidebar_phase = SidebarPhase::Active;
         if !steered {
             self.cancelling = false;
         }
@@ -1102,9 +1509,20 @@ impl AcpState {
         self.session_notices.clear();
     }
 
+    /// A fresh worker attached: a startup error no longer holds the row.
+    fn heal_sidebar_phase(&mut self) {
+        if self.sidebar_phase == SidebarPhase::Error {
+            self.sidebar_phase = SidebarPhase::Idle;
+        }
+    }
+
     /// The turn is over however it ended, so every in-turn phase clears.
     fn end_turn(&mut self, reason: &str) {
         self.turn_active = false;
+        // A lost integration is an error until a new connection restores it.
+        if self.integration_lost.is_none() {
+            self.sidebar_phase = SidebarPhase::Idle;
+        }
         self.cancelling = false;
         self.compacting = false;
         self.compaction_tool_id = None;
@@ -1133,6 +1551,7 @@ impl AcpState {
         self.mode = SessionMode::Default;
         self.config_options = Vec::new();
         self.config_option_switch_failed = None;
+        self.subagents = Vec::new();
         self.last_agent_switch = Some(AgentSwitchInfo {
             from,
             to,
@@ -1149,10 +1568,51 @@ impl AcpState {
         }
     }
 
+    /// The RFD snapshot is authoritative for the async agent that child
+    /// belongs to, so it replaces the transcript tailer's heuristics and,
+    /// unlike them, may reopen an idle agent that was messaged again.
+    fn apply_subagent(&mut self, subagent: SubagentRecord, at: DateTime<Utc>) {
+        if let Some(tool_call_id) = subagent.parent_tool_call_id.as_deref() {
+            if let Some(agent) = self
+                .background_agents
+                .iter_mut()
+                .find(|a| a.tool_call_id == tool_call_id)
+            {
+                agent.reconcile(&subagent, at);
+            }
+        }
+        match self
+            .subagents
+            .iter_mut()
+            .find(|s| s.session_id == subagent.session_id)
+        {
+            Some(existing) => *existing = subagent,
+            None => self.subagents.push(subagent),
+        }
+    }
+
     fn background_agent(&mut self, agent_id: &str) -> Option<&mut BackgroundAgentRecord> {
         self.background_agents
             .iter_mut()
             .find(|a| a.agent_id == agent_id)
+    }
+}
+
+impl BackgroundAgentRecord {
+    /// Folds a child's RFD snapshot in; `at` stamps a newly ended agent.
+    fn reconcile(&mut self, child: &SubagentRecord, at: DateTime<Utc>) {
+        let (status, ended) = match child.state {
+            SubagentState::Running => (BackgroundAgentStatus::Running, false),
+            SubagentState::RequiresAction => (BackgroundAgentStatus::RequiresAction, false),
+            SubagentState::Unknown => (BackgroundAgentStatus::Unknown, false),
+            SubagentState::Idle => match child.stop_reason.as_deref() {
+                Some("error") => (BackgroundAgentStatus::Error, true),
+                Some("cancelled") => (BackgroundAgentStatus::Stopped, true),
+                _ => (BackgroundAgentStatus::Completed, true),
+            },
+        };
+        self.status = status;
+        self.ended_at = ended.then(|| self.ended_at.unwrap_or(at));
     }
 }
 
@@ -1169,6 +1629,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn prompt(text: &str) -> Event {
         Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: text.into(),
             attachments: Vec::new(),
@@ -1178,7 +1639,10 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn chunk(text: &str) -> Event {
-        Event::AgentMessageChunk { text: text.into() }
+        Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: None,
+        }
     }
 
     pub(crate) fn stopped(reason: &str) -> Event {
@@ -1204,9 +1668,253 @@ mod tests {
     fn applied(events: impl IntoIterator<Item = Event>) -> AcpState {
         let mut s = fresh_state();
         for event in events {
-            s.apply_event(event).unwrap();
+            s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    /// The sidebar projection over event sequences, including the ones the old
+    /// per-event table got right only by reading outside activity flags.
+    #[test]
+    fn sidebar_status_projects_the_folded_events() {
+        use super::test_support::chunk;
+        use crate::acp::permissions::build_approval;
+        let tool = || ToolCall {
+            prompt: None,
+            id: "t".into(),
+            name: "shell".into(),
+            kind: "execute".into(),
+            args_preview: "{}".into(),
+            started_at: Utc::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        let approval = build_approval(tool(), Vec::new());
+        let nonce = approval.nonce.clone();
+        let elicitation = Elicitation {
+            nonce: Nonce("e-1".into()),
+            message: "Pick".into(),
+            title: None,
+            description: None,
+            tool_call_id: None,
+            questions: Vec::new(),
+            requested_at: Utc::now(),
+            resolved: None,
+        };
+        let launched = || Event::BackgroundAgentLaunched {
+            agent_id: "bg-1".into(),
+            tool_call_id: "tc-1".into(),
+            description: "map backend".into(),
+            prompt: "do it".into(),
+            model: "claude-opus-4-8".into(),
+            output_file: "/tmp/bg-1.output".into(),
+            started_at: Utc::now(),
+            workflow: None,
+        };
+        let completed = |status| Event::BackgroundAgentCompleted {
+            agent_id: "bg-1".into(),
+            status,
+            tools: Vec::new(),
+            result: None,
+            warning: None,
+            ended_at: Utc::now(),
+        };
+        let startup_error = || Event::startup_error("boom");
+        let assigned = || Event::AcpSessionAssigned {
+            acp_session_id: "a-1".into(),
+        };
+        let cases: Vec<(&str, Vec<Event>, Status)> = vec![
+            ("nothing yet", vec![], Status::Idle),
+            ("open turn", vec![prompt("go")], Status::Running),
+            (
+                "turn ended",
+                vec![prompt("go"), stopped("end_turn")],
+                Status::Idle,
+            ),
+            // A turn resumed agent-side (fired wakeup, background output) streams
+            // these without a UserPromptSent.
+            ("chunk without a prompt", vec![chunk("x")], Status::Running),
+            (
+                "thinking without a prompt",
+                vec![Event::ThinkingStarted],
+                Status::Running,
+            ),
+            (
+                "tool call without a prompt",
+                vec![Event::ToolCallStarted { tool_call: tool() }],
+                Status::Running,
+            ),
+            (
+                "pending approval",
+                vec![
+                    prompt("go"),
+                    Event::ApprovalRequested {
+                        approval: approval.clone(),
+                    },
+                ],
+                Status::Waiting,
+            ),
+            (
+                "approval answered",
+                vec![
+                    prompt("go"),
+                    Event::ApprovalRequested { approval },
+                    Event::ApprovalResolved {
+                        nonce,
+                        decision: ApprovalDecision::Allow,
+                    },
+                ],
+                Status::Running,
+            ),
+            (
+                "pending elicitation",
+                vec![
+                    prompt("go"),
+                    Event::ElicitationRequested {
+                        elicitation: elicitation.clone(),
+                    },
+                ],
+                Status::Waiting,
+            ),
+            (
+                "question open while a subagent runs tools",
+                vec![
+                    prompt("go"),
+                    Event::ElicitationRequested {
+                        elicitation: elicitation.clone(),
+                    },
+                    Event::ToolCallStarted {
+                        tool_call: ToolCall {
+                            parent_tool_call_id: Some("task-1".into()),
+                            ..tool()
+                        },
+                    },
+                    chunk("x"),
+                ],
+                Status::Waiting,
+            ),
+            (
+                "one of two questions answered",
+                vec![
+                    prompt("go"),
+                    Event::ElicitationRequested {
+                        elicitation: elicitation.clone(),
+                    },
+                    Event::ElicitationRequested {
+                        elicitation: Elicitation {
+                            nonce: Nonce("e-2".into()),
+                            ..elicitation.clone()
+                        },
+                    },
+                    Event::ElicitationResolved {
+                        nonce: Nonce("e-1".into()),
+                        outcome: ElicitationOutcome::Cancelled,
+                        answers: Vec::new(),
+                    },
+                ],
+                Status::Waiting,
+            ),
+            (
+                "elicitation answered",
+                vec![
+                    prompt("go"),
+                    Event::ElicitationRequested { elicitation },
+                    Event::ElicitationResolved {
+                        nonce: Nonce("e-1".into()),
+                        outcome: ElicitationOutcome::Cancelled,
+                        answers: Vec::new(),
+                    },
+                ],
+                Status::Running,
+            ),
+            // The stop ends the turn even though the request was never answered.
+            (
+                "stopped while blocked",
+                vec![
+                    prompt("go"),
+                    Event::ApprovalRequested {
+                        approval: build_approval(tool(), Vec::new()),
+                    },
+                    stopped("cancelled"),
+                ],
+                Status::Idle,
+            ),
+            (
+                "background agent outlives the turn",
+                vec![prompt("go"), launched(), stopped("end_turn")],
+                Status::Running,
+            ),
+            // #4001: a detach closes the record like any terminal status.
+            (
+                "detached agent then stopped",
+                vec![
+                    prompt("go"),
+                    launched(),
+                    completed(BackgroundAgentStatus::Detached),
+                    stopped("user_stopped"),
+                ],
+                Status::Idle,
+            ),
+            (
+                "agent completes mid-turn",
+                vec![
+                    prompt("go"),
+                    launched(),
+                    completed(BackgroundAgentStatus::Completed),
+                ],
+                Status::Running,
+            ),
+            (
+                "background task outlives the turn",
+                vec![
+                    prompt("go"),
+                    Event::BackgroundTaskStarted {
+                        task_id: "task-1".into(),
+                        tool_call_id: None,
+                        description: "sleep".into(),
+                        workflow: None,
+                        started_at: None,
+                    },
+                    stopped("end_turn"),
+                ],
+                Status::Running,
+            ),
+            (
+                "startup error",
+                vec![prompt("go"), startup_error()],
+                Status::Error,
+            ),
+            (
+                "startup error then a new prompt",
+                vec![startup_error(), prompt("retry")],
+                Status::Running,
+            ),
+            (
+                "worker reattached",
+                vec![startup_error(), assigned()],
+                Status::Idle,
+            ),
+            (
+                "assignment mid-turn",
+                vec![prompt("go"), assigned()],
+                Status::Running,
+            ),
+            (
+                "incompatible agent",
+                vec![Event::IncompatibleAgent {
+                    detail: StartupErrorDetail::MissingAgentInfo {
+                        expected_package: "pkg".into(),
+                        install_command: "install".into(),
+                        auto_install: false,
+                    },
+                }],
+                Status::Error,
+            ),
+        ];
+        for (name, events, want) in cases {
+            assert_eq!(applied(events).sidebar_status(), want, "{name}");
+        }
     }
 
     fn notice(title: &str) -> Event {
@@ -1359,6 +2067,7 @@ mod tests {
 
     fn tool_call(id: &str) -> ToolCall {
         ToolCall {
+            prompt: None,
             id: id.into(),
             name: "Read".into(),
             kind: "read".into(),
@@ -1381,6 +2090,7 @@ mod tests {
 
     fn tool_update(title: Option<&str>, diffs: Option<Vec<DiffPreview>>) -> Event {
         Event::ToolCallUpdated {
+            prompt: None,
             tool_call_id: "tc-1".into(),
             title: title.map(Into::into),
             args_preview: None,
@@ -1422,6 +2132,31 @@ mod tests {
             }
         ));
 
+        let legacy: Event =
+            serde_json::from_value(serde_json::json!({ "AgentStartupError": { "message": "x" } }))
+                .unwrap();
+        assert!(matches!(
+            legacy,
+            Event::AgentStartupError { cause: None, .. }
+        ));
+        for (event, wire) in [
+            (
+                Event::startup_error("x"),
+                serde_json::json!({ "AgentStartupError": { "message": "x" } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::ContainerMissing),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x", "cause": { "kind": "container_missing" }
+                } }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        }
+
         for (json, want) in [
             ("\"model\"", ConfigOptionCategory::Model),
             ("\"thought_level\"", ConfigOptionCategory::ThoughtLevel),
@@ -1443,16 +2178,17 @@ mod tests {
     fn turn_flags_and_rate_limit_park_follow_their_edges() {
         let mut s = fresh_state();
         assert!(!s.turn_active);
-        s.apply_event(prompt("hi")).unwrap();
-        s.apply_event(Event::ThinkingStarted).unwrap();
+        s.apply_event(s.last_seq.saturating_add(1), prompt("hi"))
+            .unwrap();
+        s.apply_event(s.last_seq.saturating_add(1), Event::ThinkingStarted)
+            .unwrap();
         assert!(s.turn_active && s.thinking.is_some());
-        s.apply_event(stopped("end_turn")).unwrap();
+        s.apply_event(s.last_seq.saturating_add(1), stopped("end_turn"))
+            .unwrap();
         assert!(!s.turn_active && s.thinking.is_none());
 
         for terminal in [
-            Event::AgentStartupError {
-                message: "boom".into(),
-            },
+            Event::startup_error("boom"),
             Event::PromptRuntimeError {
                 message: "boom".into(),
             },
@@ -1516,6 +2252,7 @@ mod tests {
             "another tool's completion leaves it set"
         );
         let retitle = Event::ToolCallUpdated {
+            prompt: None,
             tool_call_id: "tc-compact".into(),
             title: Some("Compacting context".into()),
             args_preview: None,
@@ -1542,10 +2279,13 @@ mod tests {
         let mut s = fresh_state();
         let before = s.updated_at;
         let seq = s
-            .apply_event(Event::ModeSwitchFailed {
-                mode_id: "bypassPermissions".into(),
-                reason: "Mode bypassPermissions is not available.".into(),
-            })
+            .apply_event(
+                s.last_seq.saturating_add(1),
+                Event::ModeSwitchFailed {
+                    mode_id: "bypassPermissions".into(),
+                    reason: "Mode bypassPermissions is not available.".into(),
+                },
+            )
             .unwrap();
         assert_eq!(seq, 1);
         assert_eq!(
@@ -1554,10 +2294,13 @@ mod tests {
             "a failed switch changes nothing"
         );
         assert!(s.updated_at >= before);
-        let result = s.apply_event(Event::ApprovalResolved {
-            nonce: Nonce::new(),
-            decision: ApprovalDecision::Allow,
-        });
+        let result = s.apply_event(
+            s.last_seq.saturating_add(1),
+            Event::ApprovalResolved {
+                nonce: Nonce::new(),
+                decision: ApprovalDecision::Allow,
+            },
+        );
         assert!(matches!(result, Err(StateError::UnknownApprovalNonce(_))));
 
         // A rate-limit park ends on a live prompt, session, or organic stop.
@@ -1635,10 +2378,52 @@ mod tests {
         assert_eq!(tool.name, "Edit src/foo.rs");
         assert_eq!(tool.diffs.len(), 1, "a text-only update keeps the diffs");
 
+        let mut restated = s.clone();
+        restated.in_flight_tool.as_mut().unwrap().prompt = Some("full prompt".into());
+        restated
+            .apply_event(
+                restated.last_seq.saturating_add(1),
+                Event::ToolCallUpdated {
+                    prompt: None,
+                    tool_call_id: "tc-1".into(),
+                    title: None,
+                    args_preview: Some("{\"prompt\":\"cut\u{2026}[truncated]".into()),
+                    started_at: None,
+                    diffs: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            restated.in_flight_tool.as_ref().unwrap().prompt.as_deref(),
+            Some("full prompt"),
+            "a cut preview without its own prompt keeps the stored one"
+        );
+        restated
+            .apply_event(
+                restated.last_seq.saturating_add(1),
+                Event::ToolCallUpdated {
+                    prompt: None,
+                    tool_call_id: "tc-1".into(),
+                    title: None,
+                    args_preview: Some("{\"prompt\":\"B\"}".into()),
+                    started_at: None,
+                    diffs: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            restated.in_flight_tool.unwrap().prompt,
+            None,
+            "an uncut preview means the prompt was replaced by a short one"
+        );
+
         let mut richer = tool_call("tc-1");
         richer.name = "Write src/foo.rs".into();
-        s.apply_event(Event::ToolCallStarted { tool_call: richer })
-            .unwrap();
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            Event::ToolCallStarted { tool_call: richer },
+        )
+        .unwrap();
         let tool = s.in_flight_tool.as_ref().unwrap();
         assert_eq!(tool.name, "Write src/foo.rs", "richer fields still apply");
         assert_eq!(
@@ -1695,13 +2480,17 @@ mod tests {
                 model: "claude-opus-4-8".into(),
                 output_file: "/tmp/a1.output".into(),
                 started_at: Utc::now(),
+                workflow: None,
             },
             progress(
                 3,
                 vec![BackgroundAgentTool {
+                    id: None,
                     name: "Read".into(),
                     title: Some("x.rs".into()),
                     ok: Some(true),
+                    started_at: None,
+                    ended_at: None,
                 }],
             ),
         ]);
@@ -1714,16 +2503,20 @@ mod tests {
         assert_eq!(agent.tools[0].name, "Read");
         assert_eq!(agent.last_tool.as_deref(), Some("Read"));
 
-        s.apply_event(Event::BackgroundAgentCompleted {
-            agent_id: "a1".into(),
-            status: BackgroundAgentStatus::Completed,
-            tools: vec![],
-            result: Some("done".into()),
-            warning: None,
-            ended_at: Utc::now(),
-        })
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            Event::BackgroundAgentCompleted {
+                agent_id: "a1".into(),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: Some("done".into()),
+                warning: None,
+                ended_at: Utc::now(),
+            },
+        )
         .unwrap();
-        s.apply_event(progress(9, vec![])).unwrap();
+        s.apply_event(s.last_seq.saturating_add(1), progress(9, vec![]))
+            .unwrap();
         let agent = &s.background_agents[0];
         assert_eq!(
             agent.status,
@@ -1762,6 +2555,141 @@ mod tests {
             model: "claude-opus-4-8".into(),
             output_file: "/tmp/a1.output".into(),
             started_at: Utc::now(),
+            workflow: None,
+        }
+    }
+
+    fn subagent(state: SubagentState, stop_reason: Option<&str>) -> Event {
+        Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: "child".into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: Some("tc1".into()),
+                title: Some("map backend".into()),
+                description: None,
+                state,
+                stop_reason: stop_reason.map(str::to_owned),
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: false,
+            },
+            at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn launch_reconciles_a_child_snapshot_that_arrived_first() {
+        let cases = [
+            (
+                SubagentState::Idle,
+                Some("end_turn"),
+                BackgroundAgentStatus::Completed,
+                true,
+            ),
+            (
+                SubagentState::Idle,
+                Some("error"),
+                BackgroundAgentStatus::Error,
+                true,
+            ),
+            (
+                SubagentState::Idle,
+                Some("cancelled"),
+                BackgroundAgentStatus::Stopped,
+                true,
+            ),
+            (
+                SubagentState::RequiresAction,
+                None,
+                BackgroundAgentStatus::RequiresAction,
+                false,
+            ),
+        ];
+        for (state, stop, expected, ended) in cases {
+            let s = applied([subagent(state, stop), launched()]);
+            let agent = &s.background_agents[0];
+            assert_eq!(agent.status, expected);
+            assert_eq!(agent.ended_at.is_some(), ended);
+        }
+    }
+
+    /// The RFD snapshot replaces the tailer's heuristics, and an idle child that
+    /// is messaged again runs again, which no tailer status could express.
+    #[test]
+    fn subagent_state_drives_the_async_agent_it_belongs_to() {
+        let mut s = applied([launched()]);
+        let steps = [
+            (
+                SubagentState::Running,
+                None,
+                BackgroundAgentStatus::Running,
+                true,
+            ),
+            (
+                SubagentState::RequiresAction,
+                None,
+                BackgroundAgentStatus::RequiresAction,
+                true,
+            ),
+            (
+                SubagentState::Unknown,
+                None,
+                BackgroundAgentStatus::Unknown,
+                true,
+            ),
+            (
+                SubagentState::Idle,
+                Some("end_turn"),
+                BackgroundAgentStatus::Completed,
+                false,
+            ),
+            (
+                SubagentState::Running,
+                None,
+                BackgroundAgentStatus::Running,
+                true,
+            ),
+            (
+                SubagentState::Idle,
+                Some("error"),
+                BackgroundAgentStatus::Error,
+                false,
+            ),
+        ];
+        for (state, reason, status, active) in steps {
+            s.apply_event(s.last_seq + 1, subagent(state, reason))
+                .unwrap();
+            assert_eq!(s.background_agents[0].status, status, "{state:?}");
+            assert_eq!(s.has_active_background_agent(), active, "{state:?}");
+        }
+        assert_eq!(s.subagents.len(), 1, "snapshots upsert by session id");
+        assert_eq!(s.subagents[0].stop_reason.as_deref(), Some("error"));
+    }
+
+    /// A child with no `BackgroundAgentLaunched` record keeps the row busy past
+    /// the root's terminal without reopening the main turn.
+    #[test]
+    fn a_working_child_holds_the_sidebar_past_the_root_terminal() {
+        for (state, reason, busy) in [
+            (SubagentState::Running, None, true),
+            (SubagentState::RequiresAction, None, true),
+            (SubagentState::Unknown, None, false),
+            (SubagentState::Idle, Some("end_turn"), false),
+        ] {
+            let mut s = applied([
+                prompt("go"),
+                subagent(SubagentState::Running, None),
+                stopped("end_turn"),
+            ]);
+            assert!(!s.turn_active);
+            assert_eq!(s.sidebar_status(), Status::Running);
+            s.apply_event(s.last_seq + 1, subagent(state, reason))
+                .unwrap();
+            assert!(!s.turn_active, "{state:?}");
+            assert_eq!(s.has_active_background_agent(), busy, "{state:?}");
+            let want = if busy { Status::Running } else { Status::Idle };
+            assert_eq!(s.sidebar_status(), want, "{state:?}");
         }
     }
 
@@ -1803,14 +2731,156 @@ mod tests {
             let mut s = applied([launched()]);
             assert!(s.has_active_background_agent(), "{status:?}");
 
-            s.apply_event(bg_completed(status)).unwrap();
-            s.apply_event(bg_progress(BackgroundAgentStatus::Running, 9))
+            s.apply_event(s.last_seq.saturating_add(1), bg_completed(status))
                 .unwrap();
+            s.apply_event(
+                s.last_seq.saturating_add(1),
+                bg_progress(BackgroundAgentStatus::Running, 9),
+            )
+            .unwrap();
             let agent = &s.background_agents[0];
             assert_eq!(agent.status, status, "{status:?} must not reopen");
             assert!(agent.ended_at.is_some(), "{status:?}");
             assert!(!s.has_active_background_agent(), "{status:?}");
         }
+    }
+
+    /// A backgrounded command keeps the session busy after the turn that
+    /// started it ends, until its own finish event.
+    #[test]
+    fn a_background_task_holds_the_busy_signal_until_it_finishes() {
+        let started = |id: &str| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: None,
+            description: "sleep".into(),
+            workflow: None,
+            started_at: None,
+        };
+        let finished = |id: &str| Event::BackgroundTaskFinished {
+            task_id: id.into(),
+            ended_at: None,
+        };
+        let mut s = applied([prompt("go"), started("t-1"), started("t-2"), stopped("end")]);
+        assert!(!s.turn_active);
+        assert!(s.has_active_background_agent());
+
+        s.apply_event(s.last_seq.saturating_add(1), finished("t-1"))
+            .unwrap();
+        assert!(s.has_active_background_agent(), "t-2 still runs");
+        s.apply_event(s.last_seq.saturating_add(1), finished("t-2"))
+            .unwrap();
+        assert!(!s.has_active_background_agent());
+    }
+
+    #[test]
+    fn background_shells_keep_command_and_outlive_their_task() {
+        let started = |id: &str, workflow: Option<WorkflowLaunch>| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: None,
+            description: format!("cmd {id}"),
+            workflow,
+            started_at: None,
+        };
+        let finished = |id: &str| Event::BackgroundTaskFinished {
+            task_id: id.into(),
+            ended_at: None,
+        };
+        let wf = WorkflowLaunch {
+            run_id: "wf_1".into(),
+            name: "drafts".into(),
+            summary: None,
+            transcript_dir: String::new(),
+        };
+        let mut s = applied([started("a", None), started("wf", Some(wf))]);
+        assert_eq!(s.background_shells.len(), 1, "workflows are not shells");
+        assert_eq!(s.background_shells[0].command, "cmd a");
+        assert!(!s.background_shells[0].finished);
+
+        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
+        assert!(s.background_tasks.iter().all(|id| id != "a"));
+        assert!(
+            s.background_shells[0].finished,
+            "finished shell stays listed"
+        );
+
+        for i in 0..MAX_FINISHED_BACKGROUND_SHELLS + 3 {
+            let id = format!("t{i}");
+            s.apply_event(s.last_seq + 1, started(&id, None)).unwrap();
+            s.apply_event(s.last_seq + 1, finished(&id)).unwrap();
+        }
+        assert_eq!(s.background_shells.len(), MAX_FINISHED_BACKGROUND_SHELLS);
+        assert_eq!(
+            s.background_shells[0].task_id, "t3",
+            "oldest finished dropped first"
+        );
+    }
+
+    #[test]
+    fn workflow_runs_keep_their_end_after_their_task() {
+        let workflow = |id: &str, call: &str| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: Some(call.into()),
+            description: "drafts".into(),
+            workflow: Some(WorkflowLaunch {
+                run_id: "wf_1".into(),
+                name: "drafts".into(),
+                summary: None,
+                transcript_dir: "/home/u/.claude/wf".into(),
+            }),
+            started_at: None,
+        };
+        let runs = |s: &AcpState| {
+            s.workflow_runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.tool_call_id.clone(),
+                        run.finished,
+                        run.ended_at.map(|at| at.to_rfc3339()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let ended_at: Option<DateTime<Utc>> = "2026-10-30T10:01:00Z".parse().ok();
+        let mut s = applied([workflow("wfx", "toolu_a"), workflow("wfy", "toolu_b")]);
+        assert_eq!(
+            runs(&s),
+            [
+                ("toolu_a".into(), false, None),
+                ("toolu_b".into(), false, None)
+            ]
+        );
+        for event in [
+            Event::BackgroundTaskStarted {
+                task_id: "wfx".into(),
+                tool_call_id: Some("toolu_bash".into()),
+                description: "sleep".into(),
+                workflow: None,
+                started_at: None,
+            },
+            Event::BackgroundTaskFinished {
+                task_id: "wfy".into(),
+                ended_at,
+            },
+            // The command reusing `wfx` ends; the replaced run keeps no time.
+            Event::BackgroundTaskFinished {
+                task_id: "wfx".into(),
+                ended_at,
+            },
+        ] {
+            s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
+        }
+        assert_eq!(
+            runs(&s),
+            [
+                ("toolu_a".into(), true, None),
+                (
+                    "toolu_b".into(),
+                    true,
+                    Some("2026-10-30T10:01:00+00:00".into())
+                ),
+            ]
+        );
     }
 
     /// #4001: `turn_active` gates prompt dispatch and the queue drain, not
@@ -1821,8 +2891,11 @@ mod tests {
         let mut s = applied([prompt("go"), launched()]);
         assert!(s.turn_active && s.has_active_background_agent());
 
-        s.apply_event(bg_completed(BackgroundAgentStatus::Completed))
-            .unwrap();
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            bg_completed(BackgroundAgentStatus::Completed),
+        )
+        .unwrap();
         assert!(
             s.turn_active,
             "the main turn's own Stopped never fired, so it is still live"
@@ -1839,8 +2912,11 @@ mod tests {
             "the display signal stays busy"
         );
 
-        s.apply_event(bg_completed(BackgroundAgentStatus::Completed))
-            .unwrap();
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            bg_completed(BackgroundAgentStatus::Completed),
+        )
+        .unwrap();
         assert!(!s.turn_active && !s.has_active_background_agent());
     }
 
@@ -1918,6 +2994,7 @@ mod tests {
                         name: "review".into(),
                         description: "Review".into(),
                         accepts_input: true,
+                        input_hint: None,
                     }],
                 },
                 Event::ModesAvailable {
@@ -1953,23 +3030,58 @@ mod tests {
         );
 
         let mut s = applied(adapter_events());
-        s.apply_event(Event::SessionCleared).unwrap();
+        s.apply_event(s.last_seq.saturating_add(1), Event::SessionCleared)
+            .unwrap();
         assert_eq!(s.config_options.len(), 2);
         assert!(s.available_commands[0].accepts_input);
         assert_eq!(s.available_modes.len(), 1);
         assert_eq!(s.current_mode_id.as_deref(), Some("plan"));
         assert!(s.usage.is_none() && s.current_plan.is_none());
 
-        s.apply_event(Event::ConfigOptionSwitchFailed {
-            config_id: "effort".into(),
-            value: "high".into(),
-            reason: "unsupported".into(),
-        })
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            Event::ConfigOptionSwitchFailed {
+                config_id: "effort".into(),
+                value: "high".into(),
+                reason: "unsupported".into(),
+            },
+        )
         .unwrap();
-        s.apply_event(switch_agent()).unwrap();
+        s.apply_event(
+            s.last_seq.saturating_add(1),
+            subagent(SubagentState::Running, None),
+        )
+        .unwrap();
+        assert_eq!(s.subagents.len(), 1);
+        s.apply_event(s.last_seq.saturating_add(1), switch_agent())
+            .unwrap();
         assert!(s.config_options.is_empty() && s.config_option_switch_failed.is_none());
         assert!(s.available_commands.is_empty() && s.available_modes.is_empty());
         assert_eq!(s.current_mode_id, None);
         assert_eq!(s.agent.0, "codex");
+        assert!(s.subagents.is_empty());
+    }
+
+    /// The turn that ends after an integration loss must not heal the Error
+    /// phase; a new connection (`AcpSessionAssigned`) does.
+    #[test]
+    fn integration_loss_keeps_the_error_phase_until_a_new_session() {
+        let mut state = AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
+        let lost = Event::IntegrationLost {
+            reason: IntegrationLostReason::HoldOverflow,
+        };
+        let stopped = Event::Stopped {
+            reason: "end_turn".into(),
+        };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "s2".into(),
+        };
+        for (seq, event) in [lost, stopped].into_iter().enumerate() {
+            state.apply_event(seq as u64 + 1, event).unwrap();
+        }
+        assert_eq!(state.sidebar_phase, SidebarPhase::Error);
+        state.apply_event(3, assigned).unwrap();
+        assert!(state.integration_lost.is_none());
+        assert_ne!(state.sidebar_phase, SidebarPhase::Error);
     }
 }

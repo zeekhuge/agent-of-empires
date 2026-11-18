@@ -19,9 +19,11 @@ use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
 pub(crate) use rate_limit::install_rate_limit_continuation;
-#[cfg(test)]
 pub(crate) use rate_limit::ContinuationOutcome;
-pub(crate) use resume::{command_override_for_spawn, trigger_resume_background, ResumeTrigger};
+#[cfg(test)]
+pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes};
+pub(crate) use rate_limit::{failover_target, FailoverSettings};
+pub(crate) use resume::{trigger_resume_background, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
 
@@ -85,8 +87,8 @@ fn park_message(project_path: &str) -> String {
 #[derive(Debug, Clone)]
 enum ResumeOutcome {
     Attached,
-    /// The orphan registry entry was swept; retry next tick unless parked.
-    RetryAfterAttachTimeout,
+    /// Attachment, retirement or launch prep lost a race; retry next tick unless parked.
+    Retry,
     /// Spawn finished with or without error; `attempted` stays set so a
     /// permanently failing spawn does not loop.
     SpawnFinished,
@@ -94,6 +96,8 @@ enum ResumeOutcome {
     /// once. `message` is its Display, matched by the front-end regex (#1027).
     CapacityDeferred {
         message: String,
+        source_profile: String,
+        lifecycle_generation: u64,
     },
 }
 
@@ -115,12 +119,43 @@ fn due(last: &mut Option<Instant>, interval: Duration) -> bool {
 
 /// Structured and not archived, snoozed or trashed.
 fn is_untriaged_structured(i: &Instance) -> bool {
-    i.is_structured() && !i.is_archived() && !i.is_snoozed() && !i.is_trashed()
+    i.is_structured()
+        && i.terminal_handoff.is_none()
+        && !i.is_archived()
+        && !i.is_snoozed()
+        && !i.is_trashed()
 }
 
 /// Eligible for a reconciler-driven worker.
 fn is_resumable(i: &Instance) -> bool {
-    is_untriaged_structured(i) && !i.is_idle_dormant()
+    is_untriaged_structured(i) && !i.is_idle_dormant() && i.launch_is_finalized()
+}
+
+/// `(user-prompt turn, agent-initiated turn)` open in the log; `None` when unreadable.
+/// Only the first goes to attach: a runner replays the completion of its last user
+/// prompt on every attach, which would close an agent-initiated turn mid-flight.
+fn open_turn_kinds(store: &EventStore, id: &str) -> Option<(bool, bool)> {
+    Some((
+        store.try_in_flight_turn(id)?,
+        store.has_open_agent_turn(id)?,
+    ))
+}
+
+/// `query_store` after the writer has stored every queued worker event: a probe that
+/// gates a stop or replacement must not miss work still in the write queue.
+async fn query_flushed<T: Send + 'static>(
+    supervisor: &Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
+    store: &Arc<EventStore>,
+    id: &str,
+    what: &str,
+    f: impl FnOnce(&EventStore, &str) -> T + Send + 'static,
+) -> Option<T> {
+    let supervisor = Arc::clone(supervisor);
+    query_store(store, id, what, move |s, id| {
+        supervisor.flush_events();
+        f(s, id)
+    })
+    .await
 }
 
 /// Runs a blocking event-store query for `id` off the runtime; `None` (logged) if the task panicked.
@@ -171,18 +206,30 @@ pub async fn reconcile_acp_workers(
 ) {
     let supervisor = &state.acp_supervisor;
     supervisor.retry_pending_teardowns().await;
+    crate::server::api::recover_pending_terminal_handoffs(
+        state,
+        crate::server::api::HandoffRecovery::Maintenance,
+    )
+    .await;
 
     // Before the reaper, so this tick's reaper tears down the drained handle.
     resume::respawn_drained_stale_workers(state).await;
 
     // `aoe acp stop|kill|restart` runs out of process; the reaper surfaces it
     // and returns restart ids, which, like respawn requests (#2109), get a clean slate.
-    for id in supervisor
-        .reap_user_stopped()
-        .await
-        .into_iter()
-        .chain(supervisor.take_respawn_requests())
-    {
+    for id in supervisor.reap_user_stopped().await {
+        forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+    }
+    for id in supervisor.take_respawn_requests() {
+        // A teardown in flight settles later; the request waits for it, or the
+        // loop below would pin the session as attempted.
+        if matches!(
+            supervisor.worker_state(&id).await,
+            AcpWorkerState::Resuming | AcpWorkerState::Stopping
+        ) {
+            supervisor.request_respawn(&id);
+            continue;
+        }
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
     }
     // Pre-session startup failures re-arm under the ordinary budget.
@@ -212,7 +259,11 @@ pub async fn reconcile_acp_workers(
     };
 
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
-    let (targets, with_queued_prompts): (Vec<ResumeTarget>, HashSet<String>) = {
+    let (targets, with_queued_prompts, queued_not_stopped): (
+        Vec<ResumeTarget>,
+        HashSet<String>,
+        HashSet<String>,
+    ) = {
         let instances = state.instances.read().await;
         (
             instances
@@ -223,6 +274,13 @@ pub async fn reconcile_acp_workers(
             instances
                 .iter()
                 .filter(|i| !i.queued_prompts.is_empty())
+                .map(|i| i.id.clone())
+                .collect(),
+            instances
+                .iter()
+                .filter(|i| {
+                    !i.queued_prompts.is_empty() && i.status != crate::session::Status::Stopped
+                })
                 .map(|i| i.id.clone())
                 .collect(),
         )
@@ -243,15 +301,23 @@ pub async fn reconcile_acp_workers(
     let mut tasks = Vec::new();
     for mut target in targets {
         let id = target.id.clone();
+        // A session with a queue and no worker is retried under the normal
+        // budget, whatever its status short of Stopped (a failed spawn leaves
+        // Error): an earlier attempt must not strand the queue (#5200).
+        let retry_for_queue = attempted.contains(&id)
+            && queued_not_stopped.contains(&id)
+            && supervisor.worker_state(&id).await == AcpWorkerState::Absent;
         if attempted.contains(&id) {
             // A restart marker can land after the reaper ran: add-project (#3103)
             // writes it only once the moved workspace is durable.
-            if supervisor.worker_state(&id).await == AcpWorkerState::Stopping
-                || !supervisor.take_late_restart_marker(&id)
-            {
+            let restart_marker = supervisor.worker_state(&id).await != AcpWorkerState::Stopping
+                && supervisor.take_late_restart_marker(&id);
+            if !retry_for_queue && !restart_marker {
                 continue;
             }
-            forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+            if restart_marker {
+                forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+            }
         }
         match supervisor.worker_state(&id).await {
             AcpWorkerState::Running | AcpWorkerState::Resuming => {
@@ -291,6 +357,35 @@ pub async fn reconcile_acp_workers(
                 continue;
             }
         }
+        // Probed before the respawn budget is charged: a failure retries on the next pass,
+        // unpinned and uncharged. Replacing a dead runner
+        // without closing its orphaned turn would leave the session Running.
+        let Some((in_flight, agent_turn)) = query_flushed(
+            &state.acp_supervisor,
+            &state.acp_event_store,
+            &id,
+            "open turn",
+            open_turn_kinds,
+        )
+        .await
+        .flatten() else {
+            continue;
+        };
+        target.in_flight_turn = in_flight;
+        target.agent_turn_open = agent_turn;
+        // A failed probe counts as busy so a stale runner is not replaced under live work.
+        target.holds_live_work = in_flight
+            || agent_turn
+            || query_flushed(
+                &state.acp_supervisor,
+                &state.acp_event_store,
+                &id,
+                "live work",
+                |s, id| s.holds_live_work(id),
+            )
+            .await
+            .flatten()
+            .unwrap_or(true);
         if record_and_check_respawn_budget(respawn_history, &id, Instant::now()) {
             tracing::warn!(
                 target: "acp.supervisor",
@@ -300,17 +395,18 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                supervisor.publish_startup_error(&id, park_message(&target.project_path));
+                crate::server::api::publish_startup_error_if_current(
+                    state,
+                    &id,
+                    &target.source_profile,
+                    target.lifecycle_generation,
+                    park_message(&target.project_path),
+                )
+                .await;
             }
             attempted.insert(id);
             continue;
         }
-        target.in_flight_turn =
-            query_store(&state.acp_event_store, &id, "in-flight turn", |s, id| {
-                s.has_in_flight_turn(id)
-            })
-            .await
-            .unwrap_or(false);
         attempted.insert(id);
         tasks.push(target);
     }
@@ -318,9 +414,8 @@ pub async fn reconcile_acp_workers(
         return;
     }
 
-    let cfg = crate::session::config::profile_config::resolve_config_or_warn(&state.profile);
     let resume_limit = MAX_CONCURRENT_RESUMES
-        .min(cfg.acp.max_concurrent_workers)
+        .min(state.acp_supervisor.max_concurrent_workers())
         .max(1);
     let semaphore = Arc::new(Semaphore::new(resume_limit as usize));
     let mut set: JoinSet<(String, ResumeOutcome)> = JoinSet::new();
@@ -338,12 +433,19 @@ pub async fn reconcile_acp_workers(
 
     while let Some(result) = set.join_next().await {
         match result {
-            Ok((id, ResumeOutcome::RetryAfterAttachTimeout)) => {
+            Ok((id, ResumeOutcome::Retry)) => {
                 if !parked.contains(&id) {
                     attempted.remove(&id);
                 }
             }
-            Ok((id, ResumeOutcome::CapacityDeferred { message })) => {
+            Ok((
+                id,
+                ResumeOutcome::CapacityDeferred {
+                    message,
+                    source_profile,
+                    lifecycle_generation,
+                },
+            )) => {
                 // Refund only this tick's budget entry so prior crash history survives.
                 if let Some(entries) = respawn_history.get_mut(&id) {
                     entries.pop();
@@ -355,7 +457,14 @@ pub async fn reconcile_acp_workers(
                 attempted.remove(&id);
                 // `publish_startup_error` does not dedup, so publish once per transition.
                 if capacity_deferred.insert(id.clone()) {
-                    supervisor.publish_startup_error(&id, message);
+                    crate::server::api::publish_startup_error_if_current(
+                        state,
+                        &id,
+                        &source_profile,
+                        lifecycle_generation,
+                        message,
+                    )
+                    .await;
                 }
             }
             Ok((id, ResumeOutcome::Attached | ResumeOutcome::SpawnFinished)) => {
@@ -374,7 +483,7 @@ async fn drain_pending_initial_turns(state: &Arc<AppState>) {
         let instances = state.instances.read().await;
         instances
             .iter()
-            .filter(|i| i.pending_initial_turn.is_some() && is_untriaged_structured(i))
+            .filter(|i| i.pending_initial_turn.is_some() && is_resumable(i))
             .map(|i| i.id.clone())
             .collect()
     };
@@ -465,8 +574,17 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
     let Ok(records) = crate::process::worker_registry::list() else {
         return;
     };
+    let pending_handoffs: HashSet<String> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|row| row.terminal_handoff.is_some())
+        .map(|row| row.id.clone())
+        .collect();
     for record in records {
-        if live.contains(&record.session_id)
+        if pending_handoffs.contains(&record.session_id)
+            || live.contains(&record.session_id)
             || state.acp_supervisor.is_owned(&record.session_id).await
         {
             continue;
@@ -500,7 +618,7 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::test_fixtures::{capacity_startup_errors, test_state, Tick};
+    use super::test_fixtures::{capacity_startup_errors, startup_errors, test_state, Tick};
     use super::*;
 
     #[test]
@@ -604,7 +722,12 @@ mod tests {
                 .is_some());
             let duplicate = tokio::time::timeout(Duration::from_millis(100), async {
                 loop {
-                    if std::fs::read_to_string(&log).unwrap().lines().count() > 1 {
+                    if std::fs::read_to_string(&log)
+                        .unwrap_or_default()
+                        .lines()
+                        .count()
+                        > 1
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -694,6 +817,71 @@ mod tests {
         }
     }
 
+    /// An unreadable event log neither spawns nor pins the session: it stays
+    /// eligible, uncharged, and resumes on the first pass after the log recovers.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_open_turn_probe_retries_after_recovery() {
+        let id = "s-probe-fails";
+        let (_home, state, _project) = test_state(id);
+        let mut tick = Tick::default();
+
+        state.acp_event_store.test_set_unavailable(true);
+        tick.run(&state).await;
+        assert!(
+            !tick.attempted.contains(id),
+            "a failed probe is not an attempt"
+        );
+        assert!(
+            !tick.respawn_history.contains_key(id),
+            "and charges no budget"
+        );
+
+        state.acp_event_store.test_set_unavailable(false);
+        tick.run(&state).await;
+        assert!(tick.attempted.contains(id), "the next pass resumes it");
+    }
+
+    /// A runner retains the completion of its last user prompt and replays it on attach. An
+    /// agent-initiated turn after that prompt must not be classified as a prompt in flight
+    /// (which would let the replay close it), and only its own terminal releases the hold.
+    #[test]
+    fn an_agent_turn_after_a_completed_prompt_is_not_a_prompt_in_flight() {
+        use crate::acp::Event;
+        let (_home, state, _project) = test_state("s-reattach");
+        let id = "s-reattach";
+        let store = &state.acp_event_store;
+        let events = [
+            Event::UserPromptSent {
+                text: "go".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                merged_prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+            },
+            Event::Stopped {
+                reason: "prompt_complete".into(),
+            },
+            Event::AgentMessageChunk {
+                text: "woken".into(),
+                message_id: None,
+            },
+        ];
+        for (i, event) in events.iter().enumerate() {
+            store.record(id, i as u64 + 1, event).unwrap();
+        }
+        assert_eq!(open_turn_kinds(store, id), Some((false, true)));
+        assert_eq!(store.holds_live_work(id), Some(true));
+
+        let stop = Event::Stopped {
+            reason: "agent_idle".into(),
+        };
+        store.record(id, 4, &stop).unwrap();
+        assert_eq!(open_turn_kinds(store, id), Some((false, false)));
+        assert_eq!(store.holds_live_work(id), Some(false));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_startup_failure_rearms_the_pinned_session_under_budget() {
@@ -761,6 +949,33 @@ mod tests {
         }
     }
 
+    /// A respawn request made while the worker is still mid-teardown is kept
+    /// until it settles; spent early, the tick would pin the session as attempted
+    /// and nothing would bring the worker back.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_request_waits_out_a_teardown_in_flight() {
+        let id = "s-req";
+        let (_home, state, _project) = test_state(id);
+        let mut tick = Tick::default();
+        tick.run(&state).await;
+        let attempts = startup_errors(&state, id);
+        assert!(tick.attempted.contains(id), "precondition");
+
+        let lease = state.acp_supervisor.test_hold_stopping(id).unwrap();
+        state.acp_supervisor.request_respawn(id);
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), attempts, "nothing spawns yet");
+
+        state.acp_supervisor.test_settle_stopping(&lease);
+        tick.run(&state).await;
+        assert_eq!(
+            startup_errors(&state, id),
+            attempts + 1,
+            "the kept request respawns the session once the teardown ends"
+        );
+    }
+
     /// Wake-on-drain: a dormant session with a queue must be woken, or its
     /// queue sits behind a worker the resume pass never respawns.
     #[tokio::test]
@@ -786,5 +1001,144 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// A resume attempt that launch admission cancelled (row still `Stopped`)
+    /// pins the id; once the row reads `Idle` with a queue, the pin must lift
+    /// so the queue is not stranded behind a worker nothing starts (#5200).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pinned_idle_session_with_a_queue_is_resumed() {
+        use crate::session::Status;
+
+        let cases = [
+            ("idle with a queue", Status::Idle, 1),
+            ("error with a queue", Status::Error, 1),
+            ("deliberately stopped with a queue", Status::Stopped, 0),
+        ];
+        for (name, status, expected_attempts) in cases {
+            let id = "sess-pinned";
+            let (_home, state, _project) = test_fixtures::test_state(id);
+            {
+                let mut instances = state.instances.write().await;
+                instances[0].status = status;
+                instances[0]
+                    .queued_prompts
+                    .push(test_fixtures::queued_prompt());
+            }
+
+            let mut tick = test_fixtures::Tick::default();
+            tick.attempted.insert(id.to_string());
+            tick.run(&state).await;
+
+            assert_eq!(
+                test_fixtures::startup_errors(&state, id),
+                expected_attempts,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn explicit_start_rearms_a_stopped_session_without_a_queue() {
+        use crate::session::Status;
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+        };
+
+        let id = "sess-explicit-start";
+        let (_home, state, _project) = test_fixtures::test_state(id);
+        let stopped = {
+            let mut instances = state.instances.write().await;
+            instances[0].status = Status::Stopped;
+            instances[0].clone()
+        };
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &stopped.source_profile,
+            vec![stopped.clone()],
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut tick = test_fixtures::Tick::default();
+        tick.run(&state).await;
+        assert!(
+            tick.attempted.contains(id),
+            "stopped admission was attempted"
+        );
+        assert_eq!(test_fixtures::startup_errors(&state, id), 0);
+
+        let response = crate::server::api::sessions::start_session(
+            State(Arc::clone(&state)),
+            Path(id.to_string()),
+            Ok(None),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        tick.run(&state).await;
+        assert_eq!(
+            test_fixtures::startup_errors(&state, id),
+            1,
+            "explicit start must retry the fake agent without a queued prompt"
+        );
+        tick.run(&state).await;
+        assert_eq!(
+            test_fixtures::startup_errors(&state, id),
+            1,
+            "one explicit start must not create a retry loop"
+        );
+    }
+
+    /// A launch-prep race (here: memory and disk disagree on the row) must not
+    /// pin the session out of the resume set, or a queued prompt never drains.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn launch_prep_race_does_not_pin_the_session() {
+        let id = "sess-race";
+        let (_home, state, _project) = test_fixtures::test_state(id);
+        state.instances.write().await[0].title = "renamed in memory only".to_string();
+
+        let mut tick = test_fixtures::Tick::default();
+        tick.run(&state).await;
+
+        assert!(!tick.attempted.contains(id));
+    }
+
+    /// A durable `aoe acp stop` fence refuses automatic resume; repeated ticks
+    /// must not count that as a crash loop, and explicit resume still clears it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn durable_user_stop_does_not_crash_loop() {
+        use crate::process::worker_registry::{self, ResumeAuthority, WorkerRecord};
+
+        let id = "sess-stopped";
+        let (_home, state, project) = test_fixtures::test_state(id);
+        let record = WorkerRecord::new(
+            id.into(),
+            std::process::id(),
+            worker_registry::socket_path_for(id).unwrap(),
+            "aoe-agent".into(),
+            "aoe-agent".into(),
+            project.path().to_path_buf(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+        worker_registry::save(&record).unwrap();
+        worker_registry::request_stop(&record).unwrap();
+        worker_registry::retire_selected(&record).unwrap();
+
+        let mut tick = test_fixtures::Tick::default();
+        for _ in 0..=RECONCILER_MAX_RESPAWNS_IN_WINDOW {
+            tick.run(&state).await;
+        }
+
+        assert_eq!(test_fixtures::startup_errors(&state, id), 0);
+        assert!(tick.parked.is_empty());
+        let observed = worker_registry::stop_intent(id).unwrap();
+        worker_registry::admit_resume(id, ResumeAuthority::Explicit, &observed).unwrap();
     }
 }

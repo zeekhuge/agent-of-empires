@@ -5,11 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MobileTerminalToolbar } from "../MobileTerminalToolbar";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
-import {
-  DEFAULT_TOOLBAR_KEYS,
-  TOOLBAR_KEY_CATALOG,
-  type ToolbarKeyId,
-} from "../../lib/terminalToolbarKeys";
+import { DEFAULT_TOOLBAR_KEYS, TOOLBAR_KEY_CATALOG, type ToolbarKeyId } from "../../lib/terminalToolbarKeys";
 import { MAX_TOOLBAR_KEYS } from "../../lib/customToolbarKeys";
 
 afterEach(() => {
@@ -36,6 +32,7 @@ function renderToolbar(
   const onCompose = vi.fn();
   const result = render(
     <MobileTerminalToolbar
+      captureWriteAdmission={() => () => true}
       keys={opts.keys ?? TOOLBAR_KEY_CATALOG.map((k) => k.id)}
       sendData={sendData}
       sendPaste={sendPaste}
@@ -207,6 +204,7 @@ function CtrlLatchHarness({ sendData }: { sendData: (data: string) => boolean })
   const [ctrlActive, setCtrlActive] = useState(false);
   return (
     <MobileTerminalToolbar
+      captureWriteAdmission={() => () => true}
       keys={["ctrl", "ctrl-c", "enter", "backspace"]}
       sendData={sendData}
       sendPaste={vi.fn()}

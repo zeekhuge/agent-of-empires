@@ -77,13 +77,24 @@ function commitText(input: HTMLInputElement, value: string) {
   fireEvent.blur(input);
 }
 
-it("LoggingTargetsWidget sets an override and removes it on (default)", () => {
-  const { save, rerender } = mount(LoggingTargetsWidget, "Targets", {});
-  fireEvent.change(control("acp.protocol", "select"), { target: { value: "debug" } });
-  expect(save).toHaveBeenCalledWith({ "acp.protocol": "debug" });
-  rerender({ "acp.protocol": "debug" });
-  fireEvent.change(control("acp.protocol", "select"), { target: { value: "" } });
-  expect(save).toHaveBeenCalledWith({});
+it("LoggingTargetsWidget clears one area without losing unrelated overrides", () => {
+  const initial = { "runtime.ws": "warn", "plugin:external": "error" };
+  const { save, rerender } = mount(LoggingTargetsWidget, "Targets", initial);
+  fireEvent.change(control("server.lifecycle", "select"), { target: { value: "debug" } });
+  expect(save).toHaveBeenLastCalledWith({ ...initial, "server.lifecycle": "debug" });
+  rerender({ ...initial, "server.lifecycle": "debug" });
+  fireEvent.change(control("migrations.v043", "select"), { target: { value: "info" } });
+  expect(save).toHaveBeenLastCalledWith({ ...initial, "server.lifecycle": "debug", "migrations.v043": "info" });
+  rerender({ ...initial, "server.lifecycle": "debug", "migrations.v043": "info" });
+  fireEvent.change(control("migrations.v043", "select"), { target: { value: "" } });
+  expect(save).toHaveBeenLastCalledWith({ ...initial, "server.lifecycle": "debug" });
+});
+
+it("LoggingTargetsWidget exposes the session lifecycle area and saves only that override", () => {
+  const initial = { "plugin.host": "warn" };
+  const { save } = mount(LoggingTargetsWidget, "Targets", initial);
+  fireEvent.change(control("session.status_change", "select"), { target: { value: "info" } });
+  expect(save).toHaveBeenLastCalledWith({ ...initial, "session.status_change": "info" });
 });
 
 describe("ThemeNameWidget", () => {

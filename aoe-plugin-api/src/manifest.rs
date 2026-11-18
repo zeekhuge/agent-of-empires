@@ -52,6 +52,11 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub status: Vec<StatusContribution>,
 
+    /// Provider-native status and terminal prompt replies. Requires API v19
+    /// and the `session.integration` capability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_integrations: Vec<crate::agent_integration::AgentIntegrationContribution>,
+
     /// Host-rendered UI slots the plugin may populate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui: Vec<UiContribution>,
@@ -129,6 +134,9 @@ pub struct SettingContribution {
     pub min_items: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u32>,
+    /// Also settable per registered project, falling back to the global value (API v18).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_project: bool,
 }
 
 /// A host option source a `dynamic_select` draws its choices from (API v9).
@@ -619,6 +627,17 @@ pub struct UiContribution {
     /// Plugin-relative path to the page's self-contained HTML file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `page` only: the dashboard hands the page the `?link=` value of its URL.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deep_link: bool,
+}
+
+/// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
+pub fn deep_link_value_ok(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
 /// How the plugin's worker is launched.
@@ -672,6 +691,245 @@ pub enum ManifestError {
     Invalid(Vec<String>),
 }
 
+fn declaration_character_ok(c: char) -> bool {
+    !c.is_control()
+        && unicode_general_category::get_general_category(c)
+            != unicode_general_category::GeneralCategory::Format
+}
+
+fn declaration_word_ok(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(|c| {
+            c.is_whitespace()
+                || !declaration_character_ok(c)
+                || matches!(
+                    c,
+                    '{' | '}'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '#'
+                        | '!'
+                        | '~'
+                )
+        })
+}
+
+fn declaration_flag_ok(value: &str) -> bool {
+    value.len() <= 128 && value.starts_with('-') && declaration_word_ok(value)
+}
+
+fn declaration_env_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(name, "HOME" | "PATH" | "SHELL" | "USER" | "LOGNAME" | "PWD")
+        && !["AOE_", "LD_", "DYLD_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn declaration_value_ok(value: &str) -> bool {
+    value.len() <= 4096 && value.chars().all(declaration_character_ok)
+}
+
+fn validate_agent_declaration(
+    i: usize,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    status_integration: bool,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        AgentCaptureBackend, AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration,
+        AgentYoloDeclaration,
+    };
+    if integration.launch.is_none()
+        && integration.detection.is_none()
+        && integration.reply_fallback.is_none()
+    {
+        return;
+    }
+    check(
+        integration
+            .command
+            .as_ref()
+            .is_some_and(|command| !command.trim().is_empty()),
+        format!("agent_integrations[{i}] declarations require a non-blank command"),
+    );
+    if let Some(launch) = &integration.launch {
+        for (j, alias) in launch.aliases.iter().enumerate() {
+            check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
+        }
+        for (field, flag) in [
+            ("oneshot_flag", &launch.oneshot_flag),
+            ("model_flag", &launch.model_flag),
+        ] {
+            if let Some(flag) = flag {
+                check(
+                    declaration_flag_ok(flag),
+                    format!("agent_integrations[{i}].launch.{field} must be one shell-safe flag"),
+                );
+            }
+        }
+        if let Some(template) = &launch.instruction_flag {
+            let valid = template.len() <= 256
+                && template.starts_with('-')
+                && template.matches("{}").count() == 1
+                && template.split_once("{}").is_some_and(|(before, after)| {
+                    (before.ends_with(' ') || before.ends_with('='))
+                        && (after.is_empty() || after.starts_with(' '))
+                })
+                && template
+                    .replacen("{}", "x", 1)
+                    .split(' ')
+                    .all(declaration_word_ok);
+            check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
+        }
+        if let Some(yolo) = &launch.yolo {
+            let valid = match yolo {
+                AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
+                AgentYoloDeclaration::Always => true,
+                AgentYoloDeclaration::Env { key, value } => {
+                    declaration_env_name_ok(key) && declaration_value_ok(value)
+                }
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+        }
+        for (key, value) in &launch.container_env {
+            check(
+                declaration_env_name_ok(key) && declaration_value_ok(value),
+                format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
+            );
+        }
+        if let Some(hint) = &launch.install_hint {
+            check(
+                !hint.trim().is_empty()
+                    && hint.len() <= 512
+                    && hint.chars().all(declaration_character_ok),
+                format!("agent_integrations[{i}].launch.install_hint is invalid"),
+            );
+        }
+        if let Some(resume) = &launch.resume {
+            let valid = match resume {
+                AgentResumeDeclaration::Flag { flag } => declaration_flag_ok(flag),
+                AgentResumeDeclaration::FlagPair {
+                    existing,
+                    new_session,
+                } => declaration_flag_ok(existing) && declaration_flag_ok(new_session),
+                AgentResumeDeclaration::Subcommand { command } => {
+                    !command.is_empty()
+                        && command.len() <= 64
+                        && !command.starts_with('-')
+                        && command.bytes().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'
+                        })
+                }
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].launch.resume is invalid"),
+            );
+            check(
+                launch.capture.as_ref().is_some_and(|capture| {
+                    capture.backend == AgentCaptureBackend::Omp
+                        && (capture.host == AgentCaptureContext::PaneScoped
+                            || capture.sandbox == AgentCaptureContext::PaneScoped)
+                }),
+                format!("agent_integrations[{i}].launch.resume requires OMP capture in a pane-scoped context"),
+            );
+        }
+        if let Some(capture) = &launch.capture {
+            check(
+                launch.resume.is_some(),
+                format!("agent_integrations[{i}].launch.capture requires resume"),
+            );
+            check(
+                capture.backend == AgentCaptureBackend::Omp
+                    && matches!(
+                        capture.host,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    )
+                    && matches!(
+                        capture.sandbox,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    ),
+                format!("agent_integrations[{i}].launch.capture combination is not supported"),
+            );
+        }
+    }
+    if integration.detection.is_some() {
+        check(
+            status_integration,
+            format!("agent_integrations[{i}].detection requires session.integration"),
+        );
+    }
+    if let Some(reply) = &integration.reply_fallback {
+        check(!integration.replies && !reply.allow.is_empty() && !reply.deny.is_empty() && reply.allow_always.as_ref().is_none_or(|keys| !keys.is_empty()), format!("agent_integrations[{i}].reply_fallback requires nonempty keys and native replies disabled"));
+        for key in reply
+            .allow
+            .iter()
+            .chain(&reply.deny)
+            .chain(reply.allow_always.iter().flatten())
+        {
+            let valid = match key {
+                AgentKeyDeclaration::Literal { value } => {
+                    !value.is_empty()
+                        && value.len() <= 32
+                        && value.chars().all(declaration_character_ok)
+                }
+                AgentKeyDeclaration::Named { value } => matches!(
+                    value.as_str(),
+                    "Enter"
+                        | "Tab"
+                        | "Escape"
+                        | "Space"
+                        | "Backspace"
+                        | "Up"
+                        | "Down"
+                        | "Left"
+                        | "Right"
+                        | "Home"
+                        | "End"
+                        | "PageUp"
+                        | "PageDown"
+                        | "F1"
+                        | "F2"
+                        | "F3"
+                        | "F4"
+                        | "F5"
+                        | "F6"
+                        | "F7"
+                        | "F8"
+                        | "F9"
+                        | "F10"
+                        | "F11"
+                        | "F12"
+                ),
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].reply_fallback contains an invalid key"),
+            );
+        }
+    }
+}
+
 impl PluginManifest {
     /// Parse and validate an `aoe-plugin.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, ManifestError> {
@@ -712,14 +970,18 @@ impl PluginManifest {
         };
         let req = semver::VersionReq::parse(req)
             .map_err(|e| format!("aoe_version {req:?} is not a valid semver requirement: {e}"))?;
-        let host_version = semver::Version::parse(host)
+        let mut host_version = semver::Version::parse(host)
             .map_err(|e| format!("host aoe version {host:?} is not valid semver: {e}"))?;
+        // Nightly `X.Y.(Z+1)-nightly.*` is built on stable `X.Y.Z`: match as that release, since
+        // a plain requirement such as `>=1.20` never matches a prerelease.
+        if host_version.pre.as_str().starts_with("nightly.") && host_version.patch > 0 {
+            host_version.pre = semver::Prerelease::EMPTY;
+            host_version.patch -= 1;
+        }
         if req.matches(&host_version) {
             Ok(())
         } else {
-            Err(format!(
-                "plugin requires aoe {req}; this host is {host_version}"
-            ))
+            Err(format!("plugin requires aoe {req}; this host is {host}"))
         }
     }
 
@@ -729,6 +991,13 @@ impl PluginManifest {
             .iter()
             .find(|u| u.slot == UiSlot::Page && u.id == id)
             .and_then(|u| u.entry.as_deref())
+    }
+
+    /// Whether page `id` opted in to receive deep-link values.
+    pub fn page_deep_link(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
@@ -748,6 +1017,19 @@ impl PluginManifest {
         );
         check(!self.version.is_empty(), "version must not be empty".into());
         check(!self.name.is_empty(), "name must not be empty".into());
+        let runtime_has_worker = self.runtime.is_none()
+            || self
+                .capabilities
+                .iter()
+                .any(|capability| capability.as_str() == "runtime.worker");
+        check(
+            runtime_has_worker,
+            if runtime_has_worker {
+                String::new()
+            } else {
+                "runtime requires the `runtime.worker` capability".into()
+            },
+        );
 
         if let Some(RuntimeSpec::Command {
             command,
@@ -950,6 +1232,82 @@ impl PluginManifest {
                 format!("status[{i}].id must not be empty"),
             );
         }
+        let mut integration_tools = std::collections::HashSet::new();
+        let status_integration = self
+            .capabilities
+            .iter()
+            .any(|capability| capability.as_str() == "session.integration");
+        for (i, integration) in self.agent_integrations.iter().enumerate() {
+            validate_agent_declaration(i, integration, status_integration, &mut check);
+            check(
+                self.api_version >= 21
+                    || (integration.launch.is_none()
+                        && integration.detection.is_none()
+                        && integration.reply_fallback.is_none()),
+                format!("agent_integrations[{i}] declarations require api_version >= 21"),
+            );
+            check(
+                if status_integration {
+                    !integration.provider_versions.is_empty()
+                        && integration.provider_versions.iter().all(|range| {
+                            !range.trim().is_empty() && semver::VersionReq::parse(range).is_ok()
+                        })
+                } else {
+                    integration.provider_versions.is_empty()
+                },
+                format!(
+                    "agent_integrations[{i}].provider_versions must be empty for launch-only agents or valid semver requirements for status integrations"
+                ),
+            );
+            check(
+                !integration.tool.is_empty()
+                    && integration.tool.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'
+                    }),
+                format!("agent_integrations[{i}].tool must be a nonempty lowercase agent id"),
+            );
+            check(
+                integration
+                    .command
+                    .as_ref()
+                    .is_none_or(|command| !command.trim().is_empty()),
+                format!("agent_integrations[{i}].command must not be blank"),
+            );
+            if let Some(command) = integration
+                .command
+                .as_deref()
+                .filter(|command| !command.trim().is_empty())
+            {
+                check(
+                    crate::agent_integration::launch_prefix(command).is_some(),
+                    format!(
+                        "agent_integrations[{i}].command {command:?} must start with literal \
+                         NAME=value assignments and a literal executable that does not begin \
+                         with `-`; quotes, backslashes, `$`, backticks, `~`, `#`, empty words, \
+                         invalid assignment names, command separators, redirections, globs, \
+                         braces and whitespace other than single spaces or tabs are not \
+                         supported there (arguments after the executable are free-form)"
+                    ),
+                );
+            }
+            check(
+                integration_tools.insert(integration.tool.as_str()),
+                format!(
+                    "agent_integrations must not repeat tool {:?}",
+                    integration.tool
+                ),
+            );
+        }
+        if self
+            .agent_integrations
+            .iter()
+            .any(|integration| integration.replies || !integration.provider_versions.is_empty())
+        {
+            check(
+                status_integration,
+                "provider status integrations require the session.integration capability".into(),
+            );
+        }
         check(
             self.screenshots.len() <= MAX_SCREENSHOTS,
             format!(
@@ -1081,6 +1439,31 @@ impl PluginManifest {
                 "header-start UI slots require api_version >= 17".into(),
             );
         }
+        if self.api_version < 18 {
+            check(
+                self.settings.iter().all(|s| !s.per_project),
+                "per_project settings require api_version >= 18".into(),
+            );
+        }
+        if self.api_version < 19 {
+            check(
+                self.agent_integrations.is_empty(),
+                "agent_integrations require api_version >= 19".into(),
+            );
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.integration"),
+                "the session.integration capability requires api_version >= 19".into(),
+            );
+        }
+        if self.api_version < 20 {
+            check(
+                self.ui.iter().all(|u| !u.deep_link),
+                "deep_link requires api_version >= 20".into(),
+            );
+        }
         for key in self.setting_defaults.keys() {
             check(
                 key.contains('.') && !key.starts_with('.') && !key.ends_with('.'),
@@ -1092,8 +1475,10 @@ impl PluginManifest {
             check(!u.id.is_empty(), format!("ui[{i}].id must not be empty"));
             if u.slot != UiSlot::Page {
                 check(
-                    u.title.is_none() && u.icon.is_none() && u.entry.is_none(),
-                    format!("ui[{i}]: title, icon and entry are only valid on a page slot"),
+                    u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
+                    format!(
+                        "ui[{i}]: title, icon, entry and deep_link are only valid on a page slot"
+                    ),
                 );
                 continue;
             }
@@ -1286,6 +1671,22 @@ mod tests {
     }
 
     #[test]
+    fn per_project_setting_requires_api_version_18() {
+        let toml = |v: u32| {
+            format!(
+                "{HEAD}{v}\n\n[[settings]]\nkey = \"depth\"\ntype = \"integer\"\nper_project = true\n"
+            )
+        };
+        rejects(&[(
+            "per_project below v18",
+            toml(17),
+            "per_project settings require api_version >= 18",
+        )]);
+        let m = PluginManifest::from_toml_str(&toml(18)).expect("per_project parses from v18");
+        assert!(m.settings[0].per_project);
+    }
+
+    #[test]
     fn header_start_slot_requires_api_version_17() {
         let toml = |v: u32| format!("{HEAD}{v}\n\n[[ui]]\nslot = \"header-start\"\nid = \"h\"\n");
         rejects(&[(
@@ -1371,6 +1772,48 @@ mod tests {
                 "only valid on a page slot",
             ),
         ]);
+    }
+
+    #[test]
+    fn page_deep_link_is_a_page_only_opt_in_and_values_are_checked() {
+        let page = |extra: &str| {
+            format!(
+                "{HEAD}20\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        let m = PluginManifest::from_toml_str(&page("deep_link = true\n")).expect("parses");
+        assert!(m.page_deep_link("b"));
+        let m = PluginManifest::from_toml_str(&page("")).expect("parses");
+        assert!(!m.page_deep_link("b"));
+        assert!(!m.page_deep_link("other"));
+        rejects(&[(
+            "deep_link on another slot",
+            format!("{HEAD}20\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\ndeep_link = true\n"),
+            "only valid on a page slot",
+        )]);
+        rejects(&[(
+            "deep_link before api_version 20",
+            format!(
+                "{HEAD}19\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\ndeep_link = true\n"
+            ),
+            "deep_link requires api_version >= 20",
+        )]);
+
+        for ok in ["a", "abc-123_.~X", &"a".repeat(128)] {
+            assert!(deep_link_value_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a b",
+            "a/b",
+            "a?b",
+            "a&b",
+            "a%20b",
+            "é",
+            &"a".repeat(129),
+        ] {
+            assert!(!deep_link_value_ok(bad), "{bad:?}");
+        }
     }
 
     #[test]

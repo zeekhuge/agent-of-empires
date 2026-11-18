@@ -1,6 +1,6 @@
 //! Test-only constructors that integration tests in `tests/` need to drive
-//! `reload_state_instances_from_disk` and the dynamic-profile-rewire helpers without going
-//! through the full daemon.
+//! `reload_state_instances_from_disk` and the dynamic-profile-rewire helpers
+//! without going through the full daemon.
 
 use super::*;
 use crate::file_watch::FileWatchService;
@@ -9,12 +9,62 @@ use crate::server::rate_limit::RateLimiter;
 use crate::session::Instance;
 use crate::session::Storage;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
-use tokio_util::sync::CancellationToken;
 
-/// Build a minimal `Arc<AppState>` for helper-equivalence tests.
+/// Excludes environment changes; drop owned roots before this guard.
+pub struct RuntimeEnvGuard {
+    previous: Option<OsString>,
+    previous_home: Option<OsString>,
+    _lock: Option<MutexGuard<'static, ()>>,
+}
+
+impl RuntimeEnvGuard {
+    /// Keep macOS legacy discovery inside the owned fixture too.
+    pub fn set(value: &Path) -> Self {
+        let mut guard = Self::read_lock();
+        guard.bind(value);
+        guard
+    }
+
+    /// Acquire before selecting an environment-derived temporary parent.
+    pub fn read_lock() -> Self {
+        let lock = crate::test_env_lock::acquire_env_lock(|| {});
+        Self {
+            previous: std::env::var_os("XDG_CONFIG_HOME"),
+            previous_home: std::env::var_os("HOME"),
+            _lock: lock,
+        }
+    }
+
+    /// Change the fixture root without releasing exclusion or its original restore state.
+    pub fn bind(&mut self, value: &Path) {
+        std::env::set_var("HOME", value);
+        std::env::set_var("XDG_CONFIG_HOME", value);
+    }
+}
+
+impl Drop for RuntimeEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match &self.previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        crate::test_env_lock::release_env_lock(self._lock.is_some());
+    }
+}
+
+/// Build a minimal `Arc<AppState>` for helper-equivalence tests. Most
+/// fields are seeded with empty / default values; only `instances`,
+/// `recently_restarted`, and the file-watch trio are real. Acp
+/// fields are stubbed because the helper's acp overlay reads them.
 pub fn build_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
     build_test_app_state_with_policy(prior, Vec::new(), Vec::new(), None)
 }
@@ -28,6 +78,7 @@ pub fn build_test_app_state_cityhall(prior: Vec<Instance>) -> Arc<AppState> {
         Vec::new(),
         None,
         true,
+        |_| {},
         std::convert::identity,
     )
 }
@@ -47,7 +98,63 @@ pub fn build_test_app_state_with_policy(
         allowed_origins,
         token,
         false,
+        |_| {},
         std::convert::identity,
+    )
+}
+
+pub fn build_test_app_state_with_policy_configured(
+    prior: Vec<Instance>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    token: Option<String>,
+    configure: impl FnOnce(&mut AppState),
+) -> Arc<AppState> {
+    build_test_app_state_impl(
+        prior,
+        allowed_hosts,
+        allowed_origins,
+        token,
+        false,
+        configure,
+        std::convert::identity,
+    )
+}
+
+pub fn build_test_app_state_configured(
+    prior: Vec<Instance>,
+    configure: impl FnOnce(&mut AppState),
+) -> Arc<AppState> {
+    build_test_app_state_impl(
+        prior,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        configure,
+        std::convert::identity,
+    )
+}
+
+/// A state for ingress tests: optional bearer token and passphrase login, with the
+/// plaintext-remote gate and proxy mode set explicitly.
+pub fn build_test_app_state_ingress(
+    token: Option<String>,
+    passphrase: Option<&str>,
+    proxy_mode: bool,
+    allow_plaintext_remote: bool,
+) -> Arc<AppState> {
+    build_test_app_state_with_policy_configured(
+        Vec::new(),
+        vec!["localhost".to_string()],
+        vec!["http://localhost:8080".to_string()],
+        token,
+        |state| {
+            state.login_manager = Arc::new(login::LoginManager::new(passphrase));
+            state.behind_tunnel = proxy_mode;
+            state.trust_cf_header = proxy_mode;
+            state.allow_plaintext_remote = allow_plaintext_remote;
+        },
     )
 }
 
@@ -58,36 +165,69 @@ pub(crate) fn build_test_app_state_with_launcher(
     prior: Vec<Instance>,
     launcher: crate::acp::supervisor::Launcher,
 ) -> Arc<AppState> {
-    build_test_app_state_impl(prior, Vec::new(), Vec::new(), None, false, |s| {
-        s.with_launcher(launcher)
-    })
+    build_test_app_state_impl(
+        prior,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        |_| {},
+        |s| s.with_launcher(launcher),
+    )
 }
 
-fn build_test_app_state_impl(
+pub(crate) fn build_test_app_state_impl(
     prior: Vec<Instance>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     token: Option<String>,
     cityhall_mode: bool,
+    configure: impl FnOnce(&mut AppState),
     customize: impl FnOnce(
         crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
     )
         -> crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
 ) -> Arc<AppState> {
-    let app_dir = tempfile::tempdir().expect("tempdir");
-    let acp_db = app_dir.path().join("acp_events.db");
-    let event_store =
-        Arc::new(crate::acp::event_store::EventStore::open(&acp_db, 100).expect("event store"));
+    build_test_app_state_impl_with_event_store(
+        prior,
+        allowed_hosts,
+        allowed_origins,
+        token,
+        None,
+        |state| {
+            state.cityhall_mode = cityhall_mode;
+            configure(state);
+        },
+        customize,
+    )
+}
+
+pub(crate) fn build_test_app_state_impl_with_event_store(
+    prior: Vec<Instance>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    token: Option<String>,
+    event_store: Option<Arc<crate::acp::event_store::EventStore>>,
+    configure: impl FnOnce(&mut AppState),
+    customize: impl FnOnce(
+        crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
+    )
+        -> crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
+) -> Arc<AppState> {
+    let event_store = event_store.unwrap_or_else(|| {
+        Arc::new(crate::acp::event_store::EventStore::temporary_for_test(100).expect("event store"))
+    });
     let acp_events_tx = broadcast::channel::<AcpBroadcastFrame>(8).0;
     let acp_control_cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
-    let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink {
-        tx: acp_events_tx.clone(),
-        event_store: event_store.clone(),
-        control_cache: acp_control_cache.clone(),
-    });
-    let supervisor = std::sync::Arc::new(customize(
-        crate::acp::supervisor::Supervisor::with_capacity(sink, 1),
+    let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink::new(
+        acp_events_tx.clone(),
+        event_store.clone(),
+        acp_control_cache.clone(),
     ));
+    let supervisor = std::sync::Arc::new(
+        customize(crate::acp::supervisor::Supervisor::with_capacity(sink, 1))
+            .with_native_admission(),
+    );
     let instances = Arc::new(RwLock::new(prior));
     let instance_locks = Arc::new(RwLock::new(HashMap::new()));
     let idempotency_locks = Arc::new(RwLock::new(HashMap::new()));
@@ -106,16 +246,37 @@ fn build_test_app_state_impl(
             control_cache: acp_control_cache.clone(),
         },
     ));
-    Arc::new(AppState {
-        profile: "test".to_string(),
+    let shutdown = session_service.work.shutdown.clone();
+    let mut state = AppState {
+        profile: "test".to_owned().into(),
+        core_only: false,
         read_only: false,
-        cityhall_mode,
+        cityhall_mode: false,
         instances,
+        profile_namespace: Arc::new(RwLock::new(())),
+        publication: Arc::new(RwLock::new(())),
+        reload_lane: tokio::sync::Mutex::new(()),
+        canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
+            default_profile: "test".into(),
+            ..Default::default()
+        }),
+        canonical_health: RwLock::new(crate::daemon::RuntimeHealth::Healthy),
+        canonical_diagnostics: Default::default(),
+        runtime: super::runtime::NativeRuntime::new(
+            "test".into(),
+            None,
+            session_service.work.clone(),
+        ),
+        runtime_read_cache: Default::default(),
         session_service,
         token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
         login_manager: Arc::new(login::LoginManager::new(None)),
+        passkey_manager: Arc::new(super::passkeys::PasskeyManager::in_memory()),
         rate_limiter: Arc::new(RateLimiter::new()),
         behind_tunnel: false,
+        trust_cf_header: false,
+        // Handler tests drive requests from arbitrary peers; the 426 gate has its own tests.
+        allow_plaintext_remote: true,
         auth_mode: "none",
         serve_mode: "local",
         allowed_hosts,
@@ -133,6 +294,9 @@ fn build_test_app_state_impl(
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
+        runtime_read_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::server::runtime_ws::RUNTIME_READ_CONCURRENCY,
+        )),
         recently_restarted: crate::session::recovery::new_recently_restarted(),
         mutation_epoch: Arc::clone(&mutation_epoch),
         recovery_pending: crate::session::recovery::new_recovery_pending(),
@@ -144,6 +308,7 @@ fn build_test_app_state_impl(
         changed_files_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         remote_owner_cache: RwLock::new(HashMap::new()),
         status_tx: broadcast::channel(STATUS_CHANNEL_CAPACITY).0,
+        lifecycle: crate::server::lifecycle_feed::LifecycleFeed::new(),
         acp_events_tx,
         acp_event_store: event_store,
         acp_control_cache,
@@ -162,11 +327,38 @@ fn build_test_app_state_impl(
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
         acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
-        shutdown: CancellationToken::new(),
+        shutdown,
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-    })
+    };
+    configure(&mut state);
+    let state = Arc::new(state);
+    state.session_service.bind_native_state(&state);
+    state
+}
+
+pub async fn refresh_canonical_metadata_for_test(state: &Arc<AppState>) {
+    let loaded = super::reload::load_all_profiles(&state.file_watch).expect("load profiles");
+    *state.canonical_metadata.write().await = loaded.metadata;
+}
+
+/// Accept fixture disk rows and component health through the normal reload commit.
+pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
+    let read_epoch = state
+        .mutation_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let (loaded, metadata) = super::reload::load_profiles_for_reload(&state.file_watch);
+    super::reload::reload_state_instances_from_disk(
+        state,
+        loaded,
+        Vec::new(),
+        super::state::StatusSource::DiskOnly,
+        read_epoch,
+        metadata,
+        Default::default(),
+    )
+    .await;
 }
 
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {
@@ -180,8 +372,14 @@ pub fn attach_session_id_update_for_test(inst: &mut Instance, sid: &str) {
         inst.active_execution.clone(),
     );
     poller.inject_test_update(&inst.id, sid);
-    inst.session_id_poller = Some(Arc::new(std::sync::Mutex::new(poller)));
+    inst.capture_poller
+        .set_handle(Some(Arc::new(std::sync::Mutex::new(poller))));
 }
+
+/// The Contract Pack's recording entry point, re-exported because
+/// `runtime_ws` itself is crate-private and the recorder is an out-of-process
+/// tool: it rewrites committed transcripts, so it lives in `tests/`.
+pub use super::runtime_ws::{record_exchange, RecordedExchange, RecordedOwner, RecordingPins};
 
 pub fn seed_instances_on_disk_for_test(profile: &str, insts: Vec<Instance>) {
     let storage = Storage::new_unwatched(profile).expect("storage");
@@ -191,6 +389,15 @@ pub fn seed_instances_on_disk_for_test(profile: &str, insts: Vec<Instance>) {
             Ok(())
         })
         .expect("seed sessions.json");
+}
+
+/// Make storage for `profile` fail on every write: a plain file where its directory belongs.
+pub fn block_profile_storage_for_test(profile: &str) {
+    let dir = crate::session::get_app_dir()
+        .expect("app dir")
+        .join("profiles");
+    std::fs::create_dir_all(&dir).expect("profiles dir");
+    std::fs::write(dir.join(profile), b"").expect("block profile");
 }
 
 pub fn load_instances_from_disk_for_test(profile: &str) -> Vec<Instance> {
@@ -212,9 +419,7 @@ pub async fn disk_watch_handle_count(state: &Arc<AppState>) -> usize {
     state.disk_watch_handles.lock().await.len()
 }
 
-pub use super::api::system::{
-    create_profile, delete_profile, rename_profile, CreateProfileBody, RenameProfileBody,
-};
+pub use super::api::system::{create_profile, delete_profile, rename_profile};
 
 pub async fn add_profile_disk_watch(state: &Arc<AppState>, profile: &str) {
     super::add_profile_disk_watch(state, profile).await
@@ -224,14 +429,40 @@ pub async fn rename_profile_disk_watch(state: &Arc<AppState>, old: &str, new: &s
     super::rename_profile_disk_watch(state, old, new).await
 }
 
-/// Replace the `Arc<FileWatchService>` on a unique-Arc'd `AppState`.
+/// Configure both collaborators before binding the native runtime.
 pub fn replace_file_watch(state: &mut AppState, fw: Arc<crate::file_watch::FileWatchService>) {
+    Arc::get_mut(&mut state.session_service)
+        .expect("configure session service before sharing it")
+        .file_watch = fw.clone();
     state.file_watch = fw;
 }
 
-/// Read the current `Arc<FileWatchService>` for tests asserting on `subscriber_count`.
+/// Read the current `Arc<FileWatchService>` for tests asserting on
+/// `subscriber_count`. The Arc clone is cheap.
 pub fn file_watch(state: &AppState) -> Arc<crate::file_watch::FileWatchService> {
     state.file_watch.clone()
+}
+
+pub async fn reload_disk_snapshot_at_epoch_for_test(
+    state: &Arc<AppState>,
+    fresh: Vec<Instance>,
+    read_epoch: u64,
+) {
+    let metadata = state.canonical_metadata.read().await.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::reload::reload_state_instances_from_disk(
+            state,
+            fresh.into(),
+            Vec::new(),
+            super::state::StatusSource::DiskOnly,
+            read_epoch,
+            Ok(metadata),
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("disk snapshot reload did not finish within 30 seconds");
 }
 
 pub async fn reload_disk_only_for_test(
@@ -242,14 +473,21 @@ pub async fn reload_disk_only_for_test(
     let read_epoch = state
         .mutation_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
-    super::reload::reload_state_instances_from_disk(
-        state,
-        fresh,
-        live_worker_records,
-        super::state::StatusSource::DiskOnly,
-        read_epoch,
+    let metadata = state.canonical_metadata.read().await.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::reload::reload_state_instances_from_disk(
+            state,
+            fresh.into(),
+            live_worker_records,
+            super::state::StatusSource::DiskOnly,
+            read_epoch,
+            Ok(metadata),
+            Default::default(),
+        ),
     )
     .await
+    .expect("disk-only reload did not finish within 30 seconds");
 }
 
 pub async fn reload_tmux_applied_for_test(
@@ -260,14 +498,21 @@ pub async fn reload_tmux_applied_for_test(
     let read_epoch = state
         .mutation_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
-    super::reload::reload_state_instances_from_disk(
-        state,
-        fresh,
-        live_worker_records,
-        super::state::StatusSource::TmuxApplied,
-        read_epoch,
+    let metadata = state.canonical_metadata.read().await.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::reload::reload_state_instances_from_disk(
+            state,
+            fresh.into(),
+            live_worker_records,
+            super::state::StatusSource::TmuxApplied,
+            read_epoch,
+            Ok(metadata),
+            Default::default(),
+        ),
     )
     .await
+    .expect("Tmux-applied reload did not finish within 30 seconds");
 }
 
 /// Install a global `before_session` hook that creates `<label>-ready` in `dir` and blocks
@@ -311,6 +556,31 @@ pub(crate) fn counting_failing_launcher() -> (
     (launcher, launches)
 }
 
+/// A launcher that hands back a fake worker that accepts commands, keeping the
+/// event senders alive so the drains never see a close.
+#[cfg(test)]
+pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
+    let senders: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::acp::state::Event>>>> =
+        Default::default();
+    Arc::new(move |_config, id| {
+        let senders = Arc::clone(&senders);
+        Box::pin(async move {
+            let (client, tx, _cmds) =
+                crate::acp::acp_client::AcpClient::fake_for_test_cmd_recording(id);
+            senders.lock().unwrap().push(tx);
+            Ok(client)
+        })
+    })
+}
+
+/// Fail writes to this profile's sessions file while retaining readable rows.
+#[cfg(test)]
+pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {
+    Storage::new_unwatched(profile)
+        .expect("storage")
+        .fail_writes_for_test()
+}
+
 /// Once the blocking hook signals `ready`, archive the stored rows matching `is_target` under
 /// their lifecycle lock, as `aoe session archive --no-kill` does, then release the hook.
 /// Returns whether the hook ran and a row was archived; the hook is released either way.
@@ -344,4 +614,64 @@ pub(crate) async fn archive_while_hook_waits(
     }
     std::fs::write(release, b"release").expect("release hook");
     target.is_some()
+}
+
+/// Serve a fixture router through the real owner-authenticated private listener.
+pub async fn serve_owner_router_for_test(
+    socket: &std::path::Path,
+    router: axum::Router,
+) -> tokio::task::JoinHandle<()> {
+    let (listener, lease) = super::peer::bind_private(socket)
+        .await
+        .expect("fixture private listener");
+    tokio::spawn(async move {
+        let _lease = lease;
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+        )
+        .await
+        .expect("fixture owner server");
+    })
+}
+
+/// Everything `f` logs through a plain fmt layer, so tests can assert on the rendered line.
+#[cfg(test)]
+pub fn capture_log(f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(src);
+            Ok(src.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer = buf.clone();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(move || Buf(writer.clone()))
+        .with_ansi(false);
+    tracing::subscriber::with_default(
+        tracing_subscriber::registry::Registry::default().with(layer),
+        f,
+    );
+    let out = buf.lock().unwrap().clone();
+    String::from_utf8(out).unwrap()
+}
+
+/// A launcher whose agent rejects `initialize` for want of a login, as the connection task
+/// reports it before the handshake completes.
+#[cfg(test)]
+pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
+    Arc::new(|_config, _id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
+                "ACP connection failed: Authentication required".into(),
+            ))
+        })
+    })
 }

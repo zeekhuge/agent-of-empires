@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::info;
+use tracing::{debug, info, warn};
 
 use super::launch::{apply_mode, set_spawn_model};
 use super::{
@@ -151,6 +151,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Cancel the current turn; an already-exited agent has no turn to cancel.
     pub async fn cancel_prompt(&self, session_id: &str) -> Result<(), SupervisorError> {
+        debug!(target: "acp.supervisor", session = %session_id, "turn cancel requested");
         let client = self.ready_client(session_id).await?;
         match client.cancel_prompt().await {
             Ok(()) | Err(AcpError::AgentExited) => Ok(()),
@@ -158,10 +159,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// Cancel one subagent of the session; the root turn keeps running. False
+    /// when the child is unknown or did not advertise `cancel`.
+    pub async fn cancel_subagent(
+        &self,
+        session_id: &str,
+        child_id: &str,
+    ) -> Result<bool, SupervisorError> {
+        debug!(target: "acp.supervisor", session = %session_id, child = %child_id, "subagent cancel requested");
+        let client = self.ready_client(session_id).await?;
+        match client.cancel_child(child_id).await {
+            Ok(sent) => Ok(sent),
+            Err(AcpError::AgentExited) => Ok(false),
+            Err(e) => Err(SupervisorError::Acp(e)),
+        }
+    }
+
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
-        if let Ok(client) = self.client_for_session(session_id).await {
-            let _ = client.force_cancel().await;
+        debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
+        let delivered = match self.client_for_session(session_id).await {
+            Ok(client) => client.force_cancel().await.map_err(SupervisorError::Acp),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = delivered {
+            warn!(target: "acp.supervisor", session = %session_id, %error, "force stop: cancel not delivered");
         }
         self.publish_next(
             session_id,
@@ -182,9 +204,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         config_id: &str,
         value: &str,
+        remember: bool,
     ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        client.set_config_option(config_id, value).await?;
+        client.set_config_option(config_id, value, remember).await?;
         Ok(())
     }
 
@@ -199,6 +222,27 @@ impl<S: BroadcastSink> Supervisor<S> {
             .map(|h| &mut h.kind)
         {
             set_spawn_model(spawn_config, Some(model.to_string()));
+        }
+    }
+
+    /// A watchdog respawn clones the cached spawn config, which a live
+    /// `model_config` pick never reaches.
+    pub async fn refresh_cached_model_config(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) {
+        if let Some(WorkerKind::Runner { spawn_config }) = self
+            .workers
+            .lock()
+            .await
+            .get_mut(session_id)
+            .map(|h| &mut h.kind)
+        {
+            spawn_config
+                .default_model_config
+                .insert(config_id.to_string(), value.to_string());
         }
     }
 

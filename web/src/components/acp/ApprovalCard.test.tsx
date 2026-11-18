@@ -2,15 +2,38 @@
 // The card is the only UI gate before a destructive tool runs, so hold semantics are pinned closely.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
+import { AcpFileRefContext } from "./AcpFileRefContext";
 import { ApprovalCard } from "./ApprovalCard";
 import type { Approval, ApprovalOption } from "../../lib/acpTypes";
 
+const connection = vi.hoisted(() => ({ down: false }));
 vi.mock("../../lib/connectionState", () => ({
-  useServerDown: () => false,
+  useServerDown: () => connection.down,
   OFFLINE_TITLE: "Disconnected",
 }));
+
+// The primitive needs a message context; the plan modal's own wiring is under test.
+vi.mock("./Markdown", async () => {
+  const { useAcpFileRef } = await import("./AcpFileRefContext");
+  return {
+    // A "LINK" in the text stands in for an in-repo file link in the rendered plan.
+    Markdown: ({ text }: { text: string }) => {
+      const { onOpenFileRef } = useAcpFileRef();
+      return (
+        <div data-testid="plan-rendered">
+          {text}
+          {text.includes("LINK") && (
+            <a href="#plan-file" onClick={() => onOpenFileRef?.({ path: "/repo/PLAN.md" })}>
+              plan file
+            </a>
+          )}
+        </div>
+      );
+    },
+  };
+});
 
 function makeApproval(over: Partial<Approval> = {}, args: unknown = { command: "ls -al" }, name = "Bash"): Approval {
   return {
@@ -44,7 +67,15 @@ const hold = (el: HTMLElement, ms: number, start: "mouseDown" | "touchStart" = "
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  connection.down = false;
 });
+
+const flush = () => act(async () => {});
+// jsdom drops `scaleX(0)`, so an unset transform reads as an empty fill.
+const fill = (button: HTMLElement) =>
+  Number(
+    /scaleX\(([\d.]+)\)/.exec(button.querySelector<HTMLElement>('span[aria-hidden="true"]')!.style.transform)?.[1] ?? 0,
+  );
 
 describe("ApprovalCard args", () => {
   it("renders the chrome and a collapsed command preview with actions reachable", () => {
@@ -107,12 +138,45 @@ describe("ApprovalCard decisions", () => {
     expect(onResolve).toHaveBeenCalledWith(decision, undefined);
   });
 
-  it("shows the rolled-back message when onResolve rejects", async () => {
-    mount(makeApproval(), vi.fn().mockRejectedValue(new Error("network")));
-    await act(async () => {
-      fireEvent.click(screen.getByText("Allow"));
-    });
-    expect(screen.getByText(/Could not reach the server/i)).toBeTruthy();
+  it("returns to a retryable state when onResolve rejects", async () => {
+    const onResolve = mount(
+      makeApproval(),
+      vi.fn().mockRejectedValueOnce(new Error("500")).mockResolvedValue(undefined),
+    );
+    const allow = screen.getByRole("button", { name: "Allow" });
+    fireEvent.click(allow);
+    expect(allow).toHaveProperty("disabled", true);
+    await flush();
+    expect(screen.getByText(/Could not submit/i)).toBeTruthy();
+    expect(allow).toHaveProperty("disabled", false);
+    fireEvent.click(allow);
+    expect(onResolve).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["the trio", makeApproval(), ["Allow", "Always", "Deny"]],
+    ["a destructive approval", makeApproval({ destructive: true }), ["Hold to allow", "Deny"]],
+    [
+      "an answer list",
+      makeApproval({
+        choice: true,
+        options: [
+          { option_id: "a", name: "Answer A", kind: "allow_once" },
+          { option_id: "b", name: "Answer B", kind: "allow_once" },
+        ],
+      }),
+      ["Answer A", "Answer B", "Dismiss"],
+    ],
+  ])("disables and dims %s while the server is down", (_label, approval, names) => {
+    connection.down = true;
+    const onResolve = mount(approval);
+    for (const name of names) {
+      const button = screen.getByRole("button", { name: new RegExp(name) });
+      expect(button).toHaveProperty("disabled", true);
+      expect(button.className).toContain("opacity-50");
+      fireEvent.click(button);
+    }
+    expect(onResolve).not.toHaveBeenCalled();
   });
 
   describe("destructive", () => {
@@ -131,6 +195,90 @@ describe("ApprovalCard decisions", () => {
       expect(onResolve).not.toHaveBeenCalled();
       hold(button, 800);
       expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", undefined);
+    });
+
+    it.each([" ", "Enter"])("allows from the keyboard after an 800ms %j hold, ignoring key repeat", (key) => {
+      const onResolve = mount(makeApproval({ destructive: true }));
+      const button = screen.getByRole("button", { name: /Hold to allow/ });
+      fireEvent.keyDown(button, { key });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(fill(button)).toBeCloseTo(0.49, 1);
+      fireEvent.keyUp(button, { key });
+      expect(fill(button)).toBe(0);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onResolve).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(button, { key });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      fireEvent.keyDown(button, { key, repeat: true });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", undefined);
+    });
+
+    it("cancels a keyboard hold when focus leaves, and ignores other keys", () => {
+      const onResolve = mount(makeApproval({ destructive: true }));
+      const button = screen.getByRole("button", { name: /Hold to allow/ });
+      fireEvent.keyDown(button, { key: "a" });
+      fireEvent.keyDown(button, { key: "Enter" });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(fill(button)).toBeGreaterThan(0);
+      fireEvent.blur(button);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onResolve).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["keyboard", "window blur"],
+      ["mouse", "window blur"],
+      ["keyboard", "page hidden"],
+    ])("cancels a %s hold on %s, where the release never reaches the card", (input, end) => {
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const onResolve = mount(makeApproval({ destructive: true }));
+      const button = screen.getByRole("button", { name: /Hold to allow/ });
+      if (input === "keyboard") fireEvent.keyDown(button, { key: " " });
+      else fireEvent.mouseDown(button);
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      fireEvent(document, new Event("visibilitychange"));
+      expect(fill(button)).toBeGreaterThan(0);
+      if (end === "window blur") fireEvent.blur(window);
+      else {
+        hidden.mockReturnValue(true);
+        fireEvent(document, new Event("visibilitychange"));
+      }
+      expect(fill(button)).toBe(0);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onResolve).not.toHaveBeenCalled();
+      hidden.mockRestore();
+    });
+
+    it("can hold again after a rejected submit", async () => {
+      const onResolve = mount(
+        makeApproval({ destructive: true }),
+        vi.fn().mockRejectedValueOnce(new Error("500")).mockResolvedValue(undefined),
+      );
+      const button = screen.getByRole("button", { name: /Hold to allow/ });
+      hold(button, 800);
+      await flush();
+      expect(button).toHaveProperty("disabled", false);
+      fireEvent.mouseUp(button);
+      hold(button, 800);
+      expect(onResolve).toHaveBeenCalledTimes(2);
     });
 
     it("denies without a hold", () => {
@@ -237,10 +385,256 @@ describe("ApprovalCard option lists", () => {
       expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
     });
 
+    it("answers from the keyboard with the held option, and an early release cancels", () => {
+      const onResolve = destructive();
+      const logs = option("Delete only logs");
+      fireEvent.keyDown(logs, { key: " " });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(fill(logs)).toBeCloseTo(0.49, 1);
+      fireEvent.keyUp(logs, { key: " " });
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onResolve).not.toHaveBeenCalled();
+      fireEvent.keyDown(logs, { key: "Enter" });
+      act(() => {
+        vi.advanceTimersByTime(800);
+      });
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
+    });
+
     it("keeps Dismiss a single click", () => {
       const onResolve = destructive();
       fireEvent.click(screen.getByText("Dismiss"));
       expect(onResolve).toHaveBeenCalledWith("Cancelled", undefined);
     });
+  });
+});
+
+describe("ApprovalCard plan viewer", () => {
+  const PLAN = "# Plan\n\nProse with no bullets";
+  const withPlan = () => makeApproval({ plan: PLAN }, "{ truncated json", "Ready to code?");
+
+  it("offers the plan only when the approval carries one, even if the args preview is unparsable", () => {
+    mount(makeApproval());
+    expect(screen.queryByText("View plan")).toBeNull();
+    cleanup();
+    mount(withPlan());
+    expect(screen.getByText("View plan")).toBeTruthy();
+  });
+
+  it("switches between the rendered and raw plan, and closing resolves nothing", () => {
+    const onResolve = mount(withPlan());
+    fireEvent.click(screen.getByText("View plan"));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByTestId("plan-rendered").textContent).toBe(PLAN);
+
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Raw" }));
+    expect(within(dialog).queryByTestId("plan-rendered")).toBeNull();
+    expect(within(dialog).getByText(/Prose with no bullets/).tagName).toBe("PRE");
+
+    fireEvent.click(within(dialog).getByText("Close"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
+  it("orders the modal footer like the card", () => {
+    const footer = () =>
+      within(screen.getByRole("dialog"))
+        .getAllByRole("button")
+        .map((b) => b.textContent)
+        .filter((t) => t && !["Rendered", "Raw", ""].includes(t));
+    mount(withPlan());
+    fireEvent.click(screen.getByText("View plan"));
+    expect(footer()).toEqual(["Close", "Allow", "Always", "Deny"]);
+    cleanup();
+    mount(
+      makeApproval({
+        plan: PLAN,
+        choice: true,
+        options: [
+          { option_id: "go", name: "Go", kind: "allow_once" },
+          { option_id: "wait", name: "Keep planning", kind: "allow_once" },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByText("View plan"));
+    expect(footer()).toEqual(["Close", "Go", "Keep planning", "Dismiss"]);
+  });
+
+  it("resolves from the modal footer with the card's decisions", () => {
+    for (const [label, decision] of [
+      ["Allow", "Allow"],
+      ["Always", "AllowAlways"],
+      ["Deny", "Deny"],
+    ] as const) {
+      const onResolve = mount(withPlan());
+      fireEvent.click(screen.getByText("View plan"));
+      fireEvent.click(within(screen.getByRole("dialog")).getByText(label));
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith(decision, undefined);
+      cleanup();
+    }
+  });
+  it("shows text past the 16 KiB preview cap in both views", () => {
+    const tail = "TAIL-MARKER-PAST-THE-CAP";
+    const long = `${"line of plan\n".repeat(2000)}${tail}`;
+    expect(long.length).toBeGreaterThan(16 * 1024);
+    mount(
+      makeApproval({ plan: long }, `{"plan":"${"line of plan\\n".repeat(1500)}\u2026[truncated]`, "Ready to code?"),
+    );
+    fireEvent.click(screen.getByText("View plan"));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByTestId("plan-rendered").textContent).toContain(tail);
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Raw" }));
+    expect(within(dialog).getByText(/TAIL-MARKER-PAST-THE-CAP/).tagName).toBe("PRE");
+  });
+
+  it("moves focus into the modal, wraps Tab, closes on Escape and restores focus", () => {
+    mount(withPlan());
+    const opener = screen.getByText("View plan");
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole("dialog");
+    const buttons = Array.from(dialog.querySelectorAll("button"));
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    buttons[buttons.length - 1].focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(buttons[0]);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+  it("leaves Tab and Escape to a higher overlay or an inert modal but reclaims plain focus", () => {
+    mount(withPlan());
+    fireEvent.click(screen.getByText("View plan"));
+    const overlay = document.createElement("div");
+    overlay.setAttribute("aria-modal", "true");
+    const other = document.createElement("input");
+    overlay.append(other);
+    document.body.append(overlay);
+    other.focus();
+    for (const init of [{ key: "Tab" }, { key: "Escape" }]) {
+      const ev = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      document.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(screen.queryByRole("dialog")).not.toBeNull();
+    }
+    expect(document.activeElement).toBe(other);
+    overlay.remove();
+
+    const plain = document.createElement("textarea");
+    document.body.append(plain);
+    plain.focus();
+    const reached = vi.fn();
+    plain.addEventListener("keydown", reached);
+    const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    plain.dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(reached).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    plain.focus();
+    fireEvent.keyDown(plain, { key: "Escape" });
+    expect(reached).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    plain.remove();
+    fireEvent.click(screen.getByText("View plan"));
+
+    const dialog = screen.getByRole("dialog");
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("inert", "");
+    dialog.parentElement?.insertBefore(wrapper, dialog);
+    wrapper.append(dialog);
+    (document.activeElement as HTMLElement | null)?.blur();
+    for (const init of [{ key: "Tab" }, { key: "Escape" }]) {
+      const ev = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      document.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(screen.queryByRole("dialog", { hidden: true })).not.toBeNull();
+  });
+  it("binds each plan modal's trap to its own dialog when a covered session keeps one open", () => {
+    const covered = makeApproval({ plan: PLAN, nonce: "n-a" }, "{}", "Ready to code?");
+    const active = makeApproval({ plan: PLAN, nonce: "n-b" }, "{}", "Ready to code?");
+    const { container } = render(
+      <>
+        <div data-testid="covered" inert>
+          <ApprovalCard approval={covered} onResolve={vi.fn()} />
+        </div>
+        <div data-testid="active">
+          <ApprovalCard approval={active} onResolve={vi.fn()} />
+        </div>
+      </>,
+    );
+    for (const id of ["covered", "active"]) {
+      fireEvent.click(within(within(container).getByTestId(id)).getByText("View plan"));
+    }
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(2);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    const left = screen.getAllByRole("dialog", { hidden: true });
+    expect(left).toHaveLength(1);
+    expect(
+      within(container)
+        .getByTestId("covered")
+        .contains(left[0] ?? null),
+    ).toBe(true);
+  });
+  it("moves between the view tabs with the arrow keys and labels the panel", () => {
+    mount(withPlan());
+    fireEvent.click(screen.getByText("View plan"));
+    const dialog = screen.getByRole("dialog");
+    const rendered = within(dialog).getByRole("tab", { name: "Rendered" });
+    const raw = within(dialog).getByRole("tab", { name: "Raw" });
+    expect(rendered.getAttribute("tabindex")).toBe("0");
+    expect(raw.getAttribute("tabindex")).toBe("-1");
+
+    rendered.focus();
+    fireEvent.keyDown(rendered, { key: "ArrowRight" });
+    expect(raw.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(raw);
+    expect(within(dialog).getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(raw.id);
+
+    fireEvent.keyDown(raw, { key: "Home" });
+    expect(rendered.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(rendered);
+  });
+
+  it("answers a choice approval with its option id from the modal", () => {
+    const options: ApprovalOption[] = [
+      { option_id: "a", name: "Plan A", kind: "allow_once" },
+      { option_id: "b", name: "Plan B", kind: "allow_once" },
+    ];
+    for (const [label, decision, optionId] of [
+      ["Plan B", "Allow", "b"],
+      ["Dismiss", "Cancelled", undefined],
+    ] as const) {
+      const onResolve = mount(makeApproval({ plan: PLAN, choice: true, options }, "{}", "Ready to code?"));
+      fireEvent.click(screen.getByText("View plan"));
+      const dialog = screen.getByRole("dialog");
+      expect(within(dialog).queryByText("Deny")).toBeNull();
+      fireEvent.click(within(dialog).getByText(label));
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith(decision, optionId);
+      cleanup();
+    }
+  });
+  it("closes the modal before handing a plan file link to the viewer", () => {
+    const onOpenFileRef = vi.fn();
+    const onResolve = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AcpFileRefContext.Provider value={{ onOpenFileRef }}>
+        <ApprovalCard approval={makeApproval({ plan: "see LINK" })} onResolve={onResolve} />
+      </AcpFileRefContext.Provider>,
+    );
+    fireEvent.click(screen.getByText("View plan"));
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("plan file"));
+    expect(onOpenFileRef).toHaveBeenCalledExactlyOnceWith({ path: "/repo/PLAN.md" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onResolve).not.toHaveBeenCalled();
   });
 });

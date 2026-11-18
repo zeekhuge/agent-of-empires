@@ -16,6 +16,7 @@ pub fn build_approval(tool_call: ToolCall, options: Vec<ApprovalOption>) -> Appr
         destructive,
         choice: is_choice_list(&options),
         options,
+        plan: None,
         requested_at: Utc::now(),
         resolved: None,
     }
@@ -41,6 +42,7 @@ mod tests {
 
     fn tool_call(name: &str, kind: &str, args_preview: &str) -> ToolCall {
         ToolCall {
+            prompt: None,
             id: "tc".into(),
             name: name.into(),
             kind: kind.into(),

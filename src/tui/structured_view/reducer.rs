@@ -29,8 +29,9 @@
 
 use crate::acp::elicitations::ElicitationQuestion;
 use crate::acp::state::{
-    AcpState, AuthStatus, AvailableCommand, DiffPreview, ModeInfo, PlanStepStatus, SessionNotice,
-    SessionUsage,
+    AcpState, AuthStatus, AvailableCommand, ConfigOptionDescriptor, ConfigOptionSwitchFailure,
+    DiffPreview, ModeInfo, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord,
+    SubagentState,
 };
 use crate::acp::transcript::{
     patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
@@ -67,6 +68,12 @@ pub struct AcpTranscript {
     /// Permission modes the agent advertised (`ModesAvailable`). Drives
     /// the `m` mode picker; empty when the agent never announced any.
     pub available_modes: Vec<ModeInfo>,
+    /// Agent-advertised config options; the `model_config` on/off ones (Fast
+    /// mode, Ultracode) drive the `t` toggle picker and the status line.
+    pub config_options: Vec<ConfigOptionDescriptor>,
+    /// The adapter's latest rejection of a config-option pick, until a
+    /// snapshot confirms the value.
+    pub config_option_switch_failed: Option<ConfigOptionSwitchFailure>,
     /// Auth identity the agent reported for itself. `None` when it never
     /// reported, which renders as nothing rather than as logged out.
     pub auth_status: Option<AuthStatus>,
@@ -80,13 +87,12 @@ pub struct AcpTranscript {
     /// Whether the agent is mid-turn. The composer reads it to decide whether
     /// Enter sends now or parks the prompt in the daemon's queue.
     pub turn_active: bool,
-    /// Whether a background sub-agent (async Task) is still outstanding.
-    /// Display-only: unlike `turn_active`, the composer must NOT gate
-    /// send-vs-park on this, since the main turn itself is genuinely idle
-    /// (#4001). Combine with `turn_active` only for the busy spinner;
-    /// Esc-to-cancel reads `turn_active` (via `agent_busy` in mod.rs), never
-    /// this field.
+    /// Outstanding background sub-agents or Bash tasks. Display-only: combine
+    /// with `turn_active` for the busy spinner, never for send-vs-park or Esc.
     pub background_agent_active: bool,
+    background_subagent_active: bool,
+    /// ACP subagents roster; titles and badges the parent tool cards.
+    pub subagents: Vec<SubagentRecord>,
     /// Whether the agent accepts `_session/steering`. When true the composer
     /// sends a mid-turn prompt straight through instead of parking it: the
     /// daemon injects it into the running turn. Re-derived as `false` on a
@@ -205,6 +211,13 @@ pub enum NoteKind {
 }
 
 impl AcpTranscript {
+    /// The advertised Fast mode / Ultracode style on/off options.
+    pub fn toggles(&self) -> impl Iterator<Item = &ConfigOptionDescriptor> {
+        self.config_options
+            .iter()
+            .filter(|o| o.is_model_config_toggle())
+    }
+
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -217,6 +230,8 @@ impl AcpTranscript {
             session_notices: Vec::new(),
             current_mode: None,
             available_modes: Vec::new(),
+            config_options: Vec::new(),
+            config_option_switch_failed: None,
             auth_status: None,
             available_commands: Vec::new(),
             locally_resolved: Vec::new(),
@@ -225,6 +240,8 @@ impl AcpTranscript {
             compacting: false,
             turn_active: false,
             background_agent_active: false,
+            background_subagent_active: false,
+            subagents: Vec::new(),
             usage: None,
             current_plan: Vec::new(),
             lagged: false,
@@ -287,6 +304,17 @@ impl AcpTranscript {
         self.lagged = true;
     }
 
+    /// The newest running subagent that accepts `session/cancel`.
+    pub fn stoppable_subagent(&self) -> Option<&SubagentRecord> {
+        self.subagents.iter().rev().find(|record| {
+            record.cancel_capable
+                && matches!(
+                    record.state,
+                    SubagentState::Running | SubagentState::RequiresAction
+                )
+        })
+    }
+
     /// Adopt the daemon's folded control state, carried by a WS
     /// `reduced_state` frame on connect and after every event. This is the
     /// whole control reduction now: nothing here folds raw events, so the
@@ -311,20 +339,32 @@ impl AcpTranscript {
         }
         self.last_seq = seq;
 
-        self.background_agent_active = state.has_active_background_agent();
+        let holds = |field: &str| unchanged.iter().any(|f| f == field);
+        if !holds("background_agents") {
+            self.background_subagent_active = state
+                .background_agents
+                .iter()
+                .any(|agent| agent.ended_at.is_none());
+        }
+        self.background_agent_active =
+            self.background_subagent_active || !state.background_tasks.is_empty();
+        self.subagents = state.subagents;
         self.agent_name = Some(state.agent.0);
         self.turn_active = state.turn_active;
         self.steering = state.steering;
         self.cancelling = state.cancelling;
         self.compacting = state.compacting;
         self.usage = state.usage;
-        let holds = |field: &str| unchanged.iter().any(|f| f == field);
         if !holds("available_commands") {
             self.available_commands = state.available_commands;
         }
         if !holds("available_modes") {
             self.available_modes = state.available_modes;
         }
+        if !holds("config_options") {
+            self.config_options = state.config_options;
+        }
+        self.config_option_switch_failed = state.config_option_switch_failed;
         self.session_notices = state.session_notices;
         self.current_mode = state.current_mode_id;
         self.auth_status = state.auth_status;
@@ -439,6 +479,7 @@ mod tests {
 
     fn tool(id: &str, name: &str) -> ToolCall {
         ToolCall {
+            prompt: None,
             id: id.into(),
             name: name.into(),
             kind: "execute".into(),
@@ -471,7 +512,8 @@ mod tests {
             Some("claude-opus-5".into()),
         );
         for e in events {
-            s.apply_event(e.clone()).expect("apply ok");
+            s.apply_event(s.last_seq.saturating_add(1), e.clone())
+                .expect("apply ok");
         }
         s
     }
@@ -513,6 +555,7 @@ mod tests {
             destructive: true,
             options: Vec::new(),
             choice: false,
+            plan: None,
             requested_at: Utc::now(),
             resolved: None,
         }
@@ -526,6 +569,7 @@ mod tests {
         let mut t = AcpTranscript::new("s-1");
         let mut s = reduced(&[
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: "go".into(),
                 attachments: vec![],
@@ -555,6 +599,7 @@ mod tests {
                     name: "review".into(),
                     description: "Review".into(),
                     accepts_input: true,
+                    input_hint: None,
                 }],
             },
             Event::PlanUpdated {
@@ -661,6 +706,7 @@ mod tests {
                     name: "review".into(),
                     description: "Review".into(),
                     accepts_input: false,
+                    input_hint: None,
                 }],
             },
             Event::ModesAvailable {
@@ -675,6 +721,14 @@ mod tests {
         t.apply_reduced_state(1, full, &[]);
         assert_eq!(t.available_commands.len(), 1);
         assert_eq!(t.available_modes.len(), 1);
+        t.config_options = vec![crate::acp::state::ConfigOptionDescriptor {
+            id: "fast".into(),
+            name: "Fast mode".into(),
+            description: None,
+            category: crate::acp::state::ConfigOptionCategory::Other("model_config".into()),
+            current_value: "on".into(),
+            options: vec![],
+        }];
 
         // The next frame omits both, naming them as unchanged.
         t.apply_reduced_state(
@@ -683,8 +737,10 @@ mod tests {
             &[
                 "available_commands".to_string(),
                 "available_modes".to_string(),
+                "config_options".to_string(),
             ],
         );
+        assert_eq!(t.config_options.len(), 1, "config options survived");
         assert_eq!(t.available_commands.len(), 1, "commands survived");
         assert_eq!(t.available_modes.len(), 1, "modes survived");
 
@@ -708,11 +764,104 @@ mod tests {
             model: "claude-opus-4-8".into(),
             output_file: "/tmp/a1.output".into(),
             started_at: chrono::Utc::now(),
+            workflow: None,
         }]);
         assert!(!state.turn_active, "fixture invariant: no main turn opened");
         t.apply_reduced_state(1, state, &[]);
         assert!(!t.turn_active);
         assert!(t.background_agent_active);
+    }
+
+    /// `background_agents` rides the same cold-field elision as the pickers:
+    /// a frame that omits it while it is unchanged must not read as "no
+    /// sub-agent running", or a still-busy shelf loses its indicator.
+    #[test]
+    fn an_omitted_background_agents_field_keeps_the_busy_signal() {
+        let mut t = AcpTranscript::new("s-1");
+        let launched = reduced(&[Event::BackgroundAgentLaunched {
+            agent_id: "a1".into(),
+            tool_call_id: "tc1".into(),
+            description: "map backend".into(),
+            prompt: "do the thing".into(),
+            model: "claude-opus-4-8".into(),
+            output_file: "/tmp/a1.output".into(),
+            started_at: chrono::Utc::now(),
+            workflow: None,
+        }]);
+        t.apply_reduced_state(1, launched, &[]);
+        assert!(t.background_agent_active);
+
+        // The sub-agent list is unchanged, so the server omits the field.
+        t.apply_reduced_state(2, reduced(&[]), &["background_agents".to_string()]);
+        assert!(
+            t.background_agent_active,
+            "an omitted cold field must keep the held value"
+        );
+
+        // A frame that does not name it is authoritative, including empty.
+        t.apply_reduced_state(3, reduced(&[]), &[]);
+        assert!(!t.background_agent_active);
+    }
+
+    #[test]
+    fn task_activity_updates_when_the_subagent_list_is_omitted() {
+        let mut transcript = AcpTranscript::new("s-1");
+        transcript.apply_reduced_state(1, reduced(&[]), &[]);
+        let mut busy = reduced(&[]);
+        busy.background_tasks.push("task-1".into());
+        transcript.apply_reduced_state(2, busy.clone(), &["background_agents".into()]);
+        assert!(transcript.background_agent_active);
+        transcript.apply_reduced_state(3, reduced(&[]), &["background_agents".into()]);
+        assert!(!transcript.background_agent_active);
+        transcript.apply_reduced_state(4, busy, &[]);
+        transcript.apply_reduced_state(5, reduced(&[]), &["background_agents".into()]);
+        assert!(!transcript.background_agent_active);
+    }
+
+    #[test]
+    fn stoppable_subagent_is_the_newest_running_cancel_capable() {
+        use crate::acp::state::{SubagentRecord, SubagentState::*};
+        let record = |id: &str, state, cancel_capable| SubagentRecord {
+            session_id: id.into(),
+            parent_session_id: "s-1".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state,
+            stop_reason: None,
+            error: None,
+            cancel_capable,
+            model: None,
+            background: false,
+        };
+        let cases = [
+            (vec![], None),
+            (
+                vec![record("a", Idle, true), record("b", Unknown, true)],
+                None,
+            ),
+            (vec![record("a", Running, false)], None),
+            (
+                vec![record("a", Running, true), record("b", Idle, true)],
+                Some("a"),
+            ),
+            (
+                vec![
+                    record("a", Running, true),
+                    record("b", RequiresAction, true),
+                ],
+                Some("b"),
+            ),
+            (
+                vec![record("a", Running, true), record("b", Running, false)],
+                Some("a"),
+            ),
+        ];
+        for (roster, want) in cases {
+            let mut t = AcpTranscript::new("s-1");
+            t.subagents = roster;
+            assert_eq!(t.stoppable_subagent().map(|r| r.session_id.as_str()), want);
+        }
     }
 
     /// A snapshot that races live deltas must not rewind the view.
@@ -770,6 +919,7 @@ mod tests {
     #[test]
     fn context_primer_pending_tracks_the_newest_reset_or_prompt() {
         let prompt = || Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "go".into(),
             attachments: vec![],
@@ -816,6 +966,7 @@ mod tests {
         t.apply_reduced_state(4, s, &[]);
         t.merge_server_rows(server_rows(&[Event::AgentMessageChunk {
             text: "hi".into(),
+            message_id: None,
         }]));
         assert!(!t.server_rows.is_empty());
 
@@ -881,13 +1032,17 @@ mod tests {
         let mut t = AcpTranscript::new("s-1");
         let rows = server_rows(&[
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: "hi".into(),
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
             },
-            Event::AgentMessageChunk { text: "one".into() },
+            Event::AgentMessageChunk {
+                text: "one".into(),
+                message_id: None,
+            },
         ]);
         // Append each row via a delta.
         for row in rows.clone() {

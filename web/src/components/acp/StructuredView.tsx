@@ -1,17 +1,19 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
-import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices } from "../../lib/acpTypes";
-import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { AgentProfileProvider, useClearAliases, useCompactAliases } from "../../lib/agentProfileContext";
+import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
@@ -29,28 +31,43 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import { SessionBanners } from "./SessionBanners";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
-import { RateLimitRecoverySection, SystemNotices } from "./SystemNotices";
+import { SystemNotices } from "./SystemNotices";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
+import type { ShellMode } from "../PairedTerminal";
 
 type WorkerState = "absent" | "resuming" | "running" | "stopping";
 
 interface Props {
   sessionId: string;
+  /** False for a retained view that is hidden or covered: no keyboard reservation. */
+  active?: boolean;
+  /** False for a non-selected retained view: no chime. Stays true while the stack is covered. */
+  selected?: boolean;
   /** `SessionResponse.acp_worker_state`, polled. */
   acpWorkerState: WorkerState;
   /** Whether rate-limit auto-resume is on for this session's profile. */
   rateLimitAutoResume?: boolean;
+  /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
+  rateLimitFailoverTo?: string;
+  /** The profile's Structured view settings; null where Settings can't be edited. */
+  settingsHref?: string | null;
   /** Session `tool` registry key; selects the AgentProfile. */
   tool: string | null | undefined;
   /** Resolved ACP agent key; the switch-agent modal's fallback before any `AgentSwitched`. */
   acpAgent: string | null;
+  /** `hasStartedBefore(session)`. */
+  startedBefore?: boolean;
   acpProvider: string | null;
   /** Server-owned conversation-reset slash aliases (`/clear`, `/new`). */
   clearAliases?: readonly string[];
+  compactAliases?: readonly string[];
+  /** Start this Session, for a queued row's "Start and send". */
+  onStartSession?: () => void;
   archivedAt: string | null;
   snoozedUntil: string | null;
   /** Trashed sessions are read-only: no composer or queue strips. */
@@ -60,7 +77,17 @@ interface Props {
   onOpenFileRef?: (ref: FileRef) => void;
   fileRefSession?: FileRefSession | null;
   isSandboxed?: boolean;
-  onOpenAgentsPane?: () => void;
+  /** The Session's title when the dashboard may recreate its container. */
+  recreateContainerTitle?: string;
+  onOpenAgentsPane?: (agentId?: string) => void;
+  /** The server is read-only, so the session cannot be interrupted. */
+  serverReadOnly?: boolean;
+  /** Opens the switch-view confirmation; omitted on a read-only server. */
+  onSwitchToTerminal?: () => void;
+  /** Shows this Session's paired shell; omitted where the terminal can't be used. */
+  onOpenTerminal?: (mode: ShellMode) => void;
+  /** Whether the server lets the dashboard restart the Agent. */
+  canRestartAgent?: boolean;
 }
 
 const STARTER_PROMPTS = [
@@ -70,13 +97,22 @@ const STARTER_PROMPTS = [
 ];
 
 export function StructuredView(props: Props) {
-  const { sessionId, acpWorkerState, tool, clearAliases, archivedAt, snoozedUntil, onOpenFileRef, fileRefSession } =
-    props;
+  const {
+    sessionId,
+    acpWorkerState,
+    tool,
+    clearAliases,
+    compactAliases,
+    archivedAt,
+    snoozedUntil,
+    onOpenFileRef,
+    fileRefSession,
+  } = props;
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
     <AcpFileRefContext.Provider value={{ onOpenFileRef, fileRefSession }}>
-      <AgentProfileProvider toolKey={tool} clearAliases={clearAliases}>
+      <AgentProfileProvider toolKey={tool} clearAliases={clearAliases} compactAliases={compactAliases}>
         <ToolDisplayModeProvider density={toolDensity}>
           <ToolExpansionProvider>
             <AcpRuntime
@@ -88,7 +124,16 @@ export function StructuredView(props: Props) {
             >
               {(ctx) => (
                 <BackgroundAgentsContext.Provider
-                  value={{ agents: ctx.state.backgroundAgents, openPane: props.onOpenAgentsPane }}
+                  value={{
+                    sessionId,
+                    agents: ctx.state.backgroundAgents,
+                    subagents: ctx.state.subagents,
+                    cancelSubagent: ctx.cancelSubagent,
+                    workflowRuns: ctx.state.workflowRuns,
+                    backgroundTasks: ctx.state.backgroundTasks,
+                    openPane: props.onOpenAgentsPane,
+                    readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
+                  }}
                 >
                   <AcpChrome
                     view={props}
@@ -116,7 +161,7 @@ function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | 
 
 /** Flex root publishing the keyboard reservation and both conversation font
  *  sizes (as rem); `index.css` picks the active size. */
-export function StructuredViewRoot({ children }: { children: React.ReactNode }) {
+export function StructuredViewRoot({ active = true, children }: { active?: boolean; children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
   return (
@@ -125,7 +170,7 @@ export function StructuredViewRoot({ children }: { children: React.ReactNode }) 
       className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary"
       style={
         {
-          ...structuredViewRootStyle(keyboardHeight),
+          ...structuredViewRootStyle(active ? keyboardHeight : 0),
           "--acp-conversation-font-size-mobile": conversationFontSizeRem(settings.structuredMobileFontSize),
           "--acp-conversation-font-size-desktop": conversationFontSizeRem(settings.structuredDesktopFontSize),
         } as React.CSSProperties
@@ -157,16 +202,18 @@ function AcpChrome({
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
   const { state, status } = ctx;
+  const agentName = useAgentDisplayNames();
+  const startingAgent = isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
+    ? agentName(state.agent ?? acpAgent)
+    : null;
+  const notRunning = notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
-  // A rate limit with no reported reset still needs a key to scope resume status by.
-  const rateLimitResume = useRespawnSession(
-    sessionId,
-    state.rateLimit ? (state.rateLimit.resets_at ?? "unknown") : null,
-  );
+  // The usage-limit banner covers a cap park while the limit is still known.
+  const exhaustedWithoutLimit = state.rateLimitRetriesExhausted && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
   const [composerCollapsed, setComposerCollapsed] = useState(false);
@@ -193,46 +240,41 @@ function AcpChrome({
   if (state.incompatibleAgent) {
     return (
       <div className="flex h-full flex-col bg-surface-900 text-text-primary">
-        <StartupErrorScreen detail={state.incompatibleAgent} sessionId={sessionId} isSandboxed={view.isSandboxed} />
+        <StartupErrorScreen
+          detail={state.incompatibleAgent}
+          sessionId={sessionId}
+          isSandboxed={view.isSandboxed}
+          recreateContainerTitle={view.recreateContainerTitle}
+        />
       </div>
     );
   }
   return (
-    <StructuredViewRoot>
-      <AttentionChime approvals={state.pendingApprovals.length} elicitations={state.pendingElicitations.length} />
+    <StructuredViewRoot active={view.active}>
+      {view.selected !== false && (
+        <AttentionChime
+          sessionId={sessionId}
+          approvals={state.pendingApprovals.length}
+          elicitations={state.pendingElicitations.length}
+        />
+      )}
       <PlanStrip plan={state.plan} />
 
-      <RateLimitRecoverySection
-        sessionId={sessionId}
-        currentAgent={state.agent ?? acpAgent}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
-      >
-        {({ onSwitchAgent }) =>
-          status !== "open" ||
-          state.lagged ||
-          state.rateLimit ||
-          state.rateLimitRetriesExhausted ||
-          ctx.reconnecting ? (
-            <SystemNotices
-              status={status}
-              lagged={state.lagged}
-              rateLimit={state.rateLimit}
-              rateLimitAutoResume={view.rateLimitAutoResume}
-              rateLimitRetriesExhausted={state.rateLimitRetriesExhausted}
-              hasEverOpened={ctx.hasEverOpened}
-              reconnecting={ctx.reconnecting}
-              retryCount={ctx.retryCount}
-              retryCountdown={ctx.retryCountdown}
-              maxRetries={ctx.maxRetries}
-              manualReconnect={ctx.manualReconnect}
-              onSwitchAgent={onSwitchAgent}
-              onResumeRateLimit={() => void rateLimitResume.respawn()}
-              rateLimitResumeState={rateLimitResume.state}
-              rateLimitResumeError={rateLimitResume.error}
-            />
-          ) : null
-        }
-      </RateLimitRecoverySection>
+      {(status !== "open" || state.lagged || exhaustedWithoutLimit || ctx.reconnecting) && (
+        <SystemNotices
+          status={status}
+          lagged={state.lagged}
+          rateLimitRetriesExhausted={exhaustedWithoutLimit}
+          hasEverOpened={ctx.hasEverOpened}
+          replayedWhileDown={ctx.replayedWhileDown}
+          reconnecting={ctx.reconnecting}
+          retryCount={ctx.retryCount}
+          retryCountdown={ctx.retryCountdown}
+          maxRetries={ctx.maxRetries}
+          manualReconnect={ctx.manualReconnect}
+          newSessionStarting={startingAgent !== null}
+        />
+      )}
 
       <SessionBanners
         sessionId={sessionId}
@@ -242,7 +284,12 @@ function AcpChrome({
         archivedAt={view.archivedAt}
         snoozedUntil={view.snoozedUntil}
         onRestore={view.onRestore}
+        onSwitchToTerminal={view.onSwitchToTerminal}
         dismissError={ctx.dismissError}
+        startingAgent={startingAgent}
+        canRestart={!!view.canRestartAgent}
+        onRestarted={ctx.markRestartStarted}
+        onRestartFailed={ctx.markRestartFailed}
       />
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
@@ -251,12 +298,13 @@ function AcpChrome({
             autoScroll={false}
             ref={viewportRef}
             data-testid="acp-viewport"
+            tabIndex={0}
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >
             <div ref={messagesContentRef} className="mx-auto max-w-3xl xl:max-w-4xl 2xl:max-w-5xl px-4 py-6">
               {!readOnly && (
                 <ThreadPrimitive.Empty>
-                  <EmptyState onPick={ctx.sendPrompt} />
+                  <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
                 </ThreadPrimitive.Empty>
               )}
 
@@ -350,6 +398,8 @@ function AcpChrome({
               collapsible={composerCollapsible}
               collapsed={composerCollapsed}
               onToggleCollapsed={() => setComposerCollapsed((v) => !v)}
+              startingAgent={startingAgent}
+              agent={agentName(state.agent ?? acpAgent)}
             />
           )}
         </div>
@@ -368,6 +418,8 @@ function ComposerDock({
   collapsible,
   collapsed,
   onToggleCollapsed,
+  startingAgent,
+  agent,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -376,11 +428,36 @@ function ComposerDock({
   collapsible: boolean;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  /** Set while a new Session starts, as for the startup line. */
+  startingAgent: string | null;
+  /** The Session's Agent by display name. */
+  agent: string;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
+  const connecting =
+    acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
+  const agentName = useAgentDisplayNames();
+  const signInAgent = state.agent ?? acpAgent ?? view.tool;
+  const clearAliases = useClearAliases();
+  const compactAliases = useCompactAliases();
+  // The Daemon's solo commands: they run as their own turn, never steered into one.
+  const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
   return (
     <>
+      <UsageLimitSection
+        sessionId={sessionId}
+        currentTool={view.tool ?? ""}
+        authStatus={state.authStatus}
+        agent={state.agent ?? acpAgent}
+        rateLimit={state.rateLimit}
+        autoResume={view.rateLimitAutoResume}
+        failoverTo={view.rateLimitFailoverTo}
+        retriesExhausted={state.rateLimitRetriesExhausted}
+        settingsHref={view.settingsHref ?? null}
+        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
+      />
+
       <QueuedPromptsStrip
         queued={state.queuedPrompts}
         onRemove={ctx.removeQueuedPrompt}
@@ -388,10 +465,29 @@ function ComposerDock({
         onClear={ctx.clearQueue}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
-        sendNowInterrupts={ctx.sendNowInterruptsTurn}
-        pendingResume={
-          status !== "open" || acpWorkerState !== "running" || state.workerStopped || state.workerRestarting
-        }
+        reason={queuedReason({
+          agent,
+          online: status === "open",
+          anyPending: state.queuedPrompts.some((q) => q.pending),
+          waitingFor: startingAgent,
+          rateLimitParked: state.rateLimitParked,
+          rateLimit: state.rateLimit,
+          rateLimitAutoResume: view.rateLimitAutoResume,
+          // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
+          workerDown:
+            (state.workerStopped || acpWorkerState === "absent") && !state.workerRestarting && !state.workerIdleStopped,
+          workerStarting: state.workerRestarting || acpWorkerState === "resuming",
+          cancelling: state.cancelling,
+          compacting: state.compacting,
+          turnActive: state.turnActive,
+          steerable: !ctx.sendNowInterruptsTurn,
+          firstText: state.queuedPrompts[0]?.text,
+          soloAliases,
+        })}
+        onStartAndSend={view.onStartSession}
+        onStopTurn={ctx.stopTurn}
+        soloAliases={soloAliases}
+        agent={agent}
       />
 
       <RejectedPromptsStrip
@@ -433,16 +529,19 @@ function ComposerDock({
           onToggle={onToggleCollapsed}
           collapseLabel="Collapse message composer"
           expandLabel="Expand message composer"
-          controlsId="conversation-composer"
+          controlsId={`conversation-composer-${sessionId}`}
           testId="composer-collapse-toggle"
         />
       )}
 
-      <CollapsibleRegion id="conversation-composer" collapsed={collapsible && collapsed}>
+      <CollapsibleRegion id={`conversation-composer-${sessionId}`} collapsed={collapsible && collapsed}>
         <Composer
+          active={view.active !== false}
           sessionId={sessionId}
           currentAgent={state.agent ?? acpAgent}
           currentProvider={acpProvider}
+          waitingFor={startingAgent}
+          connecting={connecting}
           availableModes={state.availableModes}
           currentModeId={state.currentModeId}
           legacyMode={state.mode}
@@ -451,6 +550,14 @@ function ComposerDock({
           setConfigOption={ctx.setConfigOption}
           sessionUsage={state.sessionUsage}
           authStatus={state.authStatus}
+          signIn={{
+            sessionId,
+            agent: signInAgent,
+            agentName: agentName(signInAgent),
+            sandboxed: !!view.isSandboxed,
+            onOpenTerminal: view.onOpenTerminal,
+            canRestart: !!view.canRestartAgent,
+          }}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
           turnActive={state.turnActive}
@@ -467,7 +574,13 @@ function ComposerDock({
   );
 }
 
-function EmptyState({ onPick }: { onPick: (text: string) => Promise<void> }) {
+function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<void>; notRunning: string | null }) {
+  if (notRunning)
+    return (
+      <div data-testid="acp-empty-not-running" className="mt-12 text-center text-sm text-text-muted">
+        {notRunning}
+      </div>
+    );
   return (
     <div className="mt-12 flex flex-col items-center gap-4 text-center">
       <div className="text-sm text-text-muted">Ask the agent anything about this workspace.</div>

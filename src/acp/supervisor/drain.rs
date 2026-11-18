@@ -11,22 +11,25 @@ use tracing::{debug, info, warn};
 
 use super::agents::log_wrapper_substitution;
 use super::launch::{
-    apply_claude_store_pin, before_session_env, overlay_env, publish_rejection,
-    refresh_spawn_model_effort, resolve_mcp_servers,
+    admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
+    await_resume_to_completion, before_session_env, discovery_key, overlay_env, publish_rejection,
+    refresh_spawn_model_effort, resolve_mcp_servers, McpPaths,
 };
-use super::teardown::{
-    settle_sweeping_if_owed, tear_down_replacement, tear_down_runner, wait_for_exit,
-};
+use super::teardown::{settle_sweeping_if_owed, tear_down_runner, wait_for_exit};
 use super::{
-    lock_recover, next_seq, BroadcastSink, Launcher, PendingContextReset, ResumeReservation,
-    SeqMap, SharedSet, Supervisor, WorkerKind, Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF,
-    RESTART_WINDOW,
+    lock_recover, publish_next_persisted, publish_with_next_seq, BroadcastSink, Launcher,
+    PendingContextReset, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
+    MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpError, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
-    InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
+    InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
-use crate::acp::state::{AcpSessionId, Event};
+
+/// Bounds recovery of a live runner whose control channel closed.
+const CONTROL_REATTACH_ATTEMPTS: u32 = 3;
+const CONTROL_REATTACH_DEADLINE: Duration = Duration::from_secs(3);
+use crate::acp::state::{AcpSessionId, Event, StartupCause};
 use crate::process::worker_registry;
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -48,9 +51,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             launcher: Arc::clone(&self.launcher),
             notify: Arc::clone(&self.worker_notify),
             startup_failures: Arc::clone(&self.startup_failures),
+            rate_limit_wake: Arc::clone(&self.rate_limit_wake),
             pending_context_resets: Arc::clone(&self.pending_context_resets),
             context_reset,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
+            recovery: None,
         };
         crate::task_util::spawn_supervised(
             "supervisor.drain",
@@ -71,9 +76,23 @@ struct Drain<S> {
     launcher: Launcher,
     notify: Arc<tokio::sync::Notify>,
     startup_failures: SharedSet,
+    rate_limit_wake: Arc<tokio::sync::Notify>,
     pending_context_resets: SharedSet,
     context_reset: Option<PendingContextReset>,
     respawned_in_place: SharedSet,
+    recovery: Option<Recovery>,
+}
+
+impl<S> Drain<S> {
+    fn reservation_for_lease(&self, lease: Lease) -> super::ResumeReservation {
+        super::ResumeReservation {
+            lease,
+            expected_lifecycle_generation: None,
+            attach_record: None,
+            lifecycle: Arc::clone(&self.lifecycle),
+            notify: Arc::clone(&self.notify),
+        }
+    }
 }
 
 /// What a worker's event stream said before it closed.
@@ -82,6 +101,14 @@ struct StreamEnd {
     agent_unresponsive: bool,
     rate_limited: bool,
     startup_failed: bool,
+    established: bool,
+}
+
+/// One recovery of a runner whose control channel closed, spanning attempts.
+#[derive(Clone, Copy)]
+struct Recovery {
+    loss: ControlLoss,
+    attempts: u32,
 }
 
 #[derive(Debug)]
@@ -101,8 +128,12 @@ enum RestartDecision {
 
 impl<S: BroadcastSink> Drain<S> {
     fn publish(&self, event: Event) {
-        let seq = next_seq(&self.next_seqs, &self.session_id);
-        self.sink.publish(&self.session_id, seq, &event);
+        publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            &self.session_id,
+            &event,
+        );
     }
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
@@ -127,19 +158,28 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "rate-limited; dropping worker handle without respawn"
                 );
-                self.drop_handle(&lease).await;
+                self.drop_handle(&lease, None).await;
+                self.rate_limit_wake.notify_one();
                 return;
             }
-            if end.startup_failed {
+            if end.startup_failed && self.recovery.is_none() {
                 info!(
                     target: "acp.supervisor",
                     session = %self.session_id,
                     "startup failed before a session was established; leaving the retry to the reconciler"
                 );
                 lock_recover(&self.startup_failures).insert(self.session_id.clone());
-                self.drop_handle(&lease).await;
+                self.drop_handle(&lease, None).await;
                 return;
             }
+            if !end.agent_unresponsive {
+                if let Some(next_inbound) = self.recover_control_loss(&lease, &end).await {
+                    inbound = next_inbound;
+                    continue;
+                }
+            }
+            // Recovery belongs to this connection and cannot carry into a new lease.
+            self.recovery = None;
             let Some(config) = self.approve_respawn(&lease).await else {
                 return;
             };
@@ -153,11 +193,17 @@ impl<S: BroadcastSink> Drain<S> {
         }
     }
 
-    /// Publish events until the worker's channel closes.
+    /// Publish all events until the worker's channel closes. Resume confirmation
+    /// is timed inside the client, before it starts committing the replay.
     async fn pump(&mut self, inbound: &mut mpsc::Receiver<Event>, generation: u64) -> StreamEnd {
         let mut end = StreamEnd::default();
         let mut established = false;
         while let Some(event) = inbound.recv().await {
+            // A runner stopped on purpose closes its connection with an error that is no
+            // failure: not published, and not a startup failure before the session is assigned.
+            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended() {
+                continue;
+            }
             match &event {
                 Event::Stopped { reason } => match reason.as_str() {
                     "agent_unresponsive" | "prompt_orphaned" | "user_forced" => {
@@ -167,17 +213,26 @@ impl<S: BroadcastSink> Drain<S> {
                     "stored_session_rejected" => end.startup_failed = true,
                     _ => {}
                 },
-                Event::AgentStartupError { .. } if !established => end.startup_failed = true,
+                Event::AgentStartupError { .. } if !established => {
+                    end.startup_failed = true;
+                    // A refused live resume consumes a recovery attempt. Publish the
+                    // original loss once only after the bounded recovery is exhausted.
+                    if self.recovery.is_some() {
+                        continue;
+                    }
+                }
                 Event::AcpSessionAssigned { acp_session_id } => {
                     if let Some(pending) = self.context_reset.take() {
-                        self.sink.publish_from_worker(
-                            &self.session_id,
-                            next_seq(&self.next_seqs, &self.session_id),
-                            &Event::SessionContextReset {
-                                reason: pending.reason,
-                            },
-                            generation,
-                        );
+                        publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
+                            self.sink.publish_from_worker(
+                                &self.session_id,
+                                seq,
+                                &Event::SessionContextReset {
+                                    reason: pending.reason,
+                                },
+                                generation,
+                            )
+                        });
                         let id = self.session_id.clone();
                         let assigned = acp_session_id.clone();
                         let acknowledged = tokio::task::spawn_blocking(move || {
@@ -197,16 +252,16 @@ impl<S: BroadcastSink> Drain<S> {
                         };
                         if let Some(error) = failure {
                             end.startup_failed = true;
-                            self.sink.publish_from_worker(
-                                &self.session_id,
-                                next_seq(&self.next_seqs, &self.session_id),
-                                &Event::AgentStartupError {
-                                    message: format!(
+                            publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
+                                self.sink.publish_from_worker(
+                                    &self.session_id,
+                                    seq,
+                                    &Event::startup_error(format!(
                                         "Could not commit the isolated native context: {error}"
-                                    ),
-                                },
-                                generation,
-                            );
+                                    )),
+                                    generation,
+                                )
+                            });
                             let client = self
                                 .workers
                                 .lock()
@@ -224,6 +279,7 @@ impl<S: BroadcastSink> Drain<S> {
                         self.notify.notify_waiters();
                     }
                     established = true;
+                    self.recovery = None;
                     let mut workers = self.workers.lock().await;
                     if let Some(handle) = workers.get_mut(&self.session_id) {
                         if handle.lease.epoch() != generation {
@@ -263,28 +319,91 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 _ => {}
             }
-            let seq = next_seq(&self.next_seqs, &self.session_id);
             // Tagged so a frame queued by a replaced worker cannot mutate runtime state.
-            self.sink
-                .publish_from_worker(&self.session_id, seq, &event, generation);
+            publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
+                self.sink
+                    .publish_from_worker(&self.session_id, seq, &event, generation)
+            });
         }
+        end.established = established;
         end
+    }
+
+    /// Whether a restart is pending for the runner on record. A marker naming another
+    /// generation belongs to a different runner, so a replacement's genuine error passes.
+    fn restart_intended(&self) -> bool {
+        let Some(marker) = worker_registry::peek_restart_marker(&self.session_id) else {
+            return false;
+        };
+        let generation = worker_registry::load(&self.session_id)
+            .ok()
+            .flatten()
+            .map_or(0, |record| record.generation);
+        marker == generation
     }
 
     fn clear_pending_context_reset(&self) -> bool {
         lock_recover(&self.pending_context_resets).remove(&self.session_id)
     }
 
+    /// Respawn retags its handle before awaiting; replacements never transfer ownership here.
+    async fn retain_retiring_handle(&self, lease: &Lease) -> bool {
+        let mut workers = self.workers.lock().await;
+        if lock_recover(&self.lifecycle)
+            .current_lease(&self.session_id)
+            .as_ref()
+            != Some(lease)
+        {
+            return false;
+        }
+        if workers
+            .get(&self.session_id)
+            .is_some_and(|handle| handle.lease != *lease)
+        {
+            return false;
+        }
+        if let Some(handle) = workers.remove(&self.session_id) {
+            super::teardown::retain_worker(
+                lease,
+                handle,
+                lease.spawned_runner().or_else(|| lease.previous_runner()),
+            );
+        }
+        true
+    }
+
+    /// The pump has stopped; no event follows this settlement.
+    async fn settle_retirement(
+        &self,
+        lease: &Lease,
+        settlement: crate::acp::runner_lifecycle::Settlement,
+    ) {
+        settle_sweeping_if_owed(
+            &self.process_control,
+            &self.lifecycle,
+            &self.notify,
+            super::teardown::StopPublication {
+                workers: &self.workers,
+                sink: &*self.sink,
+                seqs: &self.next_seqs,
+            },
+            lease,
+            settlement,
+            super::teardown::CompletionPublisher::CurrentDrain,
+        )
+        .await;
+    }
+
     /// Keep ownership until a native, requested, or unprovable teardown settles.
-    async fn drop_handle(&self, lease: &Lease) {
-        let unproven_record = match worker_registry::load(&self.session_id) {
+    async fn drop_handle(&self, lease: &Lease, stopped_reason: Option<&str>) {
+        let unproven_record = match worker_registry::load_strict(&self.session_id) {
             Ok(Some(record)) => record.agent_key == "prime-agent" || record.prime_runtime.is_some(),
             Ok(None) => false,
             Err(_) => true,
         };
         let mut guard = self.workers.lock().await;
-        let requires_settlement = unproven_record || worker_registry::stop_requested(&self.session_id)
-            || guard.get(&self.session_id).is_some_and(|handle| matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime()));
+        let requires_settlement = unproven_record || stopped_reason.is_some() || worker_registry::stop_requested(&self.session_id)
+                || guard.get(&self.session_id).is_some_and(|handle| matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime()));
         let dropped = if requires_settlement {
             let decision = {
                 let mut lifecycle = lock_recover(&self.lifecycle);
@@ -294,44 +413,290 @@ impl<S: BroadcastSink> Drain<S> {
                 {
                     return;
                 }
-                lifecycle.begin_stop(&self.session_id, "worker_connection_closed")
+                if guard
+                    .get(&self.session_id)
+                    .is_some_and(|handle| handle.lease != *lease)
+                {
+                    return;
+                }
+                match stopped_reason.or_else(|| {
+                    worker_registry::stop_requested(&self.session_id).then_some("user_stopped")
+                }) {
+                    Some(reason) => lifecycle.begin_stop(&self.session_id, reason, false),
+                    None => lifecycle.begin_connection_retirement(lease),
+                }
             };
             let crate::acp::runner_lifecycle::StopDecision::TearDown { lease, identity } = decision
             else {
                 return;
             };
-            guard.remove(&self.session_id);
+            if let Some(handle) = guard.remove(&self.session_id) {
+                super::teardown::retain_worker(&lease, handle, identity);
+            }
             drop(guard);
+            super::teardown::retire_registered_clients(&self.lifecycle, &lease).await;
             let settlement =
-                tear_down_runner(&*self.process_control, &self.session_id, identity).await;
-            settle_sweeping_if_owed(
-                &self.process_control,
-                &self.lifecycle,
-                &self.notify,
-                &lease,
-                settlement,
-            )
-            .await;
+                super::teardown::tear_down_lease(&*self.process_control, &lease, false).await;
+            self.settle_retirement(&lease, settlement).await;
             true
         } else {
-            let dropped = lock_recover(&self.lifecycle).release_running(lease);
-            if dropped {
+            // Non-destructive park remains the old synchronous fold-and-release path.
+            let current = lock_recover(&self.lifecycle)
+                .running(&self.session_id)
+                .is_some_and(|(running, _)| &running == lease)
+                && guard
+                    .get(&self.session_id)
+                    .is_none_or(|handle| handle.lease == *lease);
+            if current {
                 guard.remove(&self.session_id);
+                self.detach_stopped_worker_work();
+                lock_recover(&self.lifecycle).release_running(lease);
             }
             drop(guard);
-            dropped
+            current
         };
-        if dropped {
-            if self.clear_pending_context_reset() {
-                self.notify.notify_waiters();
-            }
-            super::publish::detach_orphaned_background_agents_on(
-                &*self.sink,
-                &self.next_seqs,
-                &self.session_id,
-                "the worker that was tracking this sub-agent stopped; tracking stopped",
-            );
+        if dropped && self.clear_pending_context_reset() {
+            self.notify.notify_waiters();
         }
+    }
+
+    /// The closed worker's tailer and task tracking died with it, so the
+    /// sub-agents and tasks it left open will never report their end.
+    fn detach_stopped_worker_work(&self) {
+        super::publish::detach_orphaned_background_agents_on(
+            &*self.sink,
+            &self.next_seqs,
+            &self.session_id,
+            "the worker that was tracking this sub-agent stopped; tracking stopped",
+        );
+    }
+
+    /// A runner that closed only its control channel still owns its agent and
+    /// turn, so dial it again under the same lease rather than replace it.
+    /// Reports the loss when the worker cannot be recovered that way.
+    async fn recover_control_loss(
+        &mut self,
+        lease: &Lease,
+        end: &StreamEnd,
+    ) -> Option<mpsc::Receiver<Event>> {
+        // Take before fallible lookups so early exits cannot retain recovery state.
+        let recovery = self.recovery.take().filter(|_| !end.established);
+        let (client, observed) = {
+            let workers = self.workers.lock().await;
+            let handle = workers
+                .get(&self.session_id)
+                .filter(|handle| handle.lease == *lease)?;
+            if matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime())
+            {
+                return None;
+            }
+            (Arc::clone(&handle.client), handle.client.control_loss())
+        };
+        // A failed attempt continues its recovery; anything else ends it.
+        let (loss, attempts) = match recovery {
+            Some(recovery) if end.startup_failed || observed.is_some() => {
+                (recovery.loss, recovery.attempts)
+            }
+            Some(recovery) => {
+                self.report_control_loss(&client, recovery.loss);
+                return None;
+            }
+            None => (observed?, 0),
+        };
+        let reattached = self
+            .reattach_same_runner(lease, &client, loss, attempts)
+            .await;
+        match reattached {
+            Some((inbound, recovery)) => {
+                self.recovery = Some(recovery);
+                Some(inbound)
+            }
+            None => {
+                self.report_control_loss(&client, loss);
+                None
+            }
+        }
+    }
+
+    fn report_control_loss(&self, client: &AcpClient, loss: ControlLoss) {
+        if worker_registry::stop_requested(&self.session_id) {
+            return;
+        }
+        // A completion published before the channel closed already ended the turn.
+        if client.claim_lost_turn(loss) {
+            self.publish(Event::Stopped {
+                reason: "runner_control_lost".into(),
+            });
+        }
+        self.publish(Event::startup_error(
+            "ACP connection failed: runner control channel closed",
+        ));
+    }
+
+    /// Dials the runner until one attempt is installed. The client bounds the
+    /// wait for resume confirmation while the drain publishes its replay.
+    async fn reattach_same_runner(
+        &self,
+        lease: &Lease,
+        lost: &Arc<AcpClient>,
+        loss: ControlLoss,
+        attempts: u32,
+    ) -> Option<(mpsc::Receiver<Event>, Recovery)> {
+        let session_id = &self.session_id;
+        if lease.prime() != PrimeOwnership::NotPrime {
+            return None;
+        }
+        let identity = lock_recover(&self.lifecycle)
+            .running(session_id)
+            .filter(|(current, _)| current == lease)
+            .and_then(|(_, identity)| identity)
+            .filter(|identity| identity.birth_fingerprint.is_some())?;
+        for attempt in attempts + 1..=CONTROL_REATTACH_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(RESPAWN_BACKOFF).await;
+            }
+            if worker_registry::stop_requested(session_id) {
+                return None;
+            }
+            let record = match worker_registry::load_strict(session_id) {
+                Ok(Some(record))
+                    if identity.owns_record(&record)
+                        && worker_registry::is_record_live(&record) =>
+                {
+                    record
+                }
+                _ => {
+                    info!(
+                        target: "acp.supervisor",
+                        session = %session_id,
+                        pid = identity.pid,
+                        "runner that lost its control channel is gone or replaced; not reattaching"
+                    );
+                    return None;
+                }
+            };
+            let stored_acp_session_id = record.stored_acp_session_id?;
+            // Charge only a verified live runner, so a dead one pays just its respawn.
+            if attempt == 1 && !self.admit_reattach(lease).await {
+                return None;
+            }
+            let resume_by = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
+            let attempt_result = tokio::time::timeout_at(
+                resume_by,
+                lost.reattach(
+                    stored_acp_session_id,
+                    loss.turn_in_flight,
+                    resume_by,
+                    lease.clone(),
+                ),
+            )
+            .await
+            .unwrap_or(Err(AcpError::AttachTimedOut));
+            match attempt_result {
+                Ok(next) => {
+                    let inbound = self
+                        .install_reattached(lease, identity, lost, next, loss)
+                        .await?;
+                    let recovery = Recovery {
+                        loss,
+                        attempts: attempt,
+                    };
+                    return Some((inbound, recovery));
+                }
+                Err(error) => warn!(
+                    target: "acp.supervisor",
+                    session = %session_id,
+                    attempt,
+                    %error,
+                    "reattach after control channel loss failed"
+                ),
+            }
+        }
+        None
+    }
+
+    /// Reattaches share the respawn budget, so a channel that keeps closing
+    /// ends in the ordinary park.
+    async fn admit_reattach(&self, lease: &Lease) -> bool {
+        let mut workers = self.workers.lock().await;
+        let Some(handle) = workers
+            .get_mut(&self.session_id)
+            .filter(|handle| handle.lease == *lease)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        handle
+            .restart_history
+            .retain(|t| *t >= now - RESTART_WINDOW);
+        if handle.restart_history.len() as u32 >= MAX_RESPAWNS_IN_WINDOW {
+            return false;
+        }
+        handle.restart_history.push(now);
+        true
+    }
+
+    /// Installs a reattached client only if the lease and runner identity are
+    /// still current and no stop was requested; otherwise releases it.
+    async fn install_reattached(
+        &self,
+        lease: &Lease,
+        identity: RunnerIdentity,
+        lost: &Arc<AcpClient>,
+        mut client: AcpClient,
+        loss: ControlLoss,
+    ) -> Option<mpsc::Receiver<Event>> {
+        let session_id = &self.session_id;
+        let inbound = client.take_inbound()?;
+        let client = Arc::new(client);
+        lease.retirement().replace_client(lost, &client);
+        let installed = {
+            let mut workers = self.workers.lock().await;
+            let current = !worker_registry::stop_requested(session_id)
+                && lock_recover(&self.lifecycle)
+                    .running(session_id)
+                    .is_some_and(|(current, running)| {
+                        current == *lease && running == Some(identity)
+                    });
+            match workers
+                .get_mut(session_id)
+                .filter(|handle| current && handle.lease == *lease)
+            {
+                Some(handle) => {
+                    handle.client = Arc::clone(&client);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !installed {
+            // Whatever won owns the runner; release only this channel.
+            let _ = client.shutdown().await;
+            return None;
+        }
+        // The runner settled the lost channel's reverse calls, and the lost
+        // connection's tailers ended with it.
+        super::publish::cancel_orphaned_requests_on(&*self.sink, &self.next_seqs, session_id);
+        let resumable = super::publish::collect_resumable_background_agent_launches(
+            &*self.sink,
+            &self.next_seqs,
+            session_id,
+        );
+        let open_tasks = self.sink.unresolved_background_task_launches(session_id);
+        if !resumable.is_empty() {
+            let _ = client.resume_background_tailing(resumable).await;
+        }
+        if !open_tasks.is_empty() {
+            let _ = client.resume_task_tailing(open_tasks).await;
+        }
+        info!(
+            target: "acp.supervisor",
+            session = %session_id,
+            pid = identity.pid,
+            turn_in_flight = loss.turn_in_flight,
+            "reattached to the same runner after its control channel closed"
+        );
+        Some(inbound)
     }
 
     /// Decide whether the closed worker respawns, publishing why when it does not.
@@ -357,14 +722,12 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                self.publish(Event::AgentStartupError {
-                    message: format!(
-                        "ACP agent crashed more than {} times in {}s; \
-                         not respawning. Use the web dashboard to retry.",
-                        MAX_RESPAWNS_IN_WINDOW,
-                        RESTART_WINDOW.as_secs()
-                    ),
-                });
+                self.publish(Event::startup_error(format!(
+                    "ACP agent crashed more than {} times in {}s; \
+                             not respawning. Use the web dashboard to retry.",
+                    MAX_RESPAWNS_IN_WINDOW,
+                    RESTART_WINDOW.as_secs()
+                )));
             }
             RestartDecision::LeaveToReconciler => {
                 info!(
@@ -381,12 +744,11 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %session_id,
                     "worker stop requested; settling its handle without respawn"
                 );
-                self.publish(Event::Stopped {
-                    reason: "user_stopped".into(),
-                });
+                self.drop_handle(lease, Some("user_stopped")).await;
+                return None;
             }
         }
-        self.drop_handle(lease).await;
+        self.drop_handle(lease, None).await;
         None
     }
 
@@ -398,7 +760,26 @@ impl<S: BroadcastSink> Drain<S> {
         mut config: SpawnConfig,
     ) -> Option<(Lease, mpsc::Receiver<Event>)> {
         let session_id = &self.session_id;
-        let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
+        let original_prime = lease.prime();
+        // Retag the existing handle while both admission gates are held.
+        // This is still the same drain/client; launch_epoch remains unchanged.
+        let begun = {
+            let mut workers = self.workers.lock().await;
+            if workers
+                .get(session_id)
+                .is_none_or(|handle| handle.lease != *lease)
+            {
+                return None;
+            }
+            let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
+            if let Ok((next, _)) = &begun {
+                workers
+                    .get_mut(session_id)
+                    .expect("matching handle checked above")
+                    .lease = next.clone();
+            }
+            begun
+        };
         let Ok((respawn_lease, mut previous)) = begun else {
             debug!(
                 target: "acp.supervisor",
@@ -407,57 +788,119 @@ impl<S: BroadcastSink> Drain<S> {
             );
             return None;
         };
-        let reservation = ResumeReservation {
-            lease: respawn_lease.clone(),
-            lifecycle: Arc::clone(&self.lifecycle),
-            notify: Arc::clone(&self.notify),
-        };
+        let reservation = self.reservation_for_lease(respawn_lease.clone());
         config.generation = respawn_lease.epoch();
+        config.launch_lease = Some(respawn_lease.clone());
 
-        tokio::time::sleep(RESPAWN_BACKOFF).await;
+        let container = config
+            .sandbox_info
+            .as_ref()
+            .filter(|sandbox| sandbox.enabled)
+            .map(|sandbox| sandbox.container_name.clone());
+        // The probe runs inside the backoff, so a healthy respawn waits no longer.
+        let container_gone = tokio::select! {
+            biased;
+            (_, gone) = async {
+                tokio::join!(tokio::time::sleep(RESPAWN_BACKOFF), async {
+                    match container {
+                        Some(name) => sandbox_container_gone(name).await,
+                        None => false,
+                    }
+                })
+            } => gone,
+            _ = reservation.cancellation().cancelled() => {
+                if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
+                    self.finish_cancelled(&respawn_lease, previous).await;
+                }
+                return None;
+            }
+        };
         if worker_registry::stop_requested(session_id) {
-            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
         }
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
-        if let Some(reason) = cancelled {
+        if cancelled.is_some() {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
-                self.finish_cancelled(&respawn_lease, previous, reason, None)
-                    .await;
+                self.finish_cancelled(&respawn_lease, previous).await;
+            }
+            return None;
+        }
+        // A respawn can't reach a removed container; only an explicit start rebuilds it.
+        if container_gone {
+            warn!(
+                target: "acp.supervisor",
+                session = %session_id,
+                "sandbox container is gone; parking session instead of respawning"
+            );
+            if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
+                self.publish(Event::AgentStartupError {
+                    message: "This Session's sandbox container was removed. Start the Session again to create a new one."
+                        .into(),
+                    cause: Some(StartupCause::ContainerMissing),
+                });
+                self.finish_cancelled(&respawn_lease, previous).await;
             }
             return None;
         }
 
-        if config.uses_native_prime() {
-            let settlement = tear_down_runner(&*self.process_control, session_id, previous).await;
+        if original_prime != crate::acp::runner_lifecycle::PrimeOwnership::NotPrime {
+            if previous.is_some() {
+                respawn_lease.owe_previous_retirement();
+            }
+            let mut settlement = match previous {
+                Some(identity) if identity.birth_fingerprint.is_none() => {
+                    crate::acp::runner_lifecycle::Settlement::Unproven(Some(identity))
+                }
+                _ => tear_down_runner(&*self.process_control, session_id, previous).await,
+            };
+            if settlement == crate::acp::runner_lifecycle::Settlement::Proven
+                && !matches!(
+                    tokio::task::spawn_blocking(move || original_prime.retire()).await,
+                    Ok(Ok(()))
+                )
+            {
+                settlement = crate::acp::runner_lifecycle::Settlement::Unproven(previous);
+            }
             if !matches!(settlement, crate::acp::runner_lifecycle::Settlement::Proven) {
                 if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
-                    self.workers.lock().await.remove(session_id);
-                    settle_sweeping_if_owed(
-                        &self.process_control,
-                        &self.lifecycle,
-                        &self.notify,
-                        &respawn_lease,
-                        settlement,
-                    )
-                    .await;
-                    self.publish(Event::AgentStartupError {
-                        message:
-                            "Prime native termination is unproven; replacement remains blocked"
-                                .into(),
-                    });
+                    if !self.retain_retiring_handle(&respawn_lease).await {
+                        return None;
+                    }
+                    respawn_lease.owe_stop_completion(None);
+                    self.publish(Event::startup_error(
+                        "Prime native termination is unproven; replacement remains blocked",
+                    ));
+                    self.settle_retirement(&respawn_lease, settlement).await;
                 }
                 return None;
             }
             previous = None;
         }
-        Self::refresh_launch_env(&self.session_id, &mut config).await;
+        respawn_lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        let refreshed = await_resume_to_completion(
+            reservation.cancellation(),
+            Self::refresh_launch_env(&self.session_id, &mut config),
+        )
+        .await
+        .is_ok();
+        self.refuse_if_dismissed(&config).await;
+        let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
+        if !refreshed || cancelled.is_some() {
+            if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
+                self.finish_cancelled(&respawn_lease, previous).await;
+            }
+            return None;
+        }
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
+        // Like spawn_inner, keep the cooperative handshake result so a
+        // concurrent permanent stop can retire its adapter-side session.
         let launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
         let mut client = match launched {
             Ok(client) => client,
             Err(e) => {
+                self.refuse_if_dismissed(&config).await;
                 self.fail_launch(&respawn_lease, previous, &config, e).await;
                 return None;
             }
@@ -468,34 +911,57 @@ impl<S: BroadcastSink> Drain<S> {
                 session = %session_id,
                 "respawned client missing inbound receiver; parking",
             );
-            self.publish(Event::AgentStartupError {
-                message: "respawned ACP client had no inbound channel".into(),
-            });
-            self.workers.lock().await.remove(session_id);
+            let client = Arc::new(client);
+            respawn_lease.retirement().record_client(&client, false);
+            self.refuse_if_dismissed(&config).await;
+            self.fail_launch(
+                &respawn_lease,
+                previous,
+                &config,
+                AcpError::Spawn("respawned ACP client had no inbound channel".into()),
+            )
+            .await;
             return None;
         };
-        let identity = client.runner_pid().map(|pid| {
-            worker_registry::load(session_id)
-                .ok()
-                .flatten()
-                .filter(|record| record.pid == pid && record.generation == respawn_lease.epoch())
-                .map(|record| RunnerIdentity::from_record(&record))
-                .unwrap_or(RunnerIdentity {
-                    pid,
-                    generation: respawn_lease.epoch(),
-                    birth_fingerprint: None,
-                })
-        });
         let client = Arc::new(client);
+        respawn_lease.retirement().record_client(&client, false);
+        if !respawn_lease.attest_runner().await {
+            self.refuse_if_dismissed(&config).await;
+            self.fail_launch(
+                &respawn_lease,
+                previous,
+                &config,
+                AcpError::Spawn(
+                    "original child birth attestation unavailable; retirement remains owned".into(),
+                ),
+            )
+            .await;
+            return None;
+        }
+        let identity = client.runner_pid().map(|pid| {
+            respawn_lease
+                .spawned_runner()
+                .or_else(|| {
+                    worker_registry::load(session_id)
+                        .ok()
+                        .flatten()
+                        .filter(|record| {
+                            record.pid == pid && record.generation == respawn_lease.epoch()
+                        })
+                        .map(|record| RunnerIdentity::from_record(&record))
+                })
+                .unwrap_or_else(|| RunnerIdentity::unattested(pid, respawn_lease.epoch()))
+        });
 
+        self.refuse_if_dismissed(&config).await;
         let refused = {
             let mut guard = self.workers.lock().await;
             if worker_registry::stop_requested(session_id) {
-                lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+                lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
             }
             let mut install = lock_recover(&self.lifecycle).install(&respawn_lease, identity);
             if install.is_ok() && worker_registry::stop_requested(session_id) {
-                lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+                lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
                 install = Err(InstallError::Cancelled {
                     reason: "user_stopped".into(),
                 });
@@ -515,10 +981,10 @@ impl<S: BroadcastSink> Drain<S> {
         };
         match refused {
             None => {}
-            Some(InstallError::Cancelled { reason }) => {
-                let _ = client.shutdown().await;
-                self.finish_cancelled(&respawn_lease, previous, reason, identity)
+            Some(InstallError::Cancelled { .. }) => {
+                super::teardown::retire_client(&self.lifecycle, &respawn_lease, &client, identity)
                     .await;
+                self.finish_cancelled(&respawn_lease, previous).await;
                 return None;
             }
             Some(InstallError::Stale) => {
@@ -527,9 +993,19 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %session_id,
                     "respawn completed under a stale lease; tearing the runner down"
                 );
-                let _ = client.shutdown().await;
-                tear_down_runner(&*self.process_control, session_id, identity).await;
-                lock_recover(&self.lifecycle).release_running(&respawn_lease);
+                super::teardown::retire_client(&self.lifecycle, &respawn_lease, &client, identity)
+                    .await;
+                let converted = lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease);
+                if converted {
+                    lock_recover(&self.lifecycle).owe_sweep(&respawn_lease);
+                    if !self.retain_retiring_handle(&respawn_lease).await {
+                        return None;
+                    }
+                }
+                let settlement =
+                    super::teardown::tear_down_lease(&*self.process_control, &respawn_lease, false)
+                        .await;
+                self.settle_retirement(&respawn_lease, settlement).await;
                 return None;
             }
         }
@@ -561,16 +1037,16 @@ impl<S: BroadcastSink> Drain<S> {
     async fn refresh_launch_env(session_id: &str, config: &mut SpawnConfig) {
         let agent = config.agent_key.clone();
         let profile = config.source_profile.clone().unwrap_or_default();
-        let cwd = config.cwd.clone();
-        let defaults = tokio::task::spawn_blocking(move || {
-            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, &cwd)
-                .acp
-                .acp_defaults_for(&agent)
-                .cloned()
+        let config_path = config.config_path.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &profile,
+                &config_path,
+            )
         })
         .await;
-        match defaults {
-            Ok(defaults) => refresh_spawn_model_effort(config, defaults.as_ref()),
+        match &resolved {
+            Ok(cfg) => refresh_spawn_model_effort(config, cfg.acp.acp_defaults_for(&agent)),
             Err(e) => warn!(
                 target: "acp.supervisor",
                 session = %session_id,
@@ -579,6 +1055,10 @@ impl<S: BroadcastSink> Drain<S> {
             ),
         }
 
+        let (target, native) = config.wrapper_substitution.as_ref().map_or(
+            (config.agent_key.as_str(), config.agent_key.as_str()),
+            |(wrapper, base)| (wrapper.as_str(), base.as_str()),
+        );
         let mut claude_config_dir = None;
         if config.sandbox_info.is_none() {
             let mut host_environment = config.base_host_environment.clone();
@@ -611,20 +1091,54 @@ impl<S: BroadcastSink> Drain<S> {
                 }
             }
             claude_config_dir =
-                apply_claude_store_pin(&mut host_environment, config.claude_store_pin.as_ref());
+                apply_claude_store_pin(&mut host_environment, config.claude_store_pin.as_ref())
+                    .or_else(|| {
+                        let cfg = resolved.as_ref().ok()?;
+                        apply_declared_config_dir(
+                            &mut host_environment,
+                            cfg,
+                            &config.tool,
+                            target,
+                            native,
+                        )
+                    });
             config.host_environment = host_environment;
         }
 
         config.mcp_servers = resolve_mcp_servers(
-            &config.agent_key,
+            discovery_key(config.sandbox_info.is_some(), &config.agent_key, native),
             session_id,
             config.source_profile.clone(),
-            config.cwd.clone(),
+            McpPaths {
+                cwd: config.cwd.clone(),
+                config_path: config.config_path.clone(),
+            },
             config.host_environment.clone(),
             claude_config_dir,
             "MCP re-resolution on respawn failed",
         )
         .await;
+    }
+
+    /// Route an archived, trashed or purged row through the stop path, so the cancellation retires
+    /// the replacement and the runner it replaces.
+    async fn refuse_if_dismissed(&self, config: &SpawnConfig) {
+        let refusal =
+            match admit_stored_row(config.source_profile.as_deref(), &self.session_id).await {
+                Ok(()) => return,
+                Err(SupervisorError::Blocked(blocked)) => blocked.code(),
+                Err(SupervisorError::SessionGone(_)) => "session_gone",
+                Err(error) => {
+                    warn!(
+                        target: "acp.supervisor",
+                        session = %self.session_id,
+                        error = %error,
+                        "durable admission check failed on respawn; continuing without it"
+                    );
+                    return;
+                }
+            };
+        lock_recover(&self.lifecycle).begin_stop(&self.session_id, refusal, false);
     }
 
     /// Report a failed relaunch and retire whatever runner this epoch left.
@@ -636,12 +1150,22 @@ impl<S: BroadcastSink> Drain<S> {
         e: AcpError,
     ) {
         let session_id = &self.session_id;
-        self.workers.lock().await.remove(session_id);
-        let launched = worker_registry::load(session_id)
-            .ok()
-            .flatten()
-            .filter(|r| r.generation == respawn_lease.epoch())
-            .map(|r| RunnerIdentity::from_record(&r));
+        let rate_limited = matches!(e, AcpError::RateLimited(_));
+        let launched = respawn_lease.spawned_runner().or_else(|| {
+            worker_registry::load(session_id)
+                .ok()
+                .flatten()
+                .filter(|record| record.generation == respawn_lease.epoch())
+                .map(|r| RunnerIdentity::from_record(&r))
+        });
+        if respawn_lease.spawned_runner().is_none() {
+            if let Some(launched) = launched {
+                respawn_lease.record_runner(launched);
+            }
+        }
+        if !self.retain_retiring_handle(respawn_lease).await {
+            return;
+        }
         // One lock, after the await: a stop recorded while this waited for
         // `workers` must not be lost to a conversion that drops it.
         let (cancelled, converted) = {
@@ -653,13 +1177,12 @@ impl<S: BroadcastSink> Drain<S> {
                 convert && table.convert_to_stopping(respawn_lease),
             )
         };
-        if let Some(reason) = cancelled.clone() {
+        if cancelled.is_some() {
             info!(
                 target: "acp.supervisor",
                 session = %session_id,
                 "respawn launch failed under a pending stop: {e}"
             );
-            self.publish(Event::Stopped { reason });
         } else {
             warn!(
                 target: "acp.supervisor",
@@ -671,56 +1194,57 @@ impl<S: BroadcastSink> Drain<S> {
                     .insert(session_id.clone(), config.spec.command.clone());
             }
             if !publish_rejection(&e, |event| self.publish(event)) {
-                self.publish(Event::AgentStartupError {
-                    message: format!("ACP agent respawn failed: {e}"),
-                });
+                self.publish(Event::startup_error(format!(
+                    "ACP agent respawn failed: {e}"
+                )));
             }
         }
         if converted {
             // Under a pending stop the replaced runner is retired as well.
-            let retire_previous = cancelled.is_some();
-            let settlement = tear_down_replacement(
-                &*self.process_control,
-                session_id,
-                launched,
-                previous.filter(|_| retire_previous),
-            )
-            .await;
-            settle_sweeping_if_owed(
-                &self.process_control,
-                &self.lifecycle,
-                &self.notify,
-                respawn_lease,
-                settlement,
-            )
-            .await;
+            respawn_lease.owe_stop_completion(None);
+            if previous.is_some() && cancelled.is_some() {
+                respawn_lease.owe_previous_retirement();
+            }
+            super::teardown::retire_registered_clients(&self.lifecycle, respawn_lease).await;
+            let settlement =
+                super::teardown::tear_down_lease(&*self.process_control, respawn_lease, false)
+                    .await;
+            self.settle_retirement(respawn_lease, settlement).await;
+        }
+        if rate_limited {
+            self.rate_limit_wake.notify_one();
         }
     }
 
     /// Honor a stop that raced the respawn: retire the replacement and the runner it replaced.
-    async fn finish_cancelled(
-        &self,
-        respawn_lease: &Lease,
-        previous: Option<RunnerIdentity>,
-        reason: String,
-        launched: Option<RunnerIdentity>,
-    ) {
-        self.workers.lock().await.remove(&self.session_id);
+    async fn finish_cancelled(&self, respawn_lease: &Lease, previous: Option<RunnerIdentity>) {
+        if previous.is_some() {
+            respawn_lease.owe_previous_retirement();
+        }
+        if !self.retain_retiring_handle(respawn_lease).await {
+            return;
+        }
+        super::teardown::retire_registered_clients(&self.lifecycle, respawn_lease).await;
         let settlement =
-            tear_down_replacement(&*self.process_control, &self.session_id, launched, previous)
-                .await;
-        // The stop left this lease stopping and owing the sweep, which holds
-        // off a replacement start until the settle.
-        settle_sweeping_if_owed(
-            &self.process_control,
-            &self.lifecycle,
-            &self.notify,
-            respawn_lease,
-            settlement,
-        )
-        .await;
-        self.publish(Event::Stopped { reason });
+            super::teardown::tear_down_lease(&*self.process_control, respawn_lease, false).await;
+        self.settle_retirement(respawn_lease, settlement).await;
     }
+}
+
+/// Whether the sandbox container `name` is known to be gone. A runtime error, or a probe
+/// slower than the respawn backoff, is unknown rather than gone; the slow probe is killed.
+async fn sandbox_container_gone(name: String) -> bool {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // Also kills the probe when a cancelled respawn drops this future.
+    let _kill = cancel.clone().drop_guard();
+    let probe = tokio::task::spawn_blocking(move || {
+        crate::containers::get_container_runtime()
+            .does_container_exist_until_cancelled(&name, &cancel)
+    });
+    matches!(
+        tokio::time::timeout(RESPAWN_BACKOFF, probe).await,
+        Ok(Ok(Ok(false)))
+    )
 }
 
 async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecision {
@@ -827,7 +1351,7 @@ mod tests {
                 Box::pin(async { panic!("a stopped worker must not respawn") })
             }));
         let id = "cli-stop-disconnect";
-        save_record(id, 4242, 0);
+        save_attested_test_record(id, 4242, 0);
         let record = worker_registry::load(id).unwrap().unwrap();
         let lease = sup
             .test_install_runner(
@@ -836,6 +1360,7 @@ mod tests {
                 Some(RunnerIdentity::from_record(&record)),
             )
             .await;
+        lease.record_scope(record.scope.clone());
         let intent = worker_registry::request_stop(&record).unwrap();
         let (tx, rx) = mpsc::channel(4);
         let drain = sup.start_drain_task(id.into(), lease, rx, None);
@@ -914,7 +1439,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn native_drain_sweeps_before_admitting_replacement() {
+    async fn unattested_native_drain_retains_replacement_fencing() {
         use crate::acp::runner_lifecycle::WorkerPhase;
 
         for key in ["prime-agent", "audit-prime"] {
@@ -947,11 +1472,61 @@ mod tests {
                 control.releases(),
                 [(id.into(), Some(WorkerPhase::Stopping))]
             );
-            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent);
-            assert!(lock_recover(&sup.lifecycle)
-                .admit(id, crate::acp::runner_lifecycle::ResumeKind::Spawn,)
-                .is_ok());
+            let mut lifecycle = lock_recover(&sup.lifecycle);
+            assert!(matches!(
+                lifecycle.admit(id, crate::acp::runner_lifecycle::ResumeKind::Spawn),
+                Err(crate::acp::runner_lifecycle::AdmitError::TeardownPending)
+            ));
+            assert_eq!(lifecycle.occupied_slots(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn native_respawn_retains_unresolved_ownership_when_its_record_disappears() {
+        let _home = isolate_home();
+        let id = "native-respawn-missing-route";
+        let socket = worker_registry::socket_path_for(id).unwrap();
+        let mut record = worker_record(id, 4242, socket.clone());
+        record.agent_key = "prime-agent".into();
+        worker_registry::save(&record).unwrap();
+        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new())
+            .with_process_control(Arc::new(
+                crate::acp::runner_lifecycle::test_support::FakeProcessControl::default(),
+            ))
+            .with_launcher(launcher);
+        let mut config = runner_config(socket);
+        config.agent_key = "prime-agent".into();
+        let lease = sup.test_install_runner(id, config, None).await;
+        assert_eq!(sup.worker_state(id).await, AcpWorkerState::Running);
+        let (sender, inbound) = mpsc::channel(4);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        drop(sender);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sup.worker_state(id).await != AcpWorkerState::Resuming {
+            assert!(
+                !drain.is_finished() && std::time::Instant::now() < deadline,
+                "the live record must admit a respawn before its backoff"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Paused time keeps the approved respawn in backoff until the route disappears.
+        std::fs::remove_file(worker_registry::record_path(id).unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("respawn drain must reach its terminal ownership decision")
+            .unwrap();
+        assert!(sup.is_owned(id).await);
+        assert!(matches!(
+            sup.reserve_spawn(
+                id,
+                super::super::ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit
+            )
+            .await,
+            Err(super::super::SupervisorError::TeardownPending(_))
+        ));
     }
 
     #[tokio::test]
@@ -983,6 +1558,33 @@ mod tests {
         assert!(
             matches!(decision, RestartDecision::UserStopped),
             "no registry entry means a user stop, got {decision:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_model_config_pick_reaches_the_respawn_config() {
+        let (_home, tmp) = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let socket = tmp.path().join("pick.sock");
+        worker_registry::save(&worker_record("s-pick", std::process::id(), socket.clone()))
+            .unwrap();
+        sup.test_install_runner("s-pick", runner_config(socket), None)
+            .await;
+
+        sup.refresh_cached_model_config("s-pick", "ultracode", "on")
+            .await;
+
+        let RestartDecision::Respawn(config) = restart_decision(&sup.workers, "s-pick").await
+        else {
+            panic!("a runner worker respawns");
+        };
+        assert_eq!(
+            config
+                .default_model_config
+                .get("ultracode")
+                .map(String::as_str),
+            Some("on")
         );
     }
 
@@ -1027,9 +1629,9 @@ mod tests {
                 .await
                 .unwrap();
             inbound_tx
-                .send(Event::AgentStartupError {
-                    message: "ACP connection failed: native binary failed to launch".into(),
-                })
+                .send(Event::startup_error(
+                    "ACP connection failed: native binary failed to launch",
+                ))
                 .await
                 .unwrap();
             drop(inbound_tx);
@@ -1052,7 +1654,7 @@ mod tests {
                 "{id}: only a registry-backed attached crash re-arms"
             );
             let banner_published = sink.frames.lock().unwrap().iter().any(|(_, _, ev)| {
-                matches!(ev, Event::AgentStartupError { message } if message.contains("crashed more than"))
+                matches!(ev, Event::AgentStartupError { message, .. } if message.contains("crashed more than"))
             });
             assert!(
                 !banner_published,
@@ -1066,6 +1668,68 @@ mod tests {
                 usize::from(!expect_rearm),
                 "{id}: a registry-gone attached crash is a user stop"
             );
+        }
+    }
+
+    /// A runner stopped on purpose closes its connection with an error that is
+    /// not a startup failure, before or after the session is assigned. A marker
+    /// naming another generation belongs to a different runner, so its error passes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deliberate_restart_publishes_no_startup_error() {
+        // (name, session assigned first, marker generation, error is a deliberate close)
+        let cases = [
+            ("after assignment", true, 4, true),
+            ("before assignment", false, 4, true),
+            ("marker for another runner", false, 3, false),
+        ];
+        for (name, assigned, marker, deliberate) in cases {
+            let (_home, tmp) = isolate_home();
+            let id = "s-deliberate";
+            let sink = VecSink::new();
+            let sup = Supervisor::new(sink.clone());
+            worker_registry::save(
+                &worker_record(id, std::process::id(), tmp.path().join("attach.sock"))
+                    .with_generation(4),
+            )
+            .unwrap();
+            worker_registry::mark_restart_pending(id, marker);
+            let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
+                crate::acp::state::AcpSessionId(id.into()),
+            );
+            let lease = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            if assigned {
+                inbound_tx
+                    .send(Event::AcpSessionAssigned {
+                        acp_session_id: "acp-1".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            inbound_tx
+                .send(Event::startup_error(
+                    "ACP connection failed: agent transport closed",
+                ))
+                .await
+                .unwrap();
+            drop(inbound_tx);
+            tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .expect("drain task should exit within 2s of inbound close")
+                .unwrap();
+
+            let published = sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, ev)| matches!(ev, Event::AgentStartupError { .. }))
+                .count();
+            assert_eq!(published, usize::from(!deliberate), "{name}: published");
         }
     }
 
@@ -1093,6 +1757,27 @@ mod tests {
                 model: "claude".into(),
                 output_file: "/tmp/nonexistent-4029.jsonl".into(),
                 started_at: chrono::Utc::now(),
+                workflow: None,
+            },
+        );
+        sink.publish(
+            id,
+            2,
+            &Event::SubagentUpdated {
+                subagent: crate::acp::state::SubagentRecord {
+                    session_id: "child".into(),
+                    parent_session_id: "root".into(),
+                    parent_tool_call_id: Some("msg-1".into()),
+                    title: None,
+                    description: None,
+                    state: crate::acp::state::SubagentState::Running,
+                    stop_reason: None,
+                    error: None,
+                    cancel_capable: true,
+                    model: None,
+                    background: true,
+                },
+                at: chrono::Utc::now(),
             },
         );
         let sup = Supervisor::new(sink);
@@ -1118,13 +1803,19 @@ mod tests {
             "the dropped worker's sub-agent must be detached in the durable log"
         );
         let mut state = AcpState::new(AcpSessionId(id.into()), AgentName("claude".into()), None);
-        for (_, event) in store.replay_from(id, 0) {
-            state.apply_event(event).unwrap();
+        for (seq, event) in store.replay_from(id, 0) {
+            state.apply_event(seq, event).unwrap();
         }
         assert_eq!(
             state.background_agents[0].status,
             BackgroundAgentStatus::Detached
         );
+        assert_eq!(
+            state.subagents[0].stop_reason.as_deref(),
+            Some("cancelled"),
+            "the dropped worker's subagent closes as cancelled"
+        );
+        assert!(store.open_subagents(id).is_empty());
         assert!(
             !state.has_active_background_agent(),
             "the sidebar dot must not stay lit behind a stopped worker"
@@ -1137,9 +1828,8 @@ mod tests {
         let rate_limited = vec![Event::Stopped {
             reason: "rate_limited".into(),
         }];
-        let startup_error = Event::AgentStartupError {
-            message: "ACP connection failed: native binary failed to launch".into(),
-        };
+        let startup_error =
+            Event::startup_error("ACP connection failed: native binary failed to launch");
         let established = Event::AcpSessionAssigned {
             acp_session_id: "acp-1".into(),
         };
@@ -1171,6 +1861,15 @@ mod tests {
                 Vec::new()
             };
             assert_eq!(sup.take_startup_failures(), expected_failures, "{id}");
+            // The drain has ended, so nothing else can signal: a pending wake is this end's.
+            let woke = tokio::time::timeout(Duration::from_millis(50), sup.rate_limit_parked())
+                .await
+                .is_ok();
+            assert_eq!(
+                woke,
+                id == "s-rl",
+                "{id}: only a rate-limited end wakes the reconciler"
+            );
             let published: Vec<Event> = sink
                 .frames
                 .lock()
@@ -1194,11 +1893,53 @@ mod tests {
             let crash_messages = published
                 .iter()
                 .filter(|ev| {
-                    matches!(ev, Event::AgentStartupError { message } if message.contains("crashed more than"))
+                    matches!(ev, Event::AgentStartupError { message, .. } if message.contains("crashed more than"))
                 })
                 .count();
             assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
         }
+    }
+
+    /// A runner drops its control channel when a frame write takes over 2 s,
+    /// so a stalled save must not stop the drain reading the next frames.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_event_save_does_not_stop_the_drain_reading_frames() {
+        let (sink, store, _rx, tmp) = channel_sink();
+        let sup = Supervisor::new(Arc::clone(&sink));
+        let id = "s-stalled-save";
+        let lease = sup.test_install_stdio(id).await;
+        let blocker = rusqlite::Connection::open(tmp.path().join("acp.db")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(64);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        let frames = 256;
+        let sent = tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..frames {
+                inbound_tx.send(Event::ThinkingStarted).await.unwrap();
+            }
+        })
+        .await;
+        blocker.execute_batch("COMMIT").unwrap();
+        sent.expect("the drain must keep reading frames while a save is stalled");
+
+        // Closing the stream lets the drain take every frame before the flush.
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain must end once its stream closes")
+            .unwrap();
+        sink.flush();
+        let stored: Vec<u64> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::ThinkingStarted))
+            .map(|(seq, _)| seq)
+            .collect();
+        assert_eq!(
+            stored,
+            (1..=frames).collect::<Vec<u64>>(),
+            "every frame is stored once, in order"
+        );
     }
 
     #[tokio::test]
@@ -1238,7 +1979,7 @@ mod tests {
             assert!(events
                 .iter()
                 .any(|(_, _, event)| matches!(event, Event::SessionContextReset { .. })));
-            assert!(events.iter().any(|(_, _, event)| matches!(event, Event::AgentStartupError { message } if message.contains("Could not commit the isolated native context"))));
+            assert!(events.iter().any(|(_, _, event)| matches!(event, Event::AgentStartupError { message, .. } if message.contains("Could not commit the isolated native context"))));
             assert!(!events
                 .iter()
                 .any(|(_, _, event)| matches!(event, Event::AcpSessionAssigned { .. })));
@@ -1263,22 +2004,24 @@ mod tests {
         );
         let lifecycle = Arc::clone(&sup.lifecycle);
         control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_record("s-resp", 4242, 0);
+        save_attested_test_record("s-resp", 4242, 0);
         let socket = worker_registry::socket_path_for("s-resp").unwrap();
         let lease = sup
             .test_install_runner(
                 "s-resp",
                 runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
+                Some(attested_test_identity(4242, 0)),
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
         let drain = sup.start_drain_task("s-resp".into(), lease, inbound_rx, None);
         drop(inbound_tx);
 
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the replacement freezes proof before its stop gate");
         assert_eq!(sup.worker_state("s-resp").await, AcpWorkerState::Resuming);
-        sup.shutdown_idle("s-resp").await.expect("cancel");
+        sup.shutdown_idle("s-resp", None).await.expect("cancel");
         gate.open.notify_one();
 
         tokio::time::timeout(Duration::from_secs(5), drain)
@@ -1315,6 +2058,108 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn permanent_delete_during_respawn_uses_the_replacement_client() {
+        let _home = isolate_home();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242).alive(4343);
+        let gate = Gate::default();
+        let (launcher, deleted) = recording_gated_launcher(
+            &gate,
+            4343,
+            "s-resp-delete",
+            "native-replacement",
+            Some(attested_test_birth(4343, 1)),
+        );
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        save_attested_test_record("s-resp-delete", 4242, 0);
+        let socket = worker_registry::socket_path_for("s-resp-delete").unwrap();
+        let lease = sup
+            .test_install_runner(
+                "s-resp-delete",
+                runner_config(socket),
+                Some(attested_test_identity(4242, 0)),
+            )
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-resp-delete".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("replacement publishes its adapter session before the gate");
+        assert_eq!(
+            sup.worker_state("s-resp-delete").await,
+            AcpWorkerState::Resuming
+        );
+        let record = worker_registry::load_strict("s-resp-delete")
+            .unwrap()
+            .expect("replacement registry record is published");
+        assert_eq!(
+            record.stored_acp_session_id.as_deref(),
+            Some("native-replacement")
+        );
+        let respawning_lease = sup
+            .capture_retirement("s-resp-delete")
+            .unwrap()
+            .lease
+            .expect("respawn owns a cancellation lease");
+        let cancellation = respawning_lease.cancellation().clone();
+        let cancelled = tokio::spawn(async move { cancellation.cancelled().await });
+        let deletion = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move {
+                sup.shutdown_and_delete_and_wait("s-resp-delete", Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), cancelled)
+            .await
+            .expect("permanent delete cancels the respawn")
+            .expect("cancellation observer does not panic");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !lock_recover(&sup.lifecycle).adapter_delete_pending(&respawning_lease) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "permanent delete did not register adapter deletion debt"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !deleted.load(std::sync::atomic::Ordering::SeqCst),
+            "replacement has not returned its client before the gate opens"
+        );
+        gate.open.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), deletion)
+            .await
+            .expect("permanent delete waits for respawn retirement")
+            .expect("delete task does not panic")
+            .expect("delete settles");
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task settles after deletion")
+            .unwrap();
+        assert!(
+            deleted.load(std::sync::atomic::Ordering::SeqCst),
+            "session/delete was sent through the replacement client"
+        );
+        assert!(worker_registry::load_strict("s-resp-delete")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sup.worker_state("s-resp-delete").await,
+            AcpWorkerState::Absent
+        );
+    }
+
     /// A stop recorded while a failed respawn waits for `workers` still
     /// retires both runners and releases the scope before the settle.
     #[tokio::test]
@@ -1335,9 +2180,15 @@ mod tests {
                 let (entered, open) = (Arc::clone(&entered), Arc::clone(&open));
                 let failing = Arc::clone(&failing);
                 Box::pin(async move {
+                    let lease = config
+                        .launch_lease
+                        .as_ref()
+                        .expect("supervisor retains its producer lease");
+                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
                     entered.notify_one();
                     open.notified().await;
-                    save_record(&id.0, 4343, config.generation);
+                    save_attested_test_record(&id.0, 4343, config.generation);
                     failing.notify_one();
                     Err(AcpError::Spawn("dial deadline".into()))
                 })
@@ -1351,28 +2202,32 @@ mod tests {
         );
         let lifecycle = Arc::clone(&sup.lifecycle);
         control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_record("s-respfail", 4242, 0);
+        save_attested_test_record("s-respfail", 4242, 0);
         let socket = worker_registry::socket_path_for("s-respfail").unwrap();
         let lease = sup
             .test_install_runner(
                 "s-respfail",
                 runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
+                Some(attested_test_identity(4242, 0)),
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
         let drain = sup.start_drain_task("s-respfail".into(), lease, inbound_rx, None);
         drop(inbound_tx);
 
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the replacement records its proof before parking");
         let workers = sup.workers.lock().await;
         gate.open.notify_one();
         // The drain has no await between the failed launch and `workers`,
         // so on this single-threaded runtime it is parked on the held lock.
-        failing.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), failing.notified())
+            .await
+            .expect("the failed replacement reaches the held workers gate");
         // What `shutdown` does under the `workers` lock it holds.
         assert!(matches!(
-            lock_recover(&sup.lifecycle).begin_stop("s-respfail", "idle_auto_stop"),
+            lock_recover(&sup.lifecycle).begin_stop("s-respfail", "idle_auto_stop", false),
             StopDecision::CancelRequested
         ));
         drop(workers);
@@ -1412,7 +2267,13 @@ mod tests {
         control.alive(4242).immortal(4343);
         let launcher: Launcher = Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
             Box::pin(async move {
-                save_record(&id.0, 4343, config.generation);
+                let lease = config
+                    .launch_lease
+                    .as_ref()
+                    .expect("supervisor retains its producer lease");
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                save_attested_test_record(&id.0, 4343, config.generation);
                 Err(AcpError::Spawn("dial deadline".into()))
             })
         });
@@ -1423,13 +2284,13 @@ mod tests {
         );
         let lifecycle = Arc::clone(&sup.lifecycle);
         control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_record("s-late-respawn", 4242, 0);
+        save_attested_test_record("s-late-respawn", 4242, 0);
         let socket = worker_registry::socket_path_for("s-late-respawn").unwrap();
         let lease = sup
             .test_install_runner(
                 "s-late-respawn",
                 runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
+                Some(attested_test_identity(4242, 0)),
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
@@ -1438,7 +2299,9 @@ mod tests {
 
         // Paused time only advances once this task idles, so the teardown
         // waits out its grace until the replacement exits below.
-        control.terminated().await;
+        tokio::time::timeout(Duration::from_secs(5), control.terminated())
+            .await
+            .expect("the failed replacement enters captured TERM teardown");
         assert_eq!(control.signals(), [(4343, "TERM")]);
         assert_eq!(
             sup.worker_state("s-late-respawn").await,
@@ -1448,12 +2311,17 @@ mod tests {
             .await
             .expect("already stopping");
         assert!(control.releases().is_empty(), "{:?}", control.releases());
+        assert!(
+            control.is_alive(attested_test_identity(4242, 0)),
+            "the late stop must still retire its captured predecessor"
+        );
         control.exit(4343);
 
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
             .expect("drain task must finish")
             .unwrap();
+        assert_eq!(control.signals(), [(4343, "TERM"), (4242, "TERM")]);
         assert_eq!(
             control.releases(),
             [("s-late-respawn".to_string(), Some(WorkerPhase::Stopping))]
@@ -1475,7 +2343,13 @@ mod tests {
         control.alive(4242).alive(4343);
         let launcher: Launcher = Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
             Box::pin(async move {
-                save_record(&id.0, 4343, config.generation);
+                let lease = config
+                    .launch_lease
+                    .as_ref()
+                    .expect("supervisor retains its producer lease");
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                save_attested_test_record(&id.0, 4343, config.generation);
                 Err(AcpError::Spawn("dial deadline".into()))
             })
         });
@@ -1484,13 +2358,13 @@ mod tests {
                 .with_process_control(control.clone())
                 .with_launcher(launcher),
         );
-        save_record("s-respawn-kept", 4242, 0);
+        save_attested_test_record("s-respawn-kept", 4242, 0);
         let socket = worker_registry::socket_path_for("s-respawn-kept").unwrap();
         let lease = sup
             .test_install_runner(
                 "s-respawn-kept",
                 runner_config(socket),
-                Some(RunnerIdentity::unattested(4242, 0)),
+                Some(attested_test_identity(4242, 0)),
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
@@ -1503,12 +2377,430 @@ mod tests {
             .unwrap();
         assert_eq!(control.signals(), [(4343, "TERM")]);
         assert!(
-            control.is_alive(RunnerIdentity::unattested(4242, 0)),
+            control.is_alive(attested_test_identity(4242, 0)),
             "the previous runner is retained"
         );
         assert!(control.releases().is_empty(), "{:?}", control.releases());
         assert_eq!(
             sup.worker_state("s-respawn-kept").await,
+            AcpWorkerState::Absent
+        );
+    }
+
+    /// A crash respawn parks a sandboxed Session whose container is known gone, and goes
+    /// ahead when the runtime can't say: an error, or a probe slower than the backoff.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_crash_respawn_parks_only_when_the_sandbox_container_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_home, tmp) = isolate_home();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker
+        })
+        .unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let root = tmp.path().display();
+        // `alive` is the container; a slow probe blocks until it is killed.
+        std::fs::write(
+            bin.join("docker"),
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in \"container inspect\")\n\
+                 case \"$(cat {root}/mode)\" in\n\
+                 unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;\n\
+                 slow) echo $$ > {root}/slow.pid; while :; do sleep 0.05; done ;;\n\
+                 esac\n\
+                 [ -e {root}/alive ] && exit 0\n\
+                 echo \"Error: No such container: $3\" >&2; exit 1 ;;\nesac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+        // (mode, container alive after the crash, parks)
+        for (mode, alive, parks) in [
+            ("gone", false, true),
+            ("present", true, false),
+            ("unreachable", false, false),
+            ("slow", false, false),
+        ] {
+            let id = format!("s-container-{mode}");
+            std::fs::write(tmp.path().join("mode"), mode).unwrap();
+            // The container exists while the worker runs.
+            std::fs::write(tmp.path().join("alive"), "").unwrap();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4242).alive(4343);
+            let launches = Arc::new(AtomicUsize::new(0));
+            let launched = Arc::new(tokio::sync::Notify::new());
+            let launcher: Launcher = {
+                let (launches, launched) = (Arc::clone(&launches), Arc::clone(&launched));
+                Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
+                    let (launches, launched) = (Arc::clone(&launches), Arc::clone(&launched));
+                    Box::pin(async move {
+                        let lease = config.launch_lease.as_ref().unwrap();
+                        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                        assert!(
+                            lease.record_runner(attested_test_identity(4343, config.generation))
+                        );
+                        save_attested_test_record(&id.0, 4343, config.generation);
+                        launches.fetch_add(1, Ordering::SeqCst);
+                        launched.notify_one();
+                        Err(AcpError::Spawn("dial deadline".into()))
+                    })
+                })
+            };
+            let sink = VecSink::new();
+            let sup = Arc::new(
+                Supervisor::new(sink.clone())
+                    .with_process_control(control.clone())
+                    .with_launcher(launcher),
+            );
+            save_attested_test_record(&id, 4242, 0);
+            let socket = worker_registry::socket_path_for(&id).unwrap();
+            let mut config = runner_config(socket);
+            config.sandbox_info = Some(sandbox_info());
+            let lease = sup
+                .test_install_runner(&id, config, Some(attested_test_identity(4242, 0)))
+                .await;
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+            let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None);
+            if !alive {
+                std::fs::remove_file(tmp.path().join("alive")).unwrap();
+            }
+            drop(inbound_tx);
+            if mode == "slow" {
+                tokio::time::timeout(Duration::from_secs(5), launched.notified())
+                    .await
+                    .expect("a slow probe must not hold back the respawn");
+                // The cap kills the blocked inspect rather than leaving it to its own timeout.
+                let pid: i32 = std::fs::read_to_string(tmp.path().join("slow.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                // SAFETY: signal 0 only asks whether the probe's PID still exists.
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the capped probe still runs"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("drain task must finish")
+                .unwrap();
+
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                usize::from(!parks),
+                "{mode}"
+            );
+            let typed = sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, event)| {
+                    matches!(
+                        event,
+                        Event::AgentStartupError {
+                            cause: Some(StartupCause::ContainerMissing),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(typed, usize::from(parks), "{mode}");
+            assert_eq!(
+                sup.worker_state(&id).await,
+                AcpWorkerState::Absent,
+                "{mode}"
+            );
+        }
+    }
+
+    fn seed_row(id: &str) -> (crate::session::Storage, String) {
+        let mut inst = crate::session::Instance::new(id, "/tmp");
+        inst.id = id.into();
+        let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
+        let profile = inst.source_profile.clone();
+        storage
+            .update(|rows, _| {
+                *rows = vec![inst];
+                Ok(())
+            })
+            .unwrap();
+        (storage, profile)
+    }
+
+    /// A crash respawn after an archive or a purge launches no replacement.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_for_a_dismissed_row_launches_nothing() {
+        type Dismiss = fn(&mut Vec<crate::session::Instance>);
+        let cases: [(&str, &str, Dismiss); 2] = [
+            ("s-archived", "session_archived", |rows| rows[0].archive()),
+            ("s-purged", "session_gone", |rows| rows.clear()),
+        ];
+        for (id, reason, dismiss) in cases {
+            let _home = isolate_home();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4242);
+            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let launcher: Launcher = {
+                let launches = Arc::clone(&launches);
+                Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
+                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Err(AcpError::Spawn("must not launch".into())) })
+                })
+            };
+            let sink = VecSink::new();
+            let sup = Arc::new(
+                Supervisor::new(sink.clone())
+                    .with_process_control(control.clone())
+                    .with_launcher(launcher),
+            );
+            let (storage, profile) = seed_row(id);
+            storage
+                .update(|rows, _| {
+                    dismiss(rows);
+                    Ok(())
+                })
+                .unwrap();
+            save_attested_test_record(id, 4242, 0);
+            let socket = worker_registry::socket_path_for(id).unwrap();
+            let mut config = runner_config(socket);
+            config.source_profile = Some(profile);
+            let lease = sup
+                .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
+                .await;
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            drop(inbound_tx);
+
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("drain task must finish")
+                .unwrap();
+            assert_eq!(
+                launches.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{id}"
+            );
+            assert_eq!(stopped_reasons(&sink, id), [reason.to_string()], "{id}");
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent, "{id}");
+        }
+    }
+
+    /// An archive or trash that lands while the `before_session` hook runs reaches no launcher.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_dismissed_during_the_hook_launches_nothing() {
+        type Dismiss = fn(&mut Vec<crate::session::Instance>);
+        let cases: [(&str, &str, Dismiss); 2] = [
+            ("s-hook-archived", "session_archived", |rows| {
+                rows[0].archive()
+            }),
+            ("s-hook-trashed", "session_trashed", |rows| rows[0].trash()),
+        ];
+        for (id, reason, dismiss) in cases {
+            let (_home, temp) = isolate_home();
+            let entered = temp.path().join("hook-entered");
+            let release = temp.path().join("hook-release");
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::create_dir_all(&app_dir).unwrap();
+            std::fs::write(
+                app_dir.join("config.toml"),
+                format!(
+                    "[host_hooks]\nbefore_session = \"touch {entered}; while [ ! -e {release} ]; do sleep 0.02; done\"\n",
+                    entered = entered.display(),
+                    release = release.display(),
+                ),
+            )
+            .unwrap();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4242);
+            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let launcher: Launcher = {
+                let launches = Arc::clone(&launches);
+                Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
+                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Err(AcpError::Spawn("must not launch".into())) })
+                })
+            };
+            let sink = VecSink::new();
+            let sup = Arc::new(
+                Supervisor::new(sink.clone())
+                    .with_process_control(control.clone())
+                    .with_launcher(launcher),
+            );
+            let (storage, profile) = seed_row(id);
+            save_attested_test_record(id, 4242, 0);
+            let socket = worker_registry::socket_path_for(id).unwrap();
+            let mut config = runner_config(socket);
+            config.source_profile = Some(profile);
+            let lease = sup
+                .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
+                .await;
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            drop(inbound_tx);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !entered.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("hook must start");
+            storage
+                .update(|rows, _| {
+                    dismiss(rows);
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::write(&release, "").unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("drain task must finish")
+                .unwrap();
+            assert_eq!(
+                launches.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{id}"
+            );
+            assert_eq!(stopped_reasons(&sink, id), [reason.to_string()], "{id}");
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent, "{id}");
+            assert!(storage.load().unwrap()[0].ensure_startable().is_err());
+        }
+    }
+
+    /// A trash that lands during the respawn handshake retires the replacement uninstalled.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_trashed_during_the_handshake_retires_the_replacement() {
+        let _home = isolate_home();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242).alive(4343);
+        let gate = Gate::default();
+        let sink = VecSink::new();
+        let sup = Arc::new(
+            Supervisor::new(sink.clone())
+                .with_process_control(control.clone())
+                .with_launcher(gated_launcher(&gate, 4343)),
+        );
+        let (storage, profile) = seed_row("s-trashed");
+        save_attested_test_record("s-trashed", 4242, 0);
+        let socket = worker_registry::socket_path_for("s-trashed").unwrap();
+        let mut config = runner_config(socket);
+        config.source_profile = Some(profile);
+        let lease = sup
+            .test_install_runner("s-trashed", config, Some(attested_test_identity(4242, 0)))
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-trashed".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        gate.entered.notified().await;
+        storage
+            .update(|rows, _| {
+                rows[0].trash();
+                Ok(())
+            })
+            .unwrap();
+        gate.open.notify_one();
+        control.terminated().await;
+        control.exit(4343);
+
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task must finish")
+            .unwrap();
+        assert!(control.signals().iter().any(|(pid, _)| *pid == 4343));
+        assert_eq!(
+            stopped_reasons(&sink, "s-trashed"),
+            ["session_trashed".to_string()]
+        );
+        assert_eq!(sup.worker_state("s-trashed").await, AcpWorkerState::Absent);
+        assert!(storage.load().unwrap()[0].ensure_startable().is_err());
+    }
+
+    /// A trash that lands before the launcher fails reports the dismissal and retires the
+    /// predecessor, not a launch error.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_respawn_after_a_trash_reports_the_dismissal() {
+        let _home = isolate_home();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242);
+        let gate = Gate::default();
+        let launcher: Launcher = {
+            let entered = Arc::clone(&gate.entered);
+            let open = Arc::clone(&gate.open);
+            Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
+                let entered = Arc::clone(&entered);
+                let open = Arc::clone(&open);
+                Box::pin(async move {
+                    entered.notify_one();
+                    open.notified().await;
+                    Err(AcpError::Spawn("dial deadline".into()))
+                })
+            })
+        };
+        let sink = VecSink::new();
+        let sup = Arc::new(
+            Supervisor::new(sink.clone())
+                .with_process_control(control.clone())
+                .with_launcher(launcher),
+        );
+        let (storage, profile) = seed_row("s-trash-failed");
+        save_attested_test_record("s-trash-failed", 4242, 0);
+        let socket = worker_registry::socket_path_for("s-trash-failed").unwrap();
+        let mut config = runner_config(socket);
+        config.source_profile = Some(profile);
+        let lease = sup
+            .test_install_runner(
+                "s-trash-failed",
+                config,
+                Some(attested_test_identity(4242, 0)),
+            )
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-trash-failed".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        gate.entered.notified().await;
+        storage
+            .update(|rows, _| {
+                rows[0].trash();
+                Ok(())
+            })
+            .unwrap();
+        gate.open.notify_one();
+        control.terminated().await;
+        control.exit(4242);
+
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task must finish")
+            .unwrap();
+        assert_eq!(
+            stopped_reasons(&sink, "s-trash-failed"),
+            ["session_trashed".to_string()]
+        );
+        assert_eq!(
+            sup.worker_state("s-trash-failed").await,
             AcpWorkerState::Absent
         );
     }
@@ -1555,13 +2847,13 @@ mod tests {
             flagged = sup.take_respawned_in_place();
         }
         assert_eq!(flagged, vec!["s-crash".to_string()]);
-        sup.shutdown_idle("s-crash").await.expect("shutdown");
+        sup.shutdown_idle("s-crash", None).await.expect("shutdown");
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn respawn_drops_a_withdrawn_hook_route_and_realigns_native_mcp() {
-        use agent_client_protocol::schema::v1::McpServer;
+        use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, temp) = isolate_home();
         let hook_store = temp.path().join("hook-store");
@@ -1620,8 +2912,85 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn respawn_forwards_a_workspace_launch_repo_project_mcp_servers() {
+        let (_home, temp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let repo = temp.path().join("repo");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            r#"{ "mcpServers": { "project-only": { "command": "pl" } } }"#,
+        )
+        .unwrap();
+        let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
+        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
+        crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
+
+        let mut config = runner_config(worker_registry::socket_path_for("s-ws-mcp").unwrap());
+        config.cwd = workspace;
+        config.config_path = repo;
+        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
+        config.host_environment = config.base_host_environment.clone();
+
+        Drain::<VecSink>::refresh_launch_env("s-ws-mcp", &mut config).await;
+
+        let forwarded = serde_json::to_value(&config.mcp_servers).unwrap();
+        assert!(
+            forwarded
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|server| server["name"] == "project-only"),
+            "{forwarded}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn respawn_discovers_declared_codex_wrapper_store_on_host_only() {
+        let (_home, _temp, account) = codex_wrapper_fixture();
+        // A sandbox applies no override, so it must not read the base store.
+        for (sandboxed, expected) in [(false, vec!["account"]), (true, vec![])] {
+            let mut config =
+                runner_config(worker_registry::socket_path_for("s-codex-wrapper").unwrap());
+            config.agent_key = "work-codex".into();
+            config.tool = "work-codex".into();
+            config.wrapper_substitution = Some(("work-codex".into(), "codex".into()));
+            config.sandbox_info = sandboxed.then(sandbox_info);
+
+            Drain::<VecSink>::refresh_launch_env("s-codex-wrapper", &mut config).await;
+
+            let names: Vec<_> = config
+                .mcp_servers
+                .iter()
+                .map(|server| match server {
+                    agent_client_protocol::v1::schema::McpServer::Stdio(server) => {
+                        server.name.as_str()
+                    }
+                    _ => "unknown",
+                })
+                .collect();
+            assert_eq!(names, expected, "sandboxed={sandboxed}");
+            assert_eq!(
+                config
+                    .host_environment
+                    .iter()
+                    .find(|(key, _)| key == "CODEX_HOME")
+                    .map(|(_, value)| value.as_str()),
+                (!sandboxed)
+                    .then(|| account.join(".codex-work"))
+                    .as_deref()
+                    .and_then(|p| p.to_str()),
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn respawn_reapplies_selected_claude_store_before_native_mcp_discovery() {
-        use agent_client_protocol::schema::v1::McpServer;
+        use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, temp) = isolate_home();
         let declared = temp.path().join("declared");
@@ -1716,11 +3085,985 @@ mod tests {
             .host_environment
             .contains(&("HOOK_VALUE".into(), "kept".into())));
 
-        sup.shutdown_idle("s-store").await.expect("shutdown");
+        sup.shutdown_idle("s-store", None).await.expect("shutdown");
         held_senders.lock().unwrap().clear();
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
             .expect("drain should stop")
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn respawn_reapplies_declared_config_dir_over_a_hook_value() {
+        let (_home, temp) = isolate_home();
+        let declared = temp.path().join("declared");
+        std::fs::create_dir_all(&declared).unwrap();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            format!(
+                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\n'\"\n\
+                 [session.agent_config_dir]\nclaude = \"{}\"\n",
+                temp.path().join("hook").display(),
+                declared.display()
+            ),
+        )
+        .unwrap();
+
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242).alive(4343);
+        let (config_tx, mut config_rx) = mpsc::unbounded_channel();
+        let held_senders: Arc<std::sync::Mutex<Vec<mpsc::Sender<Event>>>> = Default::default();
+        let launcher_senders = Arc::clone(&held_senders);
+        let launcher: Launcher = Arc::new(move |config, session_id| {
+            let config_tx = config_tx.clone();
+            let senders = Arc::clone(&launcher_senders);
+            Box::pin(async move {
+                save_record(&session_id.0, 4343, config.generation);
+                config_tx.send(config).unwrap();
+                let (client, tx) = crate::acp::acp_client::AcpClient::fake_for_test(session_id);
+                senders.lock().unwrap().push(tx);
+                Ok(client.with_runner_pid(4343))
+            })
+        });
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        save_record("s-declared", 4242, 0);
+        let socket = worker_registry::socket_path_for("s-declared").unwrap();
+        let mut config = runner_config(socket);
+        config.agent_key = "claude".into();
+        config.tool = "claude".into();
+        config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
+        let lease = sup
+            .test_install_runner(
+                "s-declared",
+                config,
+                Some(RunnerIdentity::unattested(4242, 0)),
+            )
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-declared".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        let launched = tokio::time::timeout(Duration::from_secs(5), config_rx.recv())
+            .await
+            .expect("respawn should launch")
+            .expect("launcher should capture config");
+        assert_eq!(
+            launched
+                .host_environment
+                .iter()
+                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+                .map(|(_, value)| value.as_str()),
+            declared.to_str()
+        );
+
+        sup.shutdown_idle("s-declared", None)
+            .await
+            .expect("shutdown");
+        held_senders.lock().unwrap().clear();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain should stop")
+            .unwrap();
+    }
+
+    /// Losing only the control channel of a live runner mid-turn reattaches
+    /// that runner and lets its turn finish, through a stalled attempt, a
+    /// resume replaying more updates than the event channel holds, a second
+    /// loss and a silence past the resume-idle grace. A dead runner, an
+    /// undecodable frame or a stop keeps the replacement or stop path.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn control_channel_loss_reattaches_only_a_verified_live_runner() {
+        for case in [
+            ControlLossCase::LiveRunner,
+            ControlLossCase::DeadRunner,
+            ControlLossCase::Undecodable,
+            ControlLossCase::Stopped,
+        ] {
+            control_channel_loss_case(case).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_recovery_resume_refusal_exhausts_attempts_and_reports_the_turn() {
+        control_channel_loss_case(ControlLossCase::RefusedResume).await;
+    }
+
+    /// A completion claimed and queued behind a full event channel when the
+    /// control channel closes still ends the turn once if recovery is
+    /// unavailable: no `runner_control_lost` follows its `prompt_complete`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unrecoverable_loss_after_a_queued_completion_publishes_one_terminal() {
+        use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::sync::oneshot;
+
+        struct Runner(std::process::Child);
+        impl Drop for Runner {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let (_home, tmp) = isolate_home();
+        let id = "s-queued-completion-loss";
+        let native = "native-queued-completion";
+        let socket = tmp.path().join("runner.sock");
+        // A live, unstopped record, so only the missing identity rules out recovery.
+        let runner = Runner(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        worker_registry::save(
+            &worker_registry::WorkerRecord::new(
+                id.into(),
+                runner.0.id(),
+                socket.clone(),
+                "test-agent-acp".into(),
+                "test-agent".into(),
+                tmp.path().into(),
+                None,
+                vec![],
+                vec![],
+                Some(native.into()),
+                None,
+            )
+            .with_generation(7),
+        )
+        .unwrap();
+        let listener =
+            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
+                .unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (fill_tx, fill_rx) = oneshot::channel::<usize>();
+        let (sever_tx, sever_rx) = oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let write = |body| control_protocol::encode_frame(&body).unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(&write(ControlBody::Hello {
+                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                    session_id: id.into(),
+                }))
+                .await
+                .unwrap();
+            while let Ok(Some(frame)) = control_protocol::read_frame(&mut stream).await {
+                let reply = match frame {
+                    ControlBody::Initialize { .. } => ControlBody::Initialized {
+                        result: serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                    },
+                    ControlBody::ResumeSession => ControlBody::SessionReady {
+                        acp_session_id: native.into(),
+                        result: serde_json::json!({}),
+                    },
+                    ControlBody::Prompt { .. } => ControlBody::PromptStarted { prompt_req_id: 77 },
+                    _ => continue,
+                };
+                let prompted = matches!(reply, ControlBody::PromptStarted { .. });
+                stream.write_all(&write(reply)).await.unwrap();
+                if prompted {
+                    break;
+                }
+            }
+            started_tx.send(()).unwrap();
+            for n in 0..fill_rx.await.unwrap() {
+                let chunk = ControlBody::Notify {
+                    method: "session/update".into(),
+                    params: serde_json::json!({"sessionId": native, "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": format!("queued-{n}")}
+                    }}),
+                };
+                stream.write_all(&write(chunk)).await.unwrap();
+            }
+            let completed = ControlBody::PromptCompleted {
+                prompt_req_id: 77,
+                outcome: PromptOutcome::Completed {
+                    stop_reason: Some("end_turn".into()),
+                },
+            };
+            stream.write_all(&write(completed)).await.unwrap();
+            sever_rx.await.unwrap();
+        });
+
+        let mut client = AcpClient::attach(
+            socket.clone(),
+            tmp.path().into(),
+            vec![],
+            native.into(),
+            false,
+            AcpSessionId(id.into()),
+            None,
+            "test-agent".into(),
+            None,
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut inbound = client.take_inbound().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(inbound.recv().await, Some(Event::AcpSessionAssigned { .. })) {}
+        })
+        .await
+        .unwrap();
+        client.test_flush_commands().await;
+        client.send_prompt("run", &[]).await.unwrap();
+        started_rx.await.unwrap();
+        fill_tx.send(inbound.max_capacity()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.test_terminal_claimed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the completion claims its terminal behind the full channel");
+        assert_eq!(inbound.len(), inbound.max_capacity());
+        sever_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.control_loss().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reader records the loss");
+        assert!(
+            client.control_loss().unwrap().turn_in_flight,
+            "EOF snapshots the claimed turn as active"
+        );
+
+        let sink = VecSink::new();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let sup = Supervisor::new(sink.clone()).with_launcher(Arc::new({
+            let launches = Arc::clone(&launches);
+            move |_, _| {
+                launches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(AcpError::Spawn("replacement refused".into())) })
+            }
+        }));
+        let kind = WorkerKind::Runner {
+            spawn_config: Box::new(runner_config(socket.clone())),
+        };
+        // No recorded runner identity: same-runner recovery is unavailable.
+        let lease = sup.test_install_handle(id, client, kind, None).await;
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain settles after the fallback")
+            .unwrap();
+        assert_eq!(stopped_reasons(&sink, id), ["prompt_complete"]);
+        assert!(sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+        assert_eq!(launches.load(Ordering::SeqCst), 1, "fallback replacement");
+        peer.abort();
+        drop(runner);
+    }
+
+    fn recovery_test_drain(supervisor: &Supervisor<VecSink>, id: &str) -> Drain<VecSink> {
+        Drain {
+            session_id: id.into(),
+            sink: Arc::clone(&supervisor.sink),
+            workers: Arc::clone(&supervisor.workers),
+            next_seqs: Arc::clone(&supervisor.next_seqs),
+            incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
+            lifecycle: Arc::clone(&supervisor.lifecycle),
+            process_control: Arc::clone(&supervisor.process_control),
+            launcher: Arc::clone(&supervisor.launcher),
+            notify: Arc::clone(&supervisor.worker_notify),
+            startup_failures: Arc::clone(&supervisor.startup_failures),
+            rate_limit_wake: Arc::clone(&supervisor.rate_limit_wake),
+            pending_context_resets: Arc::clone(&supervisor.pending_context_resets),
+            context_reset: None,
+            respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
+            recovery: None,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_recovery_force_stop_does_not_shut_down_the_next_lease() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-recovery-force";
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242).alive(4343);
+        let (launched_tx, mut launched_rx) = mpsc::channel(1);
+        let supervisor = Supervisor::new(VecSink::new())
+            .with_process_control(control)
+            .with_launcher(Arc::new(move |config, session_id| {
+                let launched_tx = launched_tx.clone();
+                Box::pin(async move {
+                    let lease = config.launch_lease.as_ref().unwrap();
+                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                    save_attested_test_record(&session_id.0, 4343, config.generation);
+                    let (client, events, commands) =
+                        AcpClient::fake_for_test_cmd_recording(session_id);
+                    launched_tx.send((events, commands)).await.unwrap();
+                    Ok(client.with_runner_pid(4343))
+                })
+            }));
+        save_attested_test_record(id, 4242, 0);
+        let lease = supervisor
+            .test_install_runner(
+                id,
+                runner_config(worker_registry::socket_path_for(id).unwrap()),
+                Some(attested_test_identity(4242, 0)),
+            )
+            .await;
+        supervisor
+            .workers
+            .lock()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .restart_history
+            .push(Instant::now());
+        let mut driver = recovery_test_drain(&supervisor, id);
+        // Seed recovery before the assignment and force-stop events are pumped.
+        driver.recovery = Some(Recovery {
+            loss: ControlLoss {
+                io_error: None,
+                turn_in_flight: true,
+            },
+            attempts: 1,
+        });
+        let (events, inbound) = mpsc::channel(4);
+        events
+            .send(Event::AcpSessionAssigned {
+                acp_session_id: "preserved-native".into(),
+            })
+            .await
+            .unwrap();
+        events
+            .send(Event::Stopped {
+                reason: "user_forced".into(),
+            })
+            .await
+            .unwrap();
+        drop(events);
+        let old_epoch = lease.epoch();
+        let task = tokio::spawn(driver.run(lease, inbound));
+        let (events, commands) = tokio::time::timeout(Duration::from_secs(5), launched_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.workers.lock().await[id].lease.epoch() == old_epoch {
+            assert!(Instant::now() < deadline, "the replacement did not install");
+            tokio::task::yield_now().await;
+        }
+        events
+            .send(Event::AuthStatusUpdated { status: None })
+            .await
+            .unwrap();
+        while !supervisor
+            .sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AuthStatusUpdated { .. }))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the new connection did not start pumping"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Hold session assignment while observing the fresh connection across the old deadline.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !commands.lock().unwrap().contains(&"shutdown"),
+            "an expired recovery must not close a later lease"
+        );
+        events
+            .send(Event::AcpSessionAssigned {
+                acp_session_id: "replacement-native".into(),
+            })
+            .await
+            .unwrap();
+        while supervisor.workers.lock().await[id]
+            .native_session_id
+            .as_deref()
+            != Some("replacement-native")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the replacement never established"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            supervisor.workers.lock().await[id].restart_history.len(),
+            2,
+            "one recovery and one respawn consume the shared budget"
+        );
+        assert_eq!(stopped_reasons(&supervisor.sink, id), ["user_forced"]);
+        events
+            .send(Event::Stopped {
+                reason: "rate_limited".into(),
+            })
+            .await
+            .unwrap();
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn live_recovery_confirmed_replay_survives_an_elapsed_deadline() {
+        use crate::acp::control_protocol::{self, ControlBody};
+        use tokio::io::AsyncWriteExt as _;
+        let (_home, temp) = isolate_home();
+        // A confirmed resume finishes publishing after its attempt deadline.
+        let id = "s-deadline-replay";
+        let socket = temp.path().join("runner.sock");
+        let listener =
+            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
+                .unwrap();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let mut peer = tokio::task::JoinSet::new();
+        peer.spawn(async move {
+            let mut close_rx = Some(close_rx);
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let write = |body| control_protocol::encode_frame(&body).unwrap();
+                stream.write_all(&write(ControlBody::Hello {
+                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                    session_id: id.into(),
+                })).await.unwrap();
+                while let Ok(Some(frame)) = control_protocol::read_frame(&mut stream).await {
+                    match frame {
+                        ControlBody::Attach { .. } => {}
+                        ControlBody::Initialize { .. } => {
+                            stream.write_all(&write(ControlBody::Initialized {
+                                result: serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                            })).await.unwrap();
+                        }
+                        ControlBody::ResumeSession => {
+                            stream.write_all(&write(ControlBody::SessionReady {
+                                acp_session_id: "native-deadline".into(),
+                                result: serde_json::json!({}),
+                            })).await.unwrap();
+                            if connection == 1 {
+                                for n in 0..100 {
+                                    stream.write_all(&write(ControlBody::Notify {
+                                        method: "session/update".into(),
+                                        params: serde_json::json!({
+                                            "sessionId": "native-deadline",
+                                            "update": {"sessionUpdate": "agent_message_chunk",
+                                                "content": {"type": "text", "text": format!("chunk-{n}")}}
+                                        }),
+                                    })).await.unwrap();
+                                }
+                                let _ = close_rx.take().unwrap().await;
+                                return;
+                            }
+                        }
+                        other => panic!("unexpected frame {other:?}"),
+                    }
+                }
+            }
+        });
+        let mut first = AcpClient::attach(
+            socket,
+            temp.path().into(),
+            vec![],
+            "native-deadline".into(),
+            false,
+            AcpSessionId(id.into()),
+            None,
+            "test-agent".into(),
+            None,
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(first.take_inbound());
+        let supervisor = Supervisor::new(VecSink::new());
+        let lease = supervisor
+            .test_install_handle(id, first, WorkerKind::Attached, None)
+            .await;
+        let first = Arc::clone(&supervisor.workers.lock().await[id].client);
+        first.shutdown().await.unwrap();
+        let deadline = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
+        let mut next = first
+            .reattach("native-deadline".into(), true, deadline, lease.clone())
+            .await
+            .unwrap();
+        let mut inbound = next.take_inbound().unwrap();
+        let next = Arc::new(next);
+        supervisor.workers.lock().await.get_mut(id).unwrap().client = Arc::clone(&next);
+        let within = Instant::now() + Duration::from_secs(5);
+        while inbound.len() < 64 {
+            assert!(
+                Instant::now() < within,
+                "the confirmed replay did not fill the channel"
+            );
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_REATTACH_DEADLINE + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        let mut driver = recovery_test_drain(&supervisor, id);
+        let pump = tokio::spawn(async move { driver.pump(&mut inbound, lease.epoch()).await });
+        let chunks = || {
+            supervisor
+                .sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(_, _, event)| match event {
+                    Event::AgentMessageChunk { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let within = Instant::now() + Duration::from_secs(5);
+        while chunks().len() < 100 && !pump.is_finished() {
+            assert!(Instant::now() < within, "the confirmed replay stalled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let observed = chunks();
+        let _ = close_tx.send(());
+        next.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        peer.abort_all();
+        assert_eq!(
+            observed,
+            (0..100).map(|n| format!("chunk-{n}")).collect::<Vec<_>>(),
+            "an elapsed resume deadline discarded already-confirmed output"
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum ControlLossCase {
+        LiveRunner,
+        DeadRunner,
+        Undecodable,
+        Stopped,
+        RefusedResume,
+    }
+
+    async fn control_channel_loss_case(case: ControlLossCase) {
+        use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
+        use std::os::unix::process::CommandExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::sync::oneshot;
+
+        struct Runner(std::process::Child);
+        impl Drop for Runner {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let _grace = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_RESUME_IDLE_GRACE_MS", "100"),
+            ("AOE_RESUME_IDLE_CHECK_INTERVAL_MS", "10"),
+        ]);
+        let (_home, tmp) = isolate_home();
+        let id = "s-control-loss";
+        let native = "native-control-loss";
+        let socket = tmp.path().join("runner.sock");
+        let listener =
+            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
+                .unwrap();
+        let mut runner = Runner(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let record = worker_registry::WorkerRecord::new(
+            id.into(),
+            runner.0.id(),
+            socket.clone(),
+            "test-agent-acp".into(),
+            "test-agent".into(),
+            tmp.path().into(),
+            None,
+            vec![],
+            vec![],
+            Some(native.into()),
+            None,
+        )
+        .with_generation(7);
+        let identity = RunnerIdentity::from_record(&record);
+        assert!(identity.birth_fingerprint.is_some());
+        worker_registry::save(&record).unwrap();
+
+        // Connection 0 carries the prompt and is severed mid-turn. On a
+        // live runner, 1 withholds SessionReady, 2 resumes with a burst of
+        // updates and is severed again, and 3 resumes, stays silent, then
+        // completes the turn.
+        const BURST: usize = 100;
+        let update = move |text: String| ControlBody::Notify {
+            method: "session/update".into(),
+            params: serde_json::json!({
+                "sessionId": native,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text}
+                }
+            }),
+        };
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (sever_tx, sever_rx) = oneshot::channel::<()>();
+        let (withheld_tx, withheld_rx) = oneshot::channel();
+        let (sever_again_tx, sever_again_rx) = oneshot::channel::<()>();
+        let (resumed_tx, resumed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let peer = tokio::spawn({
+            let accepts = Arc::clone(&accepts);
+            async move {
+                let mut started_tx = Some(started_tx);
+                let mut sever_rx = Some(sever_rx);
+                let mut withheld_tx = Some(withheld_tx);
+                let mut sever_again_rx = Some(sever_again_rx);
+                let mut resumed_tx = Some(resumed_tx);
+                let mut release_rx = Some(release_rx);
+                let write = |body| control_protocol::encode_frame(&body).unwrap();
+                let ready = || ControlBody::SessionReady {
+                    acp_session_id: native.into(),
+                    result: serde_json::json!({}),
+                };
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let connection = accepts.fetch_add(1, Ordering::SeqCst);
+                    stream
+                        .write_all(&write(ControlBody::Hello {
+                            control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                            session_id: id.into(),
+                        }))
+                        .await
+                        .unwrap();
+                    while let Ok(Some(frame)) = control_protocol::read_frame(&mut stream).await {
+                        match (frame, connection) {
+                            (ControlBody::Attach { .. }, _) => {}
+                            (ControlBody::Initialize { .. }, _) => {
+                                let init = ControlBody::Initialized {
+                                    result: serde_json::json!({
+                                        "protocolVersion": 1, "agentCapabilities": {}
+                                    }),
+                                };
+                                stream.write_all(&write(init)).await.unwrap();
+                            }
+                            (ControlBody::ResumeSession, 0) => {
+                                stream.write_all(&write(ready())).await.unwrap();
+                            }
+                            (ControlBody::Prompt { .. }, 0) => {
+                                let started = ControlBody::PromptStarted { prompt_req_id: 77 };
+                                stream.write_all(&write(started)).await.unwrap();
+                                started_tx.take().unwrap().send(()).unwrap();
+                                sever_rx.take().unwrap().await.unwrap();
+                                if case == ControlLossCase::Undecodable {
+                                    stream.write_all(&[0, 0, 0, 1, b'{']).await.unwrap();
+                                    while let Ok(Some(_)) =
+                                        control_protocol::read_frame(&mut stream).await
+                                    {
+                                    }
+                                }
+                                break;
+                            }
+                            (ControlBody::ResumeSession, connection)
+                                if case == ControlLossCase::RefusedResume && connection > 0 =>
+                            {
+                                let refused = ControlBody::HandshakeFailed {
+                                    error: serde_json::json!({
+                                        "code": -32603, "message": "resume refused"
+                                    }),
+                                };
+                                stream.write_all(&write(refused)).await.unwrap();
+                                while let Ok(Some(_)) =
+                                    control_protocol::read_frame(&mut stream).await
+                                {
+                                }
+                                break;
+                            }
+                            (ControlBody::ResumeSession, 1) => {
+                                while let Ok(Some(_)) =
+                                    control_protocol::read_frame(&mut stream).await
+                                {
+                                }
+                                withheld_tx.take().unwrap().send(()).unwrap();
+                                break;
+                            }
+                            (ControlBody::ResumeSession, 2) => {
+                                for n in 0..BURST {
+                                    let burst = update(format!("progress {n}"));
+                                    stream.write_all(&write(burst)).await.unwrap();
+                                }
+                                // Ordered dispatch denies this foreign-session call
+                                // after all updates reach pending admission.
+                                let barrier = ControlBody::ServerCall {
+                                    call_id: 1,
+                                    method: "fs/read_text_file".into(),
+                                    params: serde_json::json!({
+                                        "sessionId": "unknown", "path": "/unused"
+                                    }),
+                                };
+                                stream.write_all(&write(barrier)).await.unwrap();
+                            }
+                            (ControlBody::ServerError { call_id: 1, error }, 2) => {
+                                assert_eq!(error.code, -32602);
+                                stream.write_all(&write(ready())).await.unwrap();
+                                sever_again_rx.take().unwrap().await.unwrap();
+                                break;
+                            }
+                            (ControlBody::ResumeSession, 3) => {
+                                stream.write_all(&write(ready())).await.unwrap();
+                                resumed_tx.take().unwrap().send(()).unwrap();
+                                release_rx.take().unwrap().await.unwrap();
+                                let chunk = update("original turn completed".into());
+                                let completed = ControlBody::PromptCompleted {
+                                    prompt_req_id: 77,
+                                    outcome: PromptOutcome::Completed {
+                                        stop_reason: Some("end_turn".into()),
+                                    },
+                                };
+                                stream.write_all(&write(chunk)).await.unwrap();
+                                stream.write_all(&write(completed)).await.unwrap();
+                            }
+                            (frame, connection) => {
+                                panic!("unexpected frame on connection {connection}: {frame:?}")
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let sink = VecSink::new();
+        let control = Arc::new(ObservedProcessControl::default());
+        let launches = Arc::new(AtomicUsize::new(0));
+        // Restart budget charged by the time the replacement launches.
+        let charged = Arc::new(AtomicUsize::new(0));
+        let sup = Supervisor::new(sink.clone()).with_process_control(control.clone());
+        let workers = Arc::clone(&sup.workers);
+        let sup = sup.with_launcher(Arc::new({
+            let launches = Arc::clone(&launches);
+            let charged = Arc::clone(&charged);
+            move |_, _| {
+                launches.fetch_add(1, Ordering::SeqCst);
+                let workers = Arc::clone(&workers);
+                let charged = Arc::clone(&charged);
+                Box::pin(async move {
+                    let history = workers.lock().await[id].restart_history.len();
+                    charged.store(history, Ordering::SeqCst);
+                    Err(AcpError::Spawn("replacement refused".into()))
+                })
+            }
+        }));
+        let mut client = AcpClient::attach(
+            socket.clone(),
+            tmp.path().into(),
+            vec![],
+            native.into(),
+            false,
+            AcpSessionId(id.into()),
+            None,
+            "test-agent".into(),
+            None,
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let inbound = client.take_inbound().unwrap();
+        let kind = WorkerKind::Runner {
+            spawn_config: Box::new(runner_config(socket.clone())),
+        };
+        let lease = sup
+            .test_install_handle(id, client, kind, Some(identity))
+            .await;
+        let first = Arc::clone(&sup.workers.lock().await[id].client);
+        // Launches register their client for retirement, as here.
+        lease.retirement().record_client(&first, false);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        first.send_prompt("run the tests", &[]).await.unwrap();
+        started_rx.await.unwrap();
+        match case {
+            ControlLossCase::DeadRunner => {
+                runner.0.kill().unwrap();
+                runner.0.wait().unwrap();
+            }
+            ControlLossCase::Stopped => {
+                worker_registry::request_stop(&record).unwrap();
+            }
+            ControlLossCase::LiveRunner
+            | ControlLossCase::Undecodable
+            | ControlLossCase::RefusedResume => {}
+        }
+        sever_tx.send(()).unwrap();
+
+        let events = || {
+            sink.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, event)| event.clone())
+                .collect::<Vec<_>>()
+        };
+        let progress = || {
+            format!(
+                "replacement launches={}, stops={:?}, control connections={}",
+                launches.load(Ordering::SeqCst),
+                stopped_reasons(&sink, id),
+                accepts.load(Ordering::SeqCst)
+            )
+        };
+        if case == ControlLossCase::LiveRunner {
+            let within = Duration::from_secs(10);
+            tokio::time::timeout(within, withheld_rx)
+                .await
+                .unwrap_or_else(|_| panic!("no bounded reattach attempt: {}", progress()))
+                .unwrap();
+            let chunks = || {
+                events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::AgentMessageChunk { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let deadline = std::time::Instant::now() + within;
+            while !chunks().contains(&format!("progress {}", BURST - 1)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the resumed replay was not delivered: {} chunks, {}",
+                    chunks().len(),
+                    progress()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                chunks(),
+                (0..BURST)
+                    .map(|n| format!("progress {n}"))
+                    .collect::<Vec<_>>()
+            );
+            sever_again_tx.send(()).unwrap();
+            tokio::time::timeout(within, resumed_rx)
+                .await
+                .unwrap_or_else(|_| panic!("no second reattach: {}", progress()))
+                .unwrap();
+            let deadline = std::time::Instant::now() + within;
+            while events()
+                .iter()
+                .filter(|event| matches!(event, Event::AcpSessionAssigned { .. }))
+                .count()
+                < 3
+            {
+                assert!(std::time::Instant::now() < deadline, "{}", progress());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Observe silence beyond the idle grace after resume is committed.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            release_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + within;
+            // Only the reattached runner's real completion carries this chunk.
+            while !events().iter().any(|event| {
+                matches!(event,
+                Event::AgentMessageChunk { text, .. } if text == "original turn completed")
+            }) || stopped_reasons(&sink, id).is_empty()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the original turn never completed: {}",
+                    progress()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "no replacement");
+            assert_eq!(accepts.load(Ordering::SeqCst), 4);
+            assert!(control.signals().is_empty(), "{:?}", control.signals());
+            assert_eq!(stopped_reasons(&sink, id), ["prompt_complete"]);
+            assert!(!events()
+                .iter()
+                .any(|event| matches!(event, Event::AgentStartupError { .. })));
+            assert_eq!(sup.running_identity(id), Some(identity));
+            sup.detach_all().await;
+        } else if case == ControlLossCase::RefusedResume {
+            tokio::time::timeout(Duration::from_secs(15), drain)
+                .await
+                .expect("refused resumes must exhaust their bounded recovery")
+                .unwrap();
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                4,
+                "initial attach and three attempts"
+            );
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "fallback after recovery exhaustion"
+            );
+            assert_eq!(stopped_reasons(&sink, id), ["runner_control_lost"]);
+            assert!(
+                sup.take_startup_failures().is_empty(),
+                "recovery owns the retry"
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), drain)
+                .await
+                .unwrap_or_else(|_| panic!("{case:?}: drain did not settle"))
+                .unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 1, "{case:?}: no reattach");
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                usize::from(case != ControlLossCase::Stopped),
+                "{case:?}"
+            );
+            let stops = stopped_reasons(&sink, id);
+            assert_eq!(
+                stops.contains(&"runner_control_lost".to_string()),
+                case == ControlLossCase::DeadRunner,
+                "{case:?}: {stops:?}"
+            );
+            if case == ControlLossCase::DeadRunner {
+                assert_eq!(
+                    charged.load(Ordering::SeqCst),
+                    1,
+                    "a dead runner is charged only its respawn"
+                );
+            }
+        }
+        peer.abort();
     }
 }

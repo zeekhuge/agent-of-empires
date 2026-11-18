@@ -428,25 +428,31 @@ fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
 }
 
 #[test]
+#[serial_test::serial]
 fn the_sandbox_image_always_submits_whatever_the_field_holds() {
-    let default_image = crate::containers::get_container_runtime().effective_default_image();
-    // (sandbox on?, image field, submitted image)
-    let cases: &[(bool, Option<&str>, &str)] = &[
-        (true, Some("custom/image:tag"), "custom/image:tag"),
-        (true, None, &default_image),
-        (true, Some(""), ""),
-        (false, Some("custom/image:tag"), "custom/image:tag"),
-    ];
-    for (sandbox, image, want) in cases {
-        let mut dialog = sandboxed_dialog();
-        dialog.sandbox_enabled = *sandbox;
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let project = temp_home.path().join("project");
+    fs::create_dir(&project).expect("project directory");
+    for (sandbox, image, want) in [
+        (true, "custom/image:tag", "custom/image:tag"),
+        (true, "  custom/image:tag  ", "custom/image:tag"),
+        (true, "", ""),
+        (false, "custom/image:tag", "custom/image:tag"),
+    ] {
+        let mut dialog = NewSessionDialog::new_with_config(
+            vec!["claude"],
+            project.display().to_string(),
+            Config::default(),
+        );
+        dialog.docker_available = true;
+        dialog.sandbox_enabled = sandbox;
         dialog.sandbox_dirty = true;
-        if let Some(image) = image {
-            dialog.sandbox_image = Input::new(image.to_string());
-        }
+        dialog.sandbox_image = Input::new(image.to_string());
         let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
-        assert_eq!(data.sandbox, *sandbox);
-        assert_eq!(data.sandbox_image, *want);
+        assert_eq!(data.path, project.display().to_string());
+        assert_eq!(data.sandbox, sandbox);
+        assert_eq!(data.sandbox_image, want);
     }
 }
 
@@ -462,8 +468,8 @@ fn the_sandbox_config_overlay_opens_on_ctrl_p_and_edits_the_image() {
     assert!(dialog.sandbox_config_mode);
     assert_eq!(dialog.sandbox_focused_field, 0);
 
-    // Tab wraps the two rows; Esc and Enter both return to the main form.
-    for expected in [1, 0] {
+    // Tab wraps the three rows; Esc and Enter both return to the main form.
+    for expected in [1, 2, 0] {
         dialog.handle_key(key(KeyCode::Tab));
         assert_eq!(dialog.sandbox_focused_field, expected);
     }
@@ -718,6 +724,8 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
 
     let mut dialog = with_profiles(&["default", "work"]);
     dialog.handle_key(key(KeyCode::Right));
+    // Structured is preselected by default, and its adapter check is not under test.
+    dialog.structured_enabled = false;
     assert_eq!(
         submitted(dialog.handle_key(key(KeyCode::Enter))).profile,
         "work"
@@ -840,6 +848,87 @@ fn editing_the_env_list_does_submit_a_session_override() {
 }
 
 #[test]
+fn hook_env_is_submitted_only_with_sandbox_and_stays_out_of_container_env() {
+    for (sandbox, expected) in [(true, vec!["TOKEN=abc".to_string()]), (false, Vec::new())] {
+        let mut dialog = single_tool_dialog();
+        dialog.docker_available = true;
+        dialog.sandbox_enabled = sandbox;
+        dialog.sandbox_config_mode = true;
+        dialog.sandbox_focused_field = SANDBOX_HOOK_ENV_FIELD;
+        dialog.hook_env.expanded = true;
+
+        dialog.handle_hook_env_list_key(key(KeyCode::Char('a')));
+        for ch in "TOKEN=abc".chars() {
+            dialog.handle_hook_env_list_key(key(KeyCode::Char(ch)));
+        }
+        dialog.handle_hook_env_list_key(key(KeyCode::Enter));
+
+        let data = submitted(dialog.build_submit_result());
+        assert_eq!(data.hook_env, expected);
+        assert!(data.extra_env.is_empty());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn hook_env_does_not_survive_a_profile_switch() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let mut dialog = single_tool_dialog();
+    dialog.available_profiles = vec!["default".to_string(), "other".to_string()];
+    dialog.profile_descriptions = vec![None, None];
+    dialog.docker_available = true;
+    dialog.sandbox_enabled = true;
+    dialog.hook_env.entries = vec!["TOKEN=from-default".to_string()];
+
+    dialog.focused_field = 0;
+    dialog.handle_key(key(KeyCode::Right));
+    assert_eq!(dialog.selected_profile(), "other");
+
+    dialog.sandbox_enabled = true;
+    assert!(dialog.hook_env.entries.is_empty());
+    assert!(submitted(dialog.build_submit_result()).hook_env.is_empty());
+}
+
+#[test]
+fn an_unset_hook_env_variable_warns_about_the_host_hook_not_the_container() {
+    let mut dialog = single_tool_dialog();
+    dialog.sandbox_config_mode = true;
+    dialog.sandbox_focused_field = SANDBOX_HOOK_ENV_FIELD;
+    dialog.hook_env.expanded = true;
+
+    dialog.handle_hook_env_list_key(key(KeyCode::Char('a')));
+    for ch in "AOE_TEST_UNSET_HOOK_VAR".chars() {
+        dialog.handle_hook_env_list_key(key(KeyCode::Char(ch)));
+    }
+    dialog.handle_hook_env_list_key(key(KeyCode::Enter));
+
+    let warning = dialog.error_message.expect("warning for unset variable");
+    assert!(warning.contains("skipped by the host hook"), "{warning}");
+    assert!(!warning.contains("container"), "{warning}");
+}
+
+#[test]
+fn structured_view_setting_gates_the_offer_and_sets_the_default() {
+    use crate::session::config::StructuredView;
+    for (view, offered, starts_structured) in [
+        (StructuredView::Auto, true, false),
+        (StructuredView::Off, false, false),
+        (StructuredView::Terminal, true, false),
+        (StructuredView::Structured, true, true),
+    ] {
+        let mut config = Config::default();
+        config.acp.structured_view = view;
+        assert_eq!(compute_structured_capable("claude", &config), offered);
+        assert_eq!(
+            config.acp.structured_view.starts_structured(),
+            starts_structured
+        );
+    }
+    assert_eq!(Config::default().acp.structured_view, StructuredView::Auto);
+}
+
+#[test]
 fn the_structured_row_appears_only_for_an_acp_capable_tool() {
     // Without the row, index 2 is YOLO.
     let mut dialog = single_tool_dialog();
@@ -866,6 +955,193 @@ fn the_structured_row_appears_only_for_an_acp_capable_tool() {
     dialog.set_structured_capable(false);
     assert!(!dialog.structured_enabled);
     assert!(!submitted(dialog.build_submit_result()).structured);
+}
+
+#[test]
+fn a_custom_agent_locks_yolo_only_in_the_views_that_run_an_always_yolo_base() {
+    // (terminal locked, structured locked), with a Yolo the user turned on beforehand.
+    for (name, expected) in [
+        ("my-pi", (true, true)),
+        ("own-pi", (true, false)),
+        ("my-claude", (false, false)),
+    ] {
+        let mut dialog = NewSessionDialog::new_with_tools(vec![name], TEST_PATH.to_string());
+        let base = name.trim_start_matches("my-").trim_start_matches("own-");
+        dialog
+            .agent_detect_as
+            .insert(name.to_string(), base.to_string());
+        dialog
+            .agent_acp_cmd
+            .insert("own-pi".to_string(), "own-pi-acp".to_string());
+        dialog.set_structured_capable(true);
+        dialog.yolo_mode = true;
+        let locked = |d: &NewSessionDialog| d.field_indices().yolo == FieldIndices::ABSENT;
+        assert_eq!(locked(&dialog), expected.0, "{name} terminal");
+
+        dialog.focused_field = dialog.field_indices().structured;
+        dialog.handle_key(key(KeyCode::Char(' ')));
+        assert!(dialog.structured_enabled, "{name}");
+        assert_eq!(locked(&dialog), expected.1, "{name} structured");
+        // Leaving the lock resets Yolo to the default; an unchanged lock keeps the choice.
+        let yolo = expected.1 || expected.0 == expected.1;
+        assert_eq!(dialog.yolo_mode, yolo, "{name}");
+        assert_eq!(
+            submitted(dialog.build_submit_result()).yolo_mode,
+            yolo,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn declared_always_yolo_does_not_overwrite_the_submitted_preference() {
+    let home = tempfile::tempdir().unwrap();
+    // Declared first so it drops last: the registry reloads after HOME is
+    // restored, never while it still points at the temporary fixture.
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_home(home.path());
+    let manifest = r#"
+id = "acme.yolo"
+name = "Yolo"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "yolo-helper"
+command = "yolo-helper"
+[agent_integrations.launch.yolo]
+kind = "always"
+"#;
+    let dir = crate::plugin::plugins_dir().unwrap().join("acme.yolo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+    crate::session::update_config(|config| {
+        config.plugins.insert(
+            "acme.yolo".into(),
+            crate::session::PluginConfig {
+                grant: Some(crate::session::CapabilityGrant {
+                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
+                    capabilities: Vec::new(),
+                    granted_at: chrono::Utc::now(),
+                }),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    crate::plugin::reload_registry();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["yolo-helper"], TEST_PATH.to_string());
+    dialog.yolo_mode_default = false;
+    dialog.reset_yolo();
+    assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT);
+    assert!(!submitted(dialog.build_submit_result()).yolo_mode);
+}
+
+#[test]
+#[serial_test::serial]
+fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_view() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let repo_mapping = |base: &str| {
+        let repo = tempfile::tempdir().expect("repo dir");
+        fs::create_dir_all(repo.path().join(".agent-of-empires")).expect("repo config dir");
+        fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            format!("[session]\nagent_detect_as = {{ wrap = \"{base}\" }}\n"),
+        )
+        .expect("repo config");
+        repo
+    };
+    let (pi, claude) = (repo_mapping("pi"), repo_mapping("claude"));
+    type Arrive = fn(&mut NewSessionDialog, String);
+    let arrivals: &[(&str, Arrive)] = &[
+        ("typed", |d, path| {
+            d.focused_field = d.path_field();
+            d.path = Input::new(String::new());
+            type_str(d, &path);
+            d.handle_key(key(KeyCode::Tab));
+        }),
+        ("picked", |d, path| {
+            d.focused_field = d.path_field();
+            d.path = Input::new(path);
+            d.handle_key(ctrl_key(KeyCode::Char('p')));
+            d.handle_key(key(KeyCode::Enter));
+            assert!(!d.dir_picker.is_active());
+        }),
+        ("clicked away", |d, path| {
+            d.focused_field = d.path_field();
+            d.path = Input::new(path);
+            let worktree = d.field_indices().worktree;
+            d.focusable_rects
+                .push((worktree, ratatui::layout::Rect::new(0, 9, 30, 1)));
+            d.handle_click(10, 9);
+            assert!(d.worktree_enabled, "the click must toggle the row it hit");
+        }),
+        ("sandbox env edited", |d, path| {
+            d.extra_env_overridden = true;
+            d.set_path(path);
+        }),
+        ("back-tabbed", |d, path| {
+            d.focused_field = d.path_field();
+            d.path = Input::new(path);
+            d.handle_key(key(KeyCode::BackTab));
+            assert_eq!(
+                d.focused_field,
+                d.field_indices().group,
+                "BackTab wraps to Group"
+            );
+        }),
+        ("scratch", |d, _| {
+            d.focused_field = d.field_indices().worktree;
+            d.handle_key(ctrl_key(KeyCode::Char('t')));
+            assert_eq!(
+                d.focused_field,
+                d.field_indices().worktree,
+                "focus stays on Worktree"
+            );
+        }),
+    ];
+    let locked = |d: &NewSessionDialog| d.field_indices().yolo == FieldIndices::ABSENT;
+    // Leaving the `pi` lock must drop the forced Yolo, not submit it.
+    for (from, to, to_locked) in [(&pi, &claude, false), (&claude, &pi, true)] {
+        for (name, arrive) in arrivals {
+            let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
+            dialog.set_path(from.path().to_string_lossy().to_string());
+            assert!(dialog.structured_capable, "{name}");
+            assert_eq!(locked(&dialog), !to_locked, "{name}");
+            arrive(&mut dialog, to.path().to_string_lossy().to_string());
+            // Scratch has no repo, so `wrap` is an unknown agent again.
+            let (lock, capable) = if *name == "scratch" {
+                (false, false)
+            } else {
+                (to_locked, true)
+            };
+            assert_eq!(
+                dialog.structured_capable, capable,
+                "{name} to_locked={to_locked}"
+            );
+            assert_eq!(locked(&dialog), lock, "{name} to_locked={to_locked}");
+            assert_eq!(
+                submitted(dialog.build_submit_result()).yolo_mode,
+                lock,
+                "{name} to_locked={to_locked}"
+            );
+        }
+    }
+
+    // A clicked row the move hides activates nothing in its place.
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["wrap"], TEST_PATH.to_string());
+    dialog.set_path(claude.path().to_string_lossy().to_string());
+    dialog.focused_field = dialog.path_field();
+    dialog.path = Input::new(pi.path().to_string_lossy().to_string());
+    let (yolo, worktree) = (dialog.field_indices().yolo, dialog.worktree_enabled);
+    dialog
+        .focusable_rects
+        .push((yolo, ratatui::layout::Rect::new(0, 9, 30, 1)));
+    dialog.handle_click(10, 9);
+    assert!(locked(&dialog));
+    assert_eq!(dialog.focused_field, dialog.path_field());
+    assert_eq!(dialog.worktree_enabled, worktree);
 }
 
 #[test]
@@ -1163,6 +1439,64 @@ fn branch_picker_opens_for_reachable_repo_paths() {
         );
         assert!(dialog.error_message.is_none());
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn branch_picker_in_attach_mode_lists_only_branches_with_a_worktree() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let repo = branch_picker_repo_in(temp_home.path());
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["branch", "no-worktree"]);
+    let linked = temp_home.path().join("linked");
+    git(&[
+        "worktree",
+        "add",
+        "-b",
+        "has-worktree",
+        linked.to_str().unwrap(),
+    ]);
+
+    let picker_items = |create_new_branch: bool, field: usize| {
+        let mut dialog = worktree_config_dialog(repo.to_string_lossy().to_string());
+        dialog.create_new_branch = create_new_branch;
+        dialog.worktree_config_focused_field = field;
+        dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        assert!(dialog.branch_picker.is_active());
+        dialog
+            .branch_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let attach = picker_items(false, 0);
+    assert!(attach.contains(&"has-worktree".to_string()), "{attach:?}");
+    assert!(!attach.contains(&"no-worktree".to_string()), "{attach:?}");
+    for (create, field) in [(true, 0), (false, WT_BASE_BRANCH_FIELD)] {
+        let all = picker_items(create, field);
+        assert!(all.contains(&"no-worktree".to_string()), "{all:?}");
+    }
+
+    // A multi-repo workspace builds a new worktree per repo, so attach mode
+    // keeps the full branch list there.
+    let mut dialog = worktree_config_dialog(repo.to_string_lossy().to_string());
+    dialog.create_new_branch = false;
+    dialog.workspace_repos = vec!["/tmp/other".to_string()];
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(dialog
+        .branch_picker
+        .filtered_items()
+        .contains(&&"no-worktree".to_string()));
 }
 
 #[test]
@@ -1503,6 +1837,8 @@ fn test_unreadable_registry_keeps_a_held_resolution_for_the_same_path() {
     assert!(dialog.sandbox_enabled, "the project's override resolved");
 
     fs::write(&registry, "{ not json").expect("break registry");
+    // Structured is preselected by default, and its adapter check is not under test.
+    dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(
         data.sandbox,
@@ -1540,6 +1876,8 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
     );
 
     fs::write(&registry, valid).expect("repair registry");
+    // Structured is preselected by default, and its adapter check is not under test.
+    dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(
         data.sandbox,
@@ -1571,6 +1909,8 @@ fn test_unreadable_registry_blocks_submission_until_the_path_resolves() {
 
     // A missing registry file is genuinely empty, and a repaired one resolves the override.
     fs::write(&registry, valid).expect("repair registry");
+    // Structured is preselected by default, and its adapter check is not under test.
+    dialog.structured_enabled = false;
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(
         data.sandbox,
@@ -1681,6 +2021,7 @@ fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
             extra_env: None,
             custom_instruction: None,
             before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
             container_workdir: None,
         });
     }
@@ -1730,7 +2071,7 @@ fn a_selected_session_carries_its_view() {
     fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
     fs::write(
         app_dir.join("config.toml"),
-        "[acp]\noffer_structured_in_new_session = true\n",
+        "[acp]\nstructured_view = \"structured\"\n",
     )
     .expect("global config");
 
@@ -1766,7 +2107,7 @@ fn a_carried_agent_is_judged_by_the_repo_config() {
     fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
     fs::write(
         app_dir.join("config.toml"),
-        "[acp]\noffer_structured_in_new_session = true\n",
+        "[acp]\nstructured_view = \"structured\"\n",
     )
     .expect("global config");
     let repo = tempfile::tempdir().expect("repo");
@@ -1844,4 +2185,87 @@ fn inherited_modes_stop_where_the_form_does() {
         !dialog.sandbox_enabled,
         "no container runtime to sandbox in"
     );
+}
+
+#[test]
+fn workspace_toggle_follows_config_and_is_forced_by_extra_repos() {
+    for default in [false, true] {
+        let mut config = Config::default();
+        config.worktree.enabled = true;
+        config.worktree.workspace_by_default = default;
+        let dialog = NewSessionDialog::new_with_config(vec!["claude"], TEST_PATH.into(), config);
+        assert_eq!(dialog.workspace, default);
+    }
+
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    for _ in 0..WT_WORKSPACE_FIELD {
+        dialog.handle_key(key(KeyCode::Tab));
+    }
+    assert_eq!(dialog.worktree_config_focused_field, WT_WORKSPACE_FIELD);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(screen_text(&draw(&mut dialog)).contains("Workspace: [x]"));
+    dialog.handle_key(key(KeyCode::Esc));
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(data.workspace);
+    assert!(data.extra_repo_paths.is_empty());
+
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    let (col, row) = find(&draw(&mut dialog), "Workspace:");
+    dialog.handle_click(col, row);
+    assert!(dialog.workspace);
+    dialog.handle_click(col, row);
+    assert!(!dialog.workspace);
+
+    // Extra repos need a workspace, so the toggle reads on and ignores input.
+    dialog.workspace_repos = vec!["/repo/one".into()];
+    dialog.worktree_config_focused_field = WT_WORKSPACE_FIELD;
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(!dialog.workspace);
+    assert!(screen_text(&draw(&mut dialog)).contains("required by extra repos"));
+    dialog.handle_key(key(KeyCode::Esc));
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(data.workspace);
+
+    // Without a worktree there is no workspace to make.
+    let mut dialog = single_tool_dialog();
+    dialog.workspace = true;
+    dialog.title = Input::new("t".to_string());
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(!data.workspace);
+}
+
+#[test]
+fn workspace_is_unavailable_when_attaching_an_existing_branch() {
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.workspace = true;
+    dialog.create_new_branch = false;
+    dialog.worktree_config_focused_field = WT_WORKSPACE_FIELD;
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(dialog.workspace, "the toggle ignores input while attaching");
+    let screen = screen_text(&draw(&mut dialog));
+    assert!(screen.contains("Workspace: [ ]"), "{screen}");
+    assert!(screen.contains("new branches only"), "{screen}");
+    dialog.handle_key(key(KeyCode::Esc));
+    assert!(!screen_text(&draw(&mut dialog)).contains("workspace)"));
+    dialog.worktree_branch = Input::new("feat/existing".to_string());
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(!data.workspace);
+
+    // Extra repos make a fresh worktree per repo, so they still need one.
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.create_new_branch = false;
+    dialog.workspace_repos = vec!["/repo/one".into()];
+    dialog.worktree_branch = Input::new("feat/existing".to_string());
+    assert!(screen_text(&draw(&mut dialog)).contains("Workspace: [x]"));
+    dialog.handle_key(key(KeyCode::Esc));
+    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+    assert!(data.workspace);
+
+    // The choice comes back with New Branch.
+    let mut dialog = worktree_config_dialog(TEST_PATH.to_string());
+    dialog.workspace = true;
+    dialog.create_new_branch = false;
+    assert!(screen_text(&draw(&mut dialog)).contains("Workspace: [ ]"));
+    dialog.create_new_branch = true;
+    assert!(screen_text(&draw(&mut dialog)).contains("Workspace: [x]"));
 }

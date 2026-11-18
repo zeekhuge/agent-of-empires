@@ -13,15 +13,18 @@ export type ProfileDefaults = Omit<Extract<Action, { type: "APPLY_PROFILE_DEFAUL
  * neither names a tool, since the reducer keeps the current tool for an empty one.
  */
 export function profileDefaults(settings: Settings, preferredTool: string, currentTool: string): ProfileDefaults {
-  const session = settings.session as Obj;
-  const sandbox = settings.sandbox as Obj;
-  const worktree = settings.worktree as Obj;
+  const session = settings.session;
+  const sandbox = settings.sandbox;
+  const worktree = settings.worktree;
   const tool = preferredTool || (session?.default_tool as string) || "";
-  const acp = (session?.acp_defaults as Obj)?.[tool || currentTool] as Obj;
+  const structuredView = settings.acp?.structured_view ?? "auto";
+  // `acp_defaults` lives in the [acp] section, not [session] (moved by v019).
+  const acp = (settings.acp?.acp_defaults as Obj)?.[tool || currentTool] as Obj;
   return {
     yoloMode: (session?.yolo_mode_default as boolean) ?? false,
     sandboxEnabled: (sandbox?.enabled_by_default as boolean) ?? false,
     worktreeEnabled: (worktree?.enabled as boolean) ?? false,
+    workspaceByDefault: (worktree?.workspace_by_default as boolean) ?? false,
     tool,
     // Without the profile env, an empty extra_env makes the backend use the wrong profile's env.
     extraEnv: Array.isArray(sandbox?.environment)
@@ -29,7 +32,7 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
       : [],
     agentModel: typeof acp?.model === "string" ? acp.model : "",
     agentEffort: typeof acp?.effort === "string" ? acp.effort : "",
-    // `auto` (or unset) keeps the dashboard's own default, the structured view.
-    useStructuredView: (settings.acp as Obj)?.default_new_session_view !== "terminal",
+    structuredViewOffered: structuredView !== "off",
+    useStructuredView: structuredView === "auto" || structuredView === "structured",
   };
 }

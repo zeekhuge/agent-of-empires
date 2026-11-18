@@ -3,13 +3,13 @@
 
 use crate::acp::agent_registry::AgentSpec;
 use crate::session::SandboxInfo;
-use agent_client_protocol::schema::v1::McpServer;
+use agent_client_protocol::v1::schema::McpServer;
 use std::path::PathBuf;
 use std::process::Stdio;
 use tracing::{debug, info, warn};
 
 use super::errors::AcpError;
-use super::resolve_command::resolve_agent_command;
+use super::resolve_command::{resolve_agent_command, Unresolved};
 
 #[derive(Debug, Clone)]
 pub struct SpawnConfig {
@@ -21,6 +21,8 @@ pub struct SpawnConfig {
     pub tool: String,
     pub spec: AgentSpec,
     pub cwd: PathBuf,
+    /// Where repo config is re-read on respawn; see `SpawnRequest::config_path`.
+    pub config_path: PathBuf,
     pub additional_dirs: Vec<PathBuf>,
     /// Request-sourced provider env, filtered by `provider_env_denyreason`.
     pub provider_env: Vec<(String, String)>,
@@ -33,6 +35,9 @@ pub struct SpawnConfig {
     /// The effort was set per session, not inherited from the model's profile
     /// default, so a model change must not re-resolve it.
     pub default_effort_explicit: bool,
+    /// `Instance.acp_model_config`, re-asserted through `model_config` options
+    /// after the model and effort on every establish.
+    pub default_model_config: std::collections::BTreeMap<String, String>,
     /// Applied strictly through a `category:"mode"` option on fresh sessions.
     pub default_mode: Option<String>,
     /// `Instance.agent_model`, re-asserted through a `category:"model"` option
@@ -53,6 +58,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// A conversation existed before this launch, so replacing it must be announced.
+    pub prior_conversation: bool,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base
@@ -60,6 +67,8 @@ pub struct SpawnConfig {
     pub wrapper_substitution: Option<(String, String)>,
     /// Lifecycle epoch stamped on the runner's registry record.
     pub generation: u64,
+    /// Producer cancellation and pre-publication runner identity for the admitted epoch.
+    pub launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Trusted environment before the current hook overlay or Claude routing.
     pub base_host_environment: Vec<(String, String)>,
@@ -177,6 +186,16 @@ pub(super) fn allowlisted_env_pairs(config: &SpawnConfig) -> Vec<(String, String
     pairs
 }
 
+/// AoE's own adapter defaults, applied below every explicit env layer so a
+/// user-set value always wins.
+pub(super) fn adapter_default_env_pairs(config: &SpawnConfig) -> Vec<(String, String)> {
+    crate::acp::agent_compat::ExpectedAgent::from_command(&config.spec.command)
+        .default_env()
+        .iter()
+        .map(|&(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
 /// Key names applied per layer, for the spawn log. Values are never logged.
 #[derive(Debug, Default)]
 pub(super) struct EnvKeys {
@@ -196,6 +215,10 @@ pub(super) fn apply_env_filter(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
+    for (key, value) in adapter_default_env_pairs(config) {
+        cmd.env(&key, value);
+        keys.forwarded.push(key);
+    }
     for (key, value) in inherited_host_env_pairs(config) {
         cmd.env(&key, value);
         keys.inherited.push(key);
@@ -377,6 +400,10 @@ pub(super) fn prime_runtime_for_spawn(
             .args(&argv.docker_args[..argv.exec_prefix_len])
             .args(["sh", "-c", &script])
             .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
+        if let Some(file) = &argv.target_env {
+            file.attach(&mut probe)
+                .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        }
         let bytes = crate::session::capture::run_with_timeout_limit(
             probe,
             std::time::Duration::from_secs(5),
@@ -456,11 +483,20 @@ pub(super) fn spawn_subprocess(
     let app_dir = crate::session::get_app_dir().ok();
     let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
     let (spawn_command, extra_path_dirs) = match &resolved {
-        Some(r) => (
+        Ok(r) => (
             r.path.to_string_lossy().into_owned(),
             r.prepend_paths.clone(),
         ),
-        None => (config.spec.command.clone(), Vec::new()),
+        Err(Unresolved::NotBare) => (config.spec.command.clone(), Vec::new()),
+        Err(error) => {
+            debug!(
+                target: "acp.protocol.spawn",
+                command = %config.spec.command,
+                ?error,
+                "could not resolve command via node-manager dirs; using bare command"
+            );
+            (config.spec.command.clone(), Vec::new())
+        }
     };
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
@@ -524,10 +560,11 @@ pub(super) fn spawn_subprocess(
         );
         // ENOENT is ambiguous: a missing cwd must classify as
         // ProjectPathMissing (#1089) before the unresolved-binary hint (#1048).
-        if e.kind() == std::io::ErrorKind::NotFound && config.cwd.exists() && resolved.is_none() {
-            AcpError::missing_binary_spawn_error(&e, &config.spec.command)
-        } else {
-            AcpError::classify_spawn_error(e, &config.cwd, &spawn_command)
+        match &resolved {
+            Err(reason) if e.kind() == std::io::ErrorKind::NotFound && config.cwd.exists() => {
+                AcpError::unresolved_adapter_spawn_error(&e, config, reason)
+            }
+            _ => AcpError::classify_spawn_error(e, &config.cwd, &spawn_command),
         }
     })?;
 
@@ -613,6 +650,24 @@ mod tests {
         let result = AcpClient::spawn(config, AcpSessionId("s-1".into())).await;
         assert!(matches!(result, Err(AcpError::Spawn(_))));
 
+        // A bare adapter missing from a configured PATH names that PATH.
+        let empty = tempfile::tempdir().unwrap();
+        let mut config = env_test_spawn_config(std::env::temp_dir());
+        config.spec.command = format!("aoe-test-no-such-adapter-{}", std::process::id());
+        config.base_host_environment = vec![("PATH".into(), empty.path().display().to_string())];
+        config.host_environment = config.base_host_environment.clone();
+        match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
+            Err(AcpError::Spawn(msg)) => {
+                assert!(
+                    msg.contains("the PATH `environment` sets for the agent"),
+                    "{msg}"
+                );
+                assert!(!msg.contains("restart `aoe serve`"), "{msg}");
+            }
+            Err(other) => panic!("expected a missing-adapter error, got {other:?}"),
+            Ok(_) => panic!("expected a missing-adapter error, got Ok"),
+        }
+
         // #1089: a renamed project path is typed, not a bare ENOENT.
         let missing =
             std::env::temp_dir().join(format!("aoe-test-missing-cwd-{}", std::process::id()));
@@ -691,9 +746,93 @@ mod tests {
             extra_env: None,
             custom_instruction: None,
             before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
             container_workdir: None,
         });
         assert!(inherited_host_env_pairs(&config).is_empty());
+    }
+
+    /// #5088: `claude-agent-acp` gets a summarized thinking default, other
+    /// adapters do not, and every explicit env layer wins over it.
+    #[test]
+    #[serial_test::serial]
+    fn claude_thinking_default_is_the_lowest_env_layer() {
+        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+        let tmp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let config_path = crate::session::config::config_path().unwrap();
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
+        let stdio_value = |config: &SpawnConfig| {
+            let mut cmd = tokio::process::Command::new("/bin/true");
+            apply_stdio_env(&mut cmd, config, &[]);
+            effective_env_value(cmd.as_std(), KEY)
+        };
+
+        let base = || {
+            let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+            config.spec = reg.get("claude").unwrap().clone();
+            config
+        };
+        let explicit = || vec![(KEY.to_string(), "omitted".to_string())];
+        let cases: [(&str, SpawnConfig, Option<&str>); 6] = [
+            ("default", base(), Some("summarized")),
+            (
+                "absolute .exe path",
+                SpawnConfig {
+                    spec: crate::acp::AgentSpec::from_acp_cmd(
+                        "claude",
+                        "/opt/bin/claude-agent-acp.exe",
+                    )
+                    .unwrap(),
+                    ..base()
+                },
+                Some("summarized"),
+            ),
+            (
+                "codex",
+                SpawnConfig {
+                    spec: reg.get("codex").unwrap().clone(),
+                    ..base()
+                },
+                None,
+            ),
+            (
+                "custom",
+                SpawnConfig {
+                    spec: crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap(),
+                    ..base()
+                },
+                None,
+            ),
+            (
+                "provider_env",
+                SpawnConfig {
+                    provider_env: explicit(),
+                    ..base()
+                },
+                Some("omitted"),
+            ),
+            (
+                "environment",
+                SpawnConfig {
+                    host_environment: explicit(),
+                    ..base()
+                },
+                Some("omitted"),
+            ),
+        ];
+        for (name, config, want) in cases {
+            assert_eq!(stdio_value(&config).as_deref(), want, "{name}");
+        }
+
+        std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[(KEY, "omitted")]);
+        assert_eq!(
+            stdio_value(&base()).as_deref(),
+            Some("omitted"),
+            "inherited"
+        );
     }
 
     /// #3238: each adapter receives only its own allowlisted credentials, and
@@ -965,7 +1104,7 @@ mod tests {
                 Event::SessionContextReset { reason } => kinds.push(format!("reset:{reason}")),
                 Event::RateLimit { info } => kinds.push(format!("rate_limit:{}", info.kind)),
                 Event::Stopped { reason } => kinds.push(format!("stopped:{reason}")),
-                Event::AgentStartupError { message } => {
+                Event::AgentStartupError { message, .. } => {
                     panic!("recoverable failure surfaced a startup error: {message}")
                 }
                 _ => {}

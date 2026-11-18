@@ -3,7 +3,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { test, expect, authHeaders, bootDashboard, type ServeHandle } from "../helpers/liveTest";
+import {
+  test,
+  expect,
+  authHeaders,
+  bootDashboard,
+  confirmPassphraseElevation,
+  type ServeHandle,
+} from "../helpers/liveTest";
 
 test.describe("MCP servers", () => {
   test("MCP panel shows native servers with provenance and redacts secrets", async ({ page, spawnServe }) => {
@@ -36,6 +43,50 @@ test.describe("MCP servers", () => {
     await expect(panel).toContainText("TOKEN");
     await expect(panel).toContainText("Authorization");
   });
+});
+
+test("MCP panel adds, edits, and deletes an AoE-owned server and never shows secrets", async ({ page, spawnServe }) => {
+  // #3045
+  const serve = await spawnServe({
+    seedFn: ({ home }) =>
+      writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { native: { command: "n" } } })),
+  });
+  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  const panel = page.getByTestId("mcp-panel");
+  await expect(panel.getByText("native", { exact: true })).toBeVisible();
+  // Agent-native rows are read-only.
+  await expect(panel.getByLabel("edit native")).toHaveCount(0);
+
+  await panel.getByRole("button", { name: "Add server" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add MCP server" });
+  await dialog.getByLabel("Name").fill("fs");
+  await dialog.getByLabel("Command").fill("mcp-fs");
+  await dialog.getByRole("button", { name: "Add env" }).click();
+  await dialog.getByLabel("env name 1").fill("TOKEN");
+  await dialog.getByLabel("env value 1").fill("SUPER_SECRET_DO_NOT_LEAK");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(dialog).toBeHidden();
+
+  // Persisted: a fresh load still lists it as AoE-owned, with the secret name only.
+  await page.reload();
+  const row = panel.getByText("fs", { exact: true });
+  await expect(row).toBeVisible();
+  await expect(panel).toContainText("TOKEN");
+  await expect(panel).not.toContainText("SUPER_SECRET_DO_NOT_LEAK");
+
+  // Edit the command, leaving the secret untouched.
+  await panel.getByLabel("edit fs").click();
+  const edit = page.getByRole("dialog", { name: "Edit MCP server fs" });
+  await edit.getByLabel("Command").fill("mcp-fs2");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit).toBeHidden();
+  await expect(panel).toContainText("mcp-fs2");
+  await expect(panel).toContainText("TOKEN");
+
+  page.once("dialog", (d) => d.accept());
+  await panel.getByLabel("delete fs").click();
+  await expect(panel.getByText("fs", { exact: true })).toHaveCount(0);
+  await expect(panel.getByText("native", { exact: true })).toBeVisible();
 });
 
 test("skills panel adopts, edits, creates, and deletes skills", async ({ page, spawnServe }) => {
@@ -89,8 +140,10 @@ test("skills panel adopts, edits, creates, and deletes skills", async ({ page, s
   await page.getByRole("button", { name: "+ New skill" }).click();
   await page.getByLabel("New skill directory").fill("new-skill");
   await page.getByLabel("New skill description").fill("Use for new work");
+  // The notice can be replaced before it is observed; assert the response and durable state instead.
+  const created = page.waitForResponse((r) => r.url().endsWith("/api/skills") && r.request().method() === "POST");
   await page.getByRole("button", { name: "Create" }).click();
-  await expect(notice("created")).toBeVisible();
+  expect((await created).ok()).toBe(true);
   await expect(content).toHaveValue(/name: new-skill/);
 
   page.once("dialog", (dialog) => void dialog.accept());
@@ -110,6 +163,11 @@ test.describe("plugins", () => {
     return web!.enabled;
   }
   const webToggle = (page: Page) => page.getByLabel("Enable Web Dashboard");
+  // Unchecking aoe.web asks first (#4582); only Turn off sends the request.
+  const turnOffWeb = async (page: Page) => {
+    await webToggle(page).click();
+    await page.getByTestId("web-dashboard-off-confirm").click();
+  };
 
   test("disabling a builtin plugin persists to the backend and survives a reload", async ({ serve, page }) => {
     // #268, #2090
@@ -118,7 +176,7 @@ test.describe("plugins", () => {
     await expect(webToggle(page)).toBeVisible({ timeout: 10_000 });
     await expect(webToggle(page)).toBeChecked();
     // The checkbox only flips after the async round-trip, so click rather than uncheck.
-    await webToggle(page).click();
+    await turnOffWeb(page);
     await expect(async () => {
       expect(await webEnabled(serve)).toBe(false);
     }).toPass({ timeout: 5_000 });
@@ -126,27 +184,29 @@ test.describe("plugins", () => {
     await expect(webToggle(page)).not.toBeChecked({ timeout: 10_000 });
   });
 
-  test("loopback plugin toggle needs no passphrase elevation", async ({ servePreauthed, page }) => {
-    // #2610: loopback plugin mutations used to 403 and loop the passphrase prompt.
+  test("authenticated TCP plugin changes require passphrase elevation and persist after retry", async ({
+    servePreauthed,
+    page,
+  }) => {
     expect(await webEnabled(servePreauthed)).toBe(true);
     await bootDashboard(page, servePreauthed, "/settings/plugins");
-    await page.evaluate(() => {
-      const w = window as unknown as { __elevationFired?: boolean };
-      w.__elevationFired = false;
-      window.addEventListener("aoe:elevation-required", () => {
-        w.__elevationFired = true;
-      });
-    });
     await expect(webToggle(page)).toBeVisible({ timeout: 10_000 });
     await expect(webToggle(page)).toBeChecked();
-    await webToggle(page).click();
-    await expect(async () => {
-      expect(await webEnabled(servePreauthed)).toBe(false);
-    }).toPass({ timeout: 5_000 });
-    await expect(page.locator('[role="dialog"]').filter({ hasText: /Confirm passphrase/i })).toHaveCount(0);
-    expect(
-      await page.evaluate(() => (window as unknown as { __elevationFired?: boolean }).__elevationFired ?? false),
-    ).toBe(false);
+    await turnOffWeb(page);
+    const prompt = page.getByRole("dialog").filter({ hasText: "Confirm passphrase" });
+    await expect(prompt).toBeVisible({ timeout: 5_000 });
+    expect(await webEnabled(servePreauthed)).toBe(true);
+    await expect(webToggle(page)).toBeChecked();
+
+    await confirmPassphraseElevation(page, servePreauthed);
+    expect(await webEnabled(servePreauthed)).toBe(true);
+    await turnOffWeb(page);
+    await expect.poll(() => webEnabled(servePreauthed)).toBe(false);
+    await expect(webToggle(page)).not.toBeChecked();
+    await expect(prompt).toHaveCount(0);
+    // Re-open the SPA through its authenticated root; deep document navigations lack the binding header.
+    await bootDashboard(page, servePreauthed, "/settings/plugins");
+    await expect(webToggle(page)).not.toBeChecked({ timeout: 10_000 });
   });
 });
 
@@ -177,7 +237,7 @@ test("per-profile setting override leaves global state untouched", async ({ serv
 
   // The TextField saves on blur.
   const defaultTool = page
-    .locator("label", { hasText: /^Default Tool$/ })
+    .locator("label", { hasText: /^Default Agent$/ })
     .locator("..")
     .locator("input[type=text]");
   await defaultTool.fill(sentinel);

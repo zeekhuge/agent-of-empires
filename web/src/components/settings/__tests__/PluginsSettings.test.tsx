@@ -159,6 +159,13 @@ describe("installed plugins", () => {
     expect(screen.getByText(/not granted/)).toBeTruthy();
   });
 
+  it("styles the dev validation badge as a warning", async () => {
+    renderWith([{ ...EXAMPLE, id: "agent-of-empires.claude", validation: "dev", source: "/src/claude" }]);
+    const badge = await screen.findByTestId("plugin-validation-agent-of-empires.claude");
+    expect(badge.textContent).toBe("dev");
+    expect(badge.className).toContain("text-status-warning");
+  });
+
   it("renders load errors", async () => {
     renderWith([STATUS], ["plugins/bad: manifest is invalid"]);
     expect(await screen.findByText(/manifest is invalid/)).toBeTruthy();
@@ -170,22 +177,49 @@ describe("installed plugins", () => {
     expect(await screen.findByText("Failed to load plugins.")).toBeTruthy();
   });
 
-  it("disabling adopts the refreshed list; only the web plugin gets a restart notice", async () => {
+  it("disabling another plugin adopts the refreshed list without a confirm", async () => {
+    renderWith([STATUS]);
+    api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...STATUS, enabled: false }]) });
+    const toggle = (await screen.findByLabelText(`Enable ${STATUS.name}`)) as HTMLInputElement;
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.checked).toBe(false));
+    expect(api.setPluginEnabled).toHaveBeenLastCalledWith(STATUS.id, false);
+    expect(screen.queryByTestId("web-dashboard-off-dialog")).toBeNull();
+  });
+
+  it("disabling the Web dashboard plugin asks first; only Turn off sends the request", async () => {
     const web = { ...STATUS, id: "aoe.web", name: "Web Dashboard" };
-    renderWith([STATUS, web]);
-    for (const [plugin, rest] of [
-      [STATUS, [web]],
-      [web, [{ ...STATUS, enabled: false }]],
-    ] as const) {
-      api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([...rest, { ...plugin, enabled: false }]) });
-      const toggle = (await screen.findByLabelText(`Enable ${plugin.name}`)) as HTMLInputElement;
-      expect(toggle.checked).toBe(true);
+    renderWith([web]);
+    const toggle = (await screen.findByLabelText("Enable Web Dashboard")) as HTMLInputElement;
+    const dismissals: Array<[string, () => void]> = [
+      ["Cancel", () => fireEvent.click(screen.getByRole("button", { name: "Cancel" }))],
+      ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
+      ["backdrop", () => fireEvent.click(screen.getByTestId("web-dashboard-off-dialog"))],
+    ];
+    for (const [how, dismiss] of dismissals) {
       fireEvent.click(toggle);
-      await waitFor(() => expect(toggle.checked).toBe(false));
-      expect(api.setPluginEnabled).toHaveBeenLastCalledWith(plugin.id, false);
-      expect(reportInfo.mock.calls.length > 0).toBe(plugin === web);
+      const dialog = await screen.findByRole("dialog", { name: "Turn off the Web dashboard?" });
+      expect(dialog.textContent, how).toContain("won't start until you turn it back on");
+      dismiss();
+      await waitFor(() => expect(screen.queryByTestId("web-dashboard-off-dialog"), how).toBeNull());
+      expect(toggle.checked, how).toBe(true);
     }
-    expect(reportInfo).toHaveBeenCalledWith("Web dashboard stays up until aoe serve is restarted.");
+    expect(api.setPluginEnabled).not.toHaveBeenCalled();
+
+    api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...web, enabled: false }]) });
+    fireEvent.click(toggle);
+    fireEvent.click(await screen.findByTestId("web-dashboard-off-confirm"));
+    await waitFor(() => expect(toggle.checked).toBe(false));
+    expect(api.setPluginEnabled).toHaveBeenCalledTimes(1);
+    expect(api.setPluginEnabled).toHaveBeenLastCalledWith("aoe.web", false);
+    expect(screen.queryByTestId("web-dashboard-off-dialog")).toBeNull();
+    expect(reportInfo).not.toHaveBeenCalled();
+
+    // Turning it back on needs no confirm.
+    api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([web]) });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.checked).toBe(true));
+    expect(api.setPluginEnabled).toHaveBeenLastCalledWith("aoe.web", true);
   });
 
   it("surfaces a rejected toggle", async () => {
@@ -304,6 +338,7 @@ describe("updates", () => {
           removed_capabilities: [],
           ui: [],
           build_steps: ["sh build.sh"],
+          agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
           runtime_change: null,
           trust_downgrade: false,
           fingerprint: "treeB||community",
@@ -348,11 +383,48 @@ describe("updates", () => {
     await waitFor(() => expect(api.previewPluginUpdate).toHaveBeenCalledWith("example.plugin"));
     expect((await screen.findByTestId("plugin-update-added-caps")).textContent).toContain("fs.read");
     expect(screen.getByTestId("plugin-update-build-steps").textContent).toContain("sh build.sh");
+    expect(screen.getByTestId("plugin-update-agent-integrations").textContent).toContain(
+      "session-agent: TOKEN=local agent --flag",
+    );
     expect(screen.getByTestId("plugin-update-changelog").textContent).toContain("v0.2.0");
     await click("plugin-update-approve");
     await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
     await waitFor(() => expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull());
     await screen.findByTestId("plugin-job-modal");
+  });
+  it("discloses plugin agent commands when they are the only update access", async () => {
+    await openReview(
+      consentPreview({
+        prior_capabilities: [],
+        new_capabilities: [],
+        added_capabilities: [],
+        removed_capabilities: [],
+        ui: [],
+        build_steps: [],
+        agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
+      }),
+    );
+    expect((await screen.findByTestId("plugin-update-agent-integrations")).textContent).toContain(
+      "session-agent: TOKEN=local agent --flag",
+    );
+  });
+  it("shows a fallback when an update agent integration declares no command, and approves", async () => {
+    await openReview(
+      consentPreview({
+        prior_capabilities: [],
+        new_capabilities: [],
+        added_capabilities: [],
+        removed_capabilities: [],
+        ui: [],
+        build_steps: [],
+        agent_integrations: [{ tool: "session-agent" }],
+      }),
+    );
+    expect((await screen.findByTestId("plugin-update-agent-integrations")).textContent).toContain(
+      "session-agent: No launch command declared",
+    );
+    await click("plugin-update-approve");
+    await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeB||community"));
   });
 
   it("renders removed caps, runtime change, trust downgrade, and an empty changelog", async () => {
@@ -454,6 +526,7 @@ describe("marketplace", () => {
       capabilities: ["net"],
       ui: [],
       build_steps: ["sh build.sh"],
+      agent_integrations: [{ tool: "session-agent", command: "agent --flag" }],
       fingerprint: "treeA||community",
     },
   };
@@ -470,11 +543,52 @@ describe("marketplace", () => {
     await click("plugins-install-gh:acme/widget");
     await waitFor(() => expect(api.previewPluginInstall).toHaveBeenCalledWith("gh:acme/widget"));
     expect((await screen.findByTestId("plugin-install-caps")).textContent).toContain("net");
+    expect(screen.getByTestId("plugin-install-agent-integrations").textContent).toContain(
+      "session-agent: agent --flag",
+    );
     expect(screen.getByTestId("plugin-install-build-steps").textContent).toContain("sh build.sh");
     await click("plugin-install-approve");
     await waitFor(() => expect(api.startPluginInstall).toHaveBeenCalledWith("gh:acme/widget", "treeA||community"));
     await waitFor(() => expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull());
     await screen.findByTestId("plugin-job-modal");
+  });
+  it("discloses plugin agent commands when they are the only install access", async () => {
+    if (installConsent.kind !== "ok") throw new Error("expected an install consent fixture");
+    api.previewPluginInstall.mockResolvedValue({
+      kind: "ok",
+      consent: {
+        ...installConsent.consent,
+        capabilities: [],
+        ui: [],
+        build_steps: [],
+        agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
+      },
+    });
+    await search();
+    await click("plugins-install-gh:acme/widget");
+    expect((await screen.findByTestId("plugin-install-agent-integrations")).textContent).toContain(
+      "session-agent: TOKEN=local agent --flag",
+    );
+  });
+  it("shows a fallback when an install agent integration declares no command, and approves", async () => {
+    if (installConsent.kind !== "ok") throw new Error("expected an install consent fixture");
+    api.previewPluginInstall.mockResolvedValue({
+      kind: "ok",
+      consent: {
+        ...installConsent.consent,
+        capabilities: [],
+        ui: [],
+        build_steps: [],
+        agent_integrations: [{ tool: "session-agent" }],
+      },
+    });
+    await search();
+    await click("plugins-install-gh:acme/widget");
+    expect((await screen.findByTestId("plugin-install-agent-integrations")).textContent).toContain(
+      "session-agent: No launch command declared",
+    );
+    await click("plugin-install-approve");
+    await waitFor(() => expect(api.startPluginInstall).toHaveBeenCalledWith("gh:acme/widget", "treeA||community"));
   });
 
   it("surfaces a preview error without opening the consent modal", async () => {

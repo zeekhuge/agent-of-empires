@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::protocol::{
     ContextPrimerQuery, ContextPrimerResponse, FilesResponse, ReplayQuery, ReplayResponse,
 };
+use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::api::{find_instance, instance_exists};
 
 use super::*;
@@ -17,6 +18,8 @@ const WORKER_LOG_DEFAULT_TAIL: usize = 200;
 const WORKER_LOG_MAX_TAIL: usize = 2000;
 /// Read window cap so a runaway log cannot pin the daemon.
 const WORKER_LOG_MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// A modal rereads task output every couple of seconds, so its window is far smaller than a log's.
+const TASK_OUTPUT_MAX_READ_BYTES: u64 = 256 * 1024;
 
 const MAX_LISTED_FILES: usize = 5000;
 
@@ -156,17 +159,22 @@ pub(crate) fn read_log_tail(
     path: &std::path::Path,
     tail: usize,
 ) -> std::io::Result<(Vec<String>, bool, bool)> {
+    match std::fs::File::open(path) {
+        Ok(file) => read_tail(file, tail, WORKER_LOG_MAX_READ_BYTES),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false, false)),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_tail(
+    mut file: std::fs::File,
+    tail: usize,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<String>, bool, bool)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), false, false));
-        }
-        Err(e) => return Err(e),
-    };
     let len = file.metadata()?.len();
-    let read_from = len.saturating_sub(WORKER_LOG_MAX_READ_BYTES);
-    let truncated = len > WORKER_LOG_MAX_READ_BYTES;
+    let read_from = len.saturating_sub(max_bytes);
+    let truncated = len > max_bytes;
 
     // The first line is partial unless the window starts right after a newline.
     let prev_is_newline = if truncated && read_from > 0 {
@@ -192,6 +200,138 @@ pub(crate) fn read_log_tail(
     Ok((lines[start..].to_vec(), truncated, true))
 }
 
+const TASK_OUTPUT_TAIL_LINES: usize = 5000;
+
+#[derive(Debug, Serialize)]
+pub struct TaskOutputResponse {
+    /// False when the file is gone or lives off this host (sandboxed session).
+    pub exists: bool,
+    pub output: String,
+    /// The output was cut: the file exceeded the read window or the line cap, so only its end is shown.
+    pub truncated: bool,
+}
+
+/// Tail of a background shell's output file. The path is rebuilt from the
+/// session and task ids, never taken from the client or the agent.
+pub async fn acp_task_output(
+    State(state): State<Arc<AppState>>,
+    Path((id, task_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    let Some(inst) = find_instance(&state, &id).await else {
+        return session_not_found();
+    };
+    let claude_session = current_conversation_id(
+        inst.acp_session_id.as_deref(),
+        inst.agent_session_id.as_deref(),
+    )
+    .unwrap_or_default()
+    .to_owned();
+    let found = tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from("/tmp").join(format!("claude-{}", nix::unistd::getuid().as_raw()));
+        match open_task_output(&root, &claude_session, &task_id) {
+            Some(file) => read_task_tail(file),
+            None => Ok((Vec::new(), false, false)),
+        }
+    })
+    .await;
+    match found {
+        Ok(Ok((lines, truncated, exists))) => Json(TaskOutputResponse {
+            exists,
+            output: lines.join("\n"),
+            truncated,
+        })
+        .into_response(),
+        Ok(Err(e)) => blocking_failed("task output read failed", e),
+        Err(e) => blocking_failed("blocking task failed", e),
+    }
+}
+
+/// The task output tail; `truncated` also covers the line cap, not only the
+/// byte window.
+fn read_task_tail(file: std::fs::File) -> std::io::Result<(Vec<String>, bool, bool)> {
+    // One extra line tells whether the line cap cut the output too.
+    let (mut lines, truncated, exists) =
+        read_tail(file, TASK_OUTPUT_TAIL_LINES + 1, TASK_OUTPUT_MAX_READ_BYTES)?;
+    let cut = lines.len() > TASK_OUTPUT_TAIL_LINES;
+    if cut {
+        lines.remove(0);
+    }
+    Ok((lines, truncated || cut, exists))
+}
+
+/// The live structured conversation: the ACP assignment wins over a legacy
+/// terminal id, which is unset on a fresh session and stale after a new one.
+fn current_conversation_id<'a>(acp: Option<&'a str>, legacy: Option<&'a str>) -> Option<&'a str> {
+    [acp, legacy]
+        .into_iter()
+        .flatten()
+        .find(|id| !id.is_empty())
+}
+
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Opens `<root>/<project>/<session>/tasks/<task>.output`, where Claude Code
+/// writes a backgrounded command's output under `/tmp/claude-<uid>`. Every
+/// component is opened relative to its parent without following symlinks, and
+/// the opened file must be a regular one, so a swapped path can neither
+/// escape the tree nor block the read on a FIFO.
+fn open_task_output(
+    root: &std::path::Path,
+    session_id: &str,
+    task_id: &str,
+) -> Option<std::fs::File> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{fstat, Mode, SFlag};
+    if !is_plain_id(session_id) || !is_plain_id(task_id) {
+        tracing::debug!(target: "acp", "task output: rejected non-plain session or task id");
+        return None;
+    }
+    let dir_flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+    let root_fd = open(root, dir_flags, Mode::empty())
+        .inspect_err(|e| tracing::debug!(target: "acp", root = %root.display(), "task output: cannot open root: {e}"))
+        .ok()?;
+    // Another user's or a shared-writable root could serve forged output.
+    let root_stat = fstat(&root_fd).ok()?;
+    if root_stat.st_uid != nix::unistd::getuid().as_raw() || root_stat.st_mode & 0o022 != 0 {
+        tracing::debug!(target: "acp", root = %root.display(), "task output: root owned by another user or group/world writable");
+        return None;
+    }
+    let file_name = format!("{task_id}.output");
+    std::fs::read_dir(root).ok()?.flatten().find_map(|project| {
+        let project_fd = openat(
+            &root_fd,
+            project.file_name().as_os_str(),
+            dir_flags,
+            Mode::empty(),
+        )
+        .ok()?;
+        let session_fd = openat(&project_fd, session_id, dir_flags, Mode::empty()).ok()?;
+        let tasks_fd = openat(&session_fd, "tasks", dir_flags, Mode::empty()).ok()?;
+        let file_fd = openat(
+            &tasks_fd,
+            file_name.as_str(),
+            OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?;
+        let kind = SFlag::from_bits_truncate(fstat(&file_fd).ok()?.st_mode as _) & SFlag::S_IFMT;
+        if kind != SFlag::S_IFREG {
+            tracing::debug!(target: "acp", "task output: leaf is not a regular file");
+            return None;
+        }
+        Some(std::fs::File::from(file_fd))
+    })
+}
+
 /// A markdown recap of the persisted transcript, offered after a failed
 /// `session/load` left the agent without context (#1004).
 pub async fn acp_context_primer(
@@ -199,6 +339,9 @@ pub async fn acp_context_primer(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<ContextPrimerQuery>,
 ) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let events = state.acp_event_store.replay_before(&id, q.before_seq);
     let primer = crate::acp::context_primer::build_context_primer(
         &events,
@@ -218,6 +361,60 @@ pub async fn acp_context_primer(
     .into_response()
 }
 
+/// Events read per batch when looking below a `view=rows` page.
+const ROWS_PRIOR_BATCH: usize = 256;
+
+/// Only an identified chunk before the page's first user turn can use an older marker.
+fn prior_message_marker_for_page(
+    events: &[(u64, crate::acp::state::Event)],
+    lookup: impl FnOnce(u64) -> Option<(u64, crate::acp::state::Event)>,
+) -> Option<(u64, crate::acp::state::Event)> {
+    use crate::acp::state::Event;
+    for (_, event) in events {
+        match event {
+            Event::AgentMessageChunk {
+                message_id: Some(_),
+                ..
+            } => return lookup(events[0].0),
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The latest event below `before` that says which agent message a page
+/// continues: a chunk with a message id, or a user turn, which resets it.
+/// Walks retained history backward in batches until one is found.
+fn prior_message_marker(
+    store: &crate::acp::event_store::EventStore,
+    session_id: &str,
+    before: u64,
+    batch: usize,
+) -> Option<(u64, crate::acp::state::Event)> {
+    let mut cursor = before;
+    loop {
+        let page = store.replay_page_before(session_id, cursor, Some(batch));
+        let marker = page.events.iter().rev().find(|(_, event)| {
+            matches!(
+                event,
+                crate::acp::state::Event::AgentMessageChunk {
+                    message_id: Some(_),
+                    ..
+                } | crate::acp::state::Event::UserPromptSent { .. }
+                    | crate::acp::state::Event::UserDiffCommentsPrompt { .. }
+            )
+        });
+        if let Some((seq, event)) = marker {
+            return Some((*seq, event.clone()));
+        }
+        match page.last_scanned_seq {
+            Some(next) if page.has_more && next < cursor => cursor = next,
+            _ => return None,
+        }
+    }
+}
+
 /// Paged transcript replay from the durable event store. `before` pages
 /// backward; `view=rows` returns the page folded into transcript rows with
 /// identical paging metadata.
@@ -226,18 +423,38 @@ pub async fn acp_replay(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<ReplayQuery>,
 ) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let limit = q
         .limit
         .map(|l| l as usize)
         .unwrap_or(DEFAULT_REPLAY_PAGE)
         .clamp(1, MAX_REPLAY_PAGE);
     let backward = q.before.is_some();
-    // One store call so the page and its seq bounds are a consistent snapshot.
-    let page = match q.before {
-        Some(before) => state
-            .acp_event_store
-            .replay_page_before(&id, before, Some(limit)),
-        None => state.acp_event_store.replay_page(&id, q.since, Some(limit)),
+    let (page, history_identity) = if q.view.as_deref() == Some("retained") {
+        match state.acp_event_store.retained_page(
+            &id,
+            q.since,
+            q.before,
+            limit,
+            q.history_identity.as_deref(),
+        ) {
+            Ok(Some((page, identity))) => (page, Some(identity)),
+            Ok(None) => {
+                return (StatusCode::CONFLICT, "retained history changed during read")
+                    .into_response()
+            }
+            Err(error) => return blocking_failed("retained history read failed", error),
+        }
+    } else {
+        let page = match q.before {
+            Some(before) => state
+                .acp_event_store
+                .replay_page_before(&id, before, Some(limit)),
+            None => state.acp_event_store.replay_page(&id, q.since, Some(limit)),
+        };
+        (page, None)
     };
     let (highest_seq, lowest_seq, next_cursor, has_more) = (
         page.highest_seq,
@@ -247,6 +464,11 @@ pub async fn acp_replay(
     );
     let (frames, rows) = if q.view.as_deref() == Some("rows") {
         let mut model = crate::acp::transcript::TranscriptModel::new();
+        if let Some((seq, prior)) = prior_message_marker_for_page(&page.events, |lowest| {
+            prior_message_marker(&state.acp_event_store, &id, lowest, ROWS_PRIOR_BATCH)
+        }) {
+            model.observe_prior(seq, &prior);
+        }
         for (seq, event) in &page.events {
             model.apply_event(*seq, event);
         }
@@ -260,6 +482,7 @@ pub async fn acp_replay(
                 seq,
                 event: Arc::new(event),
                 worker_generation: None,
+                sidebar_status: None,
             })
             .collect();
         (frames, None)
@@ -277,6 +500,7 @@ pub async fn acp_replay(
         next_cursor,
         has_more,
         rows,
+        history_identity,
     })
     .into_response()
 }
@@ -340,14 +564,23 @@ pub async fn list_importable_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<ImportableSessionsQuery>,
 ) -> impl IntoResponse {
+    // Native session discovery exposes titles and paths outside this mode's scope.
+    if let Some(resp) = cityhall_block(&state) {
+        return resp;
+    }
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    let profile = q.profile.as_deref().filter(|p| !p.is_empty());
-    if let Some(resp) = profile.and_then(crate::server::api::unknown_profile_response) {
+    let _namespace = state.profile_namespace.read().await;
+    let profile = q.profile.filter(|p| !p.is_empty());
+    if let Some(resp) = profile
+        .as_deref()
+        .and_then(crate::server::api::unknown_profile_response)
+    {
         return resp;
     }
-    match importable_sessions(&state, &q.agent, profile.unwrap_or(&state.profile)).await {
+    let profile = profile.unwrap_or_else(|| state.served_profile().clone());
+    match importable_sessions(&state, &q.agent, &profile).await {
         Ok(list) => Json(list).into_response(),
         Err(e) => list_error_response(e),
     }
@@ -358,6 +591,100 @@ mod tests {
     use super::*;
     use crate::acp::state::Event;
     use std::io::Write;
+
+    #[test]
+    fn conversation_id_prefers_the_acp_assignment_over_a_stale_or_absent_legacy_id() {
+        assert_eq!(
+            current_conversation_id(Some("acp"), Some("old")),
+            Some("acp")
+        );
+        assert_eq!(current_conversation_id(Some("acp"), None), Some("acp"));
+        assert_eq!(
+            current_conversation_id(None, Some("legacy")),
+            Some("legacy")
+        );
+        assert_eq!(
+            current_conversation_id(Some(""), Some("legacy")),
+            Some("legacy")
+        );
+        assert_eq!(current_conversation_id(None, None), None);
+    }
+
+    #[test]
+    fn task_output_tail_flags_a_line_cut_below_the_byte_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.output");
+        let body: String = (0..TASK_OUTPUT_TAIL_LINES + 1000)
+            .map(|i| format!("l{i}\n"))
+            .collect();
+        std::fs::write(&path, body).unwrap();
+
+        let (lines, truncated, _) = read_task_tail(std::fs::File::open(&path).unwrap()).unwrap();
+        assert!(truncated, "the line cap cut the output");
+        assert_eq!(lines.len(), TASK_OUTPUT_TAIL_LINES);
+        assert_eq!(lines.first().map(String::as_str), Some("l1000"));
+    }
+
+    #[test]
+    fn task_output_tail_is_bounded_by_the_small_byte_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.output");
+        let line = "x".repeat(99) + "\n";
+        let count = (TASK_OUTPUT_MAX_READ_BYTES as usize / line.len()) * 2;
+        std::fs::write(&path, line.repeat(count)).unwrap();
+
+        let (lines, truncated, _) = read_task_tail(std::fs::File::open(&path).unwrap()).unwrap();
+        assert!(truncated, "the file exceeds the task output window");
+        assert!(lines.len() * line.len() <= TASK_OUTPUT_MAX_READ_BYTES as usize);
+    }
+
+    #[test]
+    fn task_output_is_opened_beneath_the_tree_as_a_regular_file() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tasks = root.path().join("-proj").join("sess-1").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("abc123.output"), "hi").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", tasks.join("link.output")).unwrap();
+        nix::unistd::mkfifo(&tasks.join("fifo.output"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_tasks = outside.path().join("sess-2").join("tasks");
+        std::fs::create_dir_all(&outside_tasks).unwrap();
+        std::fs::write(outside_tasks.join("abc123.output"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("-linked")).unwrap();
+
+        let open = |session: &str, task: &str| open_task_output(root.path(), session, task);
+        let mut text = String::new();
+        open("sess-1", "abc123")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "hi");
+        assert!(open("sess-1", "missing").is_none());
+        assert!(
+            open("sess-1", "link").is_none(),
+            "symlinks are not followed"
+        );
+        assert!(
+            open("sess-1", "fifo").is_none(),
+            "a FIFO is not a regular file"
+        );
+        assert!(
+            open("sess-2", "abc123").is_none(),
+            "a symlinked project directory is not followed"
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            open("sess-1", "abc123").is_none(),
+            "a writable root is rejected"
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for bad in ["", "../x", "a/b", "..", "a.b"] {
+            assert!(open("sess-1", bad).is_none(), "task id {bad:?}");
+            assert!(open(bad, "abc123").is_none(), "session id {bad:?}");
+        }
+    }
 
     #[test]
     fn read_log_tail_windows_and_partial_lines() {
@@ -472,6 +799,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_discovery_refuses_cityhall_and_read_only_before_listing() {
+        for cityhall in [false, true] {
+            for agent in ["claude", "codex"] {
+                let state = crate::server::test_support::build_test_app_state_configured(
+                    Vec::new(),
+                    |state| {
+                        state.cityhall_mode = cityhall;
+                        state.read_only = !cityhall;
+                    },
+                );
+                let response = list_importable_sessions(
+                    State(state),
+                    axum::extract::Query(ImportableSessionsQuery {
+                        agent: agent.into(),
+                        profile: Some("missing-profile".into()),
+                    }),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["error"],
+                    if cityhall {
+                        "cityhall_mode"
+                    } else {
+                        "read_only"
+                    },
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn importable_sessions_lists_the_selected_profile_and_never_launches_a_denied_agent() {
         let tmp = tempfile::tempdir().unwrap();
@@ -517,10 +881,10 @@ done
         }
 
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let get = |profile: &str| {
+        let get = |profile: Option<&str>| {
             let q = ImportableSessionsQuery {
                 agent: "pi".into(),
-                profile: Some(profile.into()),
+                profile: profile.map(str::to_owned),
             };
             let state = state.clone();
             async move {
@@ -536,11 +900,22 @@ done
             }
         };
         for name in ["a", "b"] {
-            let (status, body) = get(name).await;
+            let (status, body) = get(Some(name)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["sessions"][0]["cwd"], format!("/stores/{name}"));
         }
-        let (status, body) = get("missing").await;
+        let served_profile = state.served_profile().to_string();
+        state.rename_served_profile(&served_profile, "b");
+        for profile in [None, Some("")] {
+            let (status, body) = get(profile).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["sessions"][0]["cwd"], "/stores/b");
+        }
+        state.rename_served_profile("b", "a");
+        let (status, body) = get(None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["sessions"][0]["cwd"], "/stores/a");
+        let (status, body) = get(Some("missing")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "profile_not_found");
 
@@ -550,10 +925,213 @@ done
         })
         .unwrap();
         std::fs::remove_file(&ran).unwrap();
-        let (status, body) = get("a").await;
+        let (status, body) = get(Some("a")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"], "agent_not_allowed");
         assert!(!ran.exists(), "a denied adapter must not be spawned");
+    }
+
+    /// A rows page that opens on a new agent message marks it, from the
+    /// events just below the page.
+    #[tokio::test]
+    async fn acp_replay_view_rows_marks_a_message_that_continues_the_previous_page() {
+        let chunk = |text: &str, message_id: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(message_id.into()),
+        };
+        let prompt = || Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "status".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+        };
+        // More invisible events between the messages than a fixed lookback
+        // would have read, within the test store's retention.
+        let thoughts = || std::iter::repeat_n(Event::ThinkingStarted, 70);
+        // (events before the page, page events, message_start per page row)
+        let cases: [(Vec<Event>, Vec<Event>, Vec<bool>); 6] = [
+            (
+                vec![prompt(), chunk("for #4656.", "m-a")],
+                vec![chunk("", "m-b"), chunk("The waiter has the lock.", "m-b")],
+                vec![true, false],
+            ),
+            (
+                std::iter::once(prompt())
+                    .chain([chunk("for #4656.", "m-a")])
+                    .chain(thoughts())
+                    .collect(),
+                vec![chunk("", "m-b"), chunk("The waiter has the lock.", "m-b")],
+                vec![true, false],
+            ),
+            (
+                std::iter::once(prompt())
+                    .chain([chunk("Still ", "m-a")])
+                    .chain(thoughts())
+                    .collect(),
+                vec![chunk("going.", "m-a")],
+                vec![false],
+            ),
+            (
+                vec![chunk("earlier turn", "m-a"), prompt()],
+                vec![chunk("", "m-b"), chunk("New turn.", "m-b")],
+                vec![false, false],
+            ),
+            (
+                vec![chunk("earlier message", "m-a")],
+                vec![
+                    Event::AgentMessageChunk {
+                        text: "id-less prefix".into(),
+                        message_id: None,
+                    },
+                    chunk("new message", "m-b"),
+                ],
+                vec![false, true],
+            ),
+            (
+                vec![chunk("earlier turn", "m-a")],
+                vec![prompt(), chunk("new turn", "m-b")],
+                vec![false],
+            ),
+        ];
+        for (before, page, expected) in cases {
+            let inst = crate::session::Instance::new("t", "/tmp");
+            let id = inst.id.clone();
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            let since = before.len() as u64;
+            for (i, ev) in before.iter().chain(&page).enumerate() {
+                state
+                    .acp_event_store
+                    .record(&id, i as u64 + 1, ev)
+                    .expect("record");
+            }
+            let q = ReplayQuery {
+                since,
+                limit: None,
+                before: None,
+                view: Some("rows".into()),
+                history_identity: None,
+            };
+            let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
+                .await
+                .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let rows = serde_json::from_slice::<ReplayResponse>(&bytes)
+                .unwrap()
+                .rows
+                .expect("rows present");
+            let starts: Vec<bool> = rows
+                .iter()
+                .filter(|r| r.kind == crate::acp::transcript::TranscriptRowKind::Message)
+                .map(|r| r.message_start)
+                .collect();
+            assert_eq!(starts, expected, "{} events before the page", before.len());
+        }
+    }
+
+    #[test]
+    fn rows_page_reads_prior_history_only_before_an_identified_chunk() {
+        let identified = Event::AgentMessageChunk {
+            text: "identified".into(),
+            message_id: Some("m-b".into()),
+        };
+        let idless = Event::AgentMessageChunk {
+            text: "id-less".into(),
+            message_id: None,
+        };
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "go".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+        };
+        let diff_prompt = Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: "review".into(),
+        };
+        for (label, events, reads) in [
+            ("empty", vec![], 0),
+            ("id-less", vec![idless.clone()], 0),
+            ("invisible", vec![Event::ThinkingStarted], 0),
+            ("new turn", vec![prompt.clone(), identified.clone()], 0),
+            ("diff turn", vec![diff_prompt, identified.clone()], 0),
+            (
+                "id-less then identified",
+                vec![idless.clone(), identified.clone()],
+                1,
+            ),
+            (
+                "invisible then identified",
+                vec![Event::ThinkingStarted, identified.clone()],
+                1,
+            ),
+            ("identified before reset", vec![identified, prompt], 1),
+        ] {
+            let page: Vec<_> = events
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (i as u64 + 20, e))
+                .collect();
+            let mut calls = 0;
+            let prior = prior_message_marker_for_page(&page, |before| {
+                calls += 1;
+                assert_eq!(before, 20, "{label}");
+                Some((
+                    19,
+                    Event::AgentMessageChunk {
+                        text: "earlier".into(),
+                        message_id: Some("m-a".into()),
+                    },
+                ))
+            });
+            assert_eq!(calls, reads, "{label}");
+            assert_eq!(prior.is_some(), reads == 1, "{label}");
+        }
+    }
+
+    /// The marker search walks back batch by batch past invisible events, and
+    /// stops at a user turn.
+    #[test]
+    fn prior_message_marker_walks_back_through_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::acp::event_store::EventStore::open(&dir.path().join("e.db"), 1000)
+            .expect("event store");
+        let chunk = Event::AgentMessageChunk {
+            text: "A".into(),
+            message_id: Some("m-a".into()),
+        };
+        let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "go".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+        };
+        for (session, head) in [("s-chunk", &chunk), ("s-prompt", &prompt)] {
+            let events =
+                std::iter::once(head).chain(std::iter::repeat_n(&Event::ThinkingStarted, 70));
+            for (i, event) in events.enumerate() {
+                store.record(session, i as u64 + 1, event).expect("record");
+            }
+        }
+        assert!(matches!(
+            prior_message_marker(&store, "s-chunk", 72, 8),
+            Some((1, Event::AgentMessageChunk { message_id: Some(id), .. })) if id == "m-a"
+        ));
+        assert!(matches!(
+            prior_message_marker(&store, "s-prompt", 72, 8),
+            Some((1, Event::UserPromptSent { .. }))
+        ));
+        assert!(prior_message_marker(&store, "s-none", 72, 8).is_none());
     }
 
     #[tokio::test]
@@ -565,15 +1143,20 @@ done
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let events = [
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 text: "hello".into(),
                 attachments: Vec::new(),
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
             },
-            Event::AgentMessageChunk { text: "hi".into() },
+            Event::AgentMessageChunk {
+                text: "hi".into(),
+                message_id: None,
+            },
             Event::AgentMessageChunk {
                 text: " there".into(),
+                message_id: None,
             },
             Event::Stopped {
                 reason: "prompt_complete".into(),
@@ -594,6 +1177,7 @@ done
                 limit: Some(2),
                 before: None,
                 view: view.map(str::to_string),
+                history_identity: None,
             };
             async move {
                 let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))

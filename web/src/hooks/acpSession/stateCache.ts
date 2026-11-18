@@ -1,7 +1,17 @@
 // Per-session ACP state: an in-memory LRU backed by versioned localStorage entries.
 
 import { useCallback, useSyncExternalStore } from "react";
-import { emptyAcpState, normaliseTurnState, type AcpState, type BackgroundAgent } from "../../lib/acpTypes";
+import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
+import {
+  emptyAcpState,
+  normaliseTurnState,
+  type AcpState,
+  type ActivityRow,
+  type BackgroundAgent,
+  type BackgroundShell,
+  type SubagentRecord,
+  type WorkflowRun,
+} from "../../lib/acpTypes";
 import {
   STORAGE_KEY_PREFIX,
   STATE_TTL_MS,
@@ -70,8 +80,21 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
 // (text alone would drain a degraded prompt on reload), so none of them are persisted.
 function toPersistedState(state: AcpState): AcpState {
   const base: AcpState =
-    state.optimisticRows.length > 0 || state.inflightPromptIds.length > 0
-      ? { ...state, optimisticRows: [], inflightPromptIds: [] }
+    state.optimisticRows.length > 0 ||
+    state.inflightPromptIds.length > 0 ||
+    state.restartInFlight ||
+    state.restartStoppedSent ||
+    state.restartFailure !== null ||
+    state.retriedError !== null
+      ? {
+          ...state,
+          optimisticRows: [],
+          inflightPromptIds: [],
+          restartInFlight: false,
+          restartStoppedSent: false,
+          restartFailure: null,
+          retriedError: null,
+        }
       : state;
   if (!base.queuedPrompts.some((q) => q.attachments?.length)) return base;
   return { ...base, queuedPrompts: base.queuedPrompts.filter((q) => !q.attachments?.length) };
@@ -84,6 +107,13 @@ export function persistState(sessionId: string, state: AcpState): void {
   if (safeSetItem(key, body) || (evictOldestPersistedAcpState(key) && safeSetItem(key, body))) {
     setQueueCount(sessionId, state.queuedPrompts.length);
   }
+}
+
+// Rows with no user prompt and older history pending would open mid-turn. Drop the rows and cursor so replay
+// reloads the transcript from the tail; folded control state keeps its own cursor and is untouched.
+function reopenState(state: AcpState): AcpState {
+  if (state.oldestSeq > 1 && lastUserBoundaryIndex(state.activity) < 0) return { ...state, activity: [], oldestSeq: 0 };
+  return state;
 }
 
 export function loadPersistedState(sessionId: string): AcpState | undefined {
@@ -102,7 +132,7 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       return undefined;
     }
     // Merge over defaults so entries from an older bundle gain newly added fields.
-    return normaliseTurnState({ ...emptyAcpState(), ...(state as AcpState) });
+    return reopenState(normaliseTurnState({ ...emptyAcpState(), ...(state as AcpState) }));
   } catch {
     return undefined;
   }
@@ -141,12 +171,12 @@ function lruInsert(sessionId: string, value: AcpState): void {
 }
 
 export function cacheGet(sessionId: string): AcpState | undefined {
-  const value = stateCache.get(sessionId) ?? loadPersistedState(sessionId);
+  const memory = stateCache.get(sessionId);
+  const value = memory ? reopenState(memory) : loadPersistedState(sessionId);
   if (value === undefined) return undefined;
-  const fromStorage = !stateCache.has(sessionId);
   lruInsert(sessionId, value);
-  // Wake subscribers that rendered before the cache was primed; deferred so it never fires mid-render.
-  if (fromStorage) queueMicrotask(() => notifyStateListeners(sessionId));
+  // Wake subscribers that rendered before the cache was primed or saw a pre-reset entry; deferred so it never fires mid-render.
+  if (value !== memory) queueMicrotask(() => notifyStateListeners(sessionId));
   return value;
 }
 
@@ -175,19 +205,55 @@ function subscribeAcpState(sessionId: string, cb: () => void): () => void {
   };
 }
 
+const EMPTY_ACTIVITY: ActivityRow[] = [];
 const EMPTY_BACKGROUND_AGENTS: BackgroundAgent[] = [];
+const EMPTY_BACKGROUND_TASKS: string[] = [];
+const EMPTY_SUBAGENTS: SubagentRecord[] = [];
+const EMPTY_BACKGROUND_SHELLS: BackgroundShell[] = [];
+const EMPTY_WORKFLOW_RUNS: Record<string, WorkflowRun> = {};
 
-/** Background agents for a session, read from the cache so sibling panels need no second WebSocket. */
-export function useBackgroundAgents(sessionId: string | null): BackgroundAgent[] {
+/** One field of a session's cached state, so sibling panels need no second WebSocket. */
+function useCachedField<T>(sessionId: string | null, pick: (state: AcpState) => T, empty: T): T {
   const subscribe = useCallback(
     (cb: () => void) => (sessionId ? subscribeAcpState(sessionId, cb) : () => {}),
     [sessionId],
   );
-  const getSnapshot = useCallback(
-    () => (sessionId ? stateCache.get(sessionId)?.backgroundAgents : undefined) ?? EMPTY_BACKGROUND_AGENTS,
-    [sessionId],
-  );
+  const getSnapshot = useCallback(() => {
+    const state = sessionId ? stateCache.get(sessionId) : undefined;
+    return state ? pick(state) : empty;
+  }, [sessionId, pick, empty]);
   return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+const pickActivity = (s: AcpState) => s.activity;
+const pickBackgroundAgents = (s: AcpState) => s.backgroundAgents;
+const pickSubagents = (s: AcpState) => s.subagents;
+const pickBackgroundTasks = (s: AcpState) => s.backgroundTasks;
+const pickBackgroundShells = (s: AcpState) => s.backgroundShells;
+const pickWorkflowRuns = (s: AcpState) => s.workflowRuns;
+
+export function useActivity(sessionId: string | null): ActivityRow[] {
+  return useCachedField(sessionId, pickActivity, EMPTY_ACTIVITY);
+}
+
+export function useBackgroundAgents(sessionId: string | null): BackgroundAgent[] {
+  return useCachedField(sessionId, pickBackgroundAgents, EMPTY_BACKGROUND_AGENTS);
+}
+
+export function useSubagents(sessionId: string | null): SubagentRecord[] {
+  return useCachedField(sessionId, pickSubagents, EMPTY_SUBAGENTS);
+}
+
+export function useBackgroundTasks(sessionId: string | null): string[] {
+  return useCachedField(sessionId, pickBackgroundTasks, EMPTY_BACKGROUND_TASKS);
+}
+
+export function useBackgroundShells(sessionId: string | null): BackgroundShell[] {
+  return useCachedField(sessionId, pickBackgroundShells, EMPTY_BACKGROUND_SHELLS);
+}
+
+export function useWorkflowRuns(sessionId: string | null): Record<string, WorkflowRun> {
+  return useCachedField(sessionId, pickWorkflowRuns, EMPTY_WORKFLOW_RUNS);
 }
 
 /** Drop one session's cached state, or all of it, so a reused id never shows a prior transcript. */

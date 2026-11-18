@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 
+import { useSessions } from "../../hooks/useSessions";
+import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
 import type { SessionResponse, Workspace } from "../../lib/types";
 import type { AttentionBadgeColors } from "../../lib/attentionBadgeColors";
@@ -16,6 +19,10 @@ const DEFAULT_ATTENTION_BADGE_COLORS: AttentionBadgeColors = {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  setServerDown(false);
 });
 
 type TopBarOverrides = {
@@ -59,7 +66,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
 }
 
 function renderTopBar(overrides: TopBarOverrides = {}) {
-  return render(<TopBar {...topBarProps(overrides)} />);
+  return render(<TopBar {...topBarProps(overrides)} />, { wrapper: MemoryRouter });
 }
 
 describe("TopBar", () => {
@@ -83,7 +90,7 @@ describe("TopBar", () => {
 
     localStorage.setItem("aoe-web-settings", JSON.stringify({ sidebarCompact: true }));
     try {
-      const compact = render(<TopBar {...topBarProps()} sidebarColumnVisible />);
+      const compact = render(<TopBar {...topBarProps()} sidebarColumnVisible />, { wrapper: MemoryRouter });
       expect(group(compact.container)?.className).toContain("md:hidden");
       expect(group(compact.container)?.className).not.toContain("md:flex");
     } finally {
@@ -110,6 +117,24 @@ describe("TopBar", () => {
     // workspace display name; both must be gone now that #1456 removed it.
     expect(queryByText("breadcrumb-repo")).toBeNull();
     expect(queryByText("breadcrumb-feature")).toBeNull();
+  });
+
+  it("replaces the sidebar toggle and dashboard link with an All Sessions button in focus mode", () => {
+    const onToggleSidebar = vi.fn();
+    const onExitFocusMode = vi.fn();
+    const { getByRole, queryByRole } = render(
+      <TopBar {...topBarProps({ onToggleSidebar, waitingCount: 1 })} onExitFocusMode={onExitFocusMode} />,
+      { wrapper: MemoryRouter },
+    );
+    expect(queryByRole("button", { name: /Toggle sidebar/ })).toBeNull();
+    expect(queryByRole("button", { name: "Go to dashboard" })).toBeNull();
+    // The button is the only left control, and its visible label names what it brings back.
+    const exit = getByRole("button", { name: "All Sessions, 0 unread, 1 waiting for your input" });
+    expect(exit.textContent).toContain("All Sessions");
+    expect(exit.closest("header")!.querySelector('img[src="/icon-192.png"]')).toBeNull();
+    fireEvent.click(exit);
+    expect(onExitFocusMode).toHaveBeenCalledTimes(1);
+    expect(onToggleSidebar).not.toHaveBeenCalled();
   });
 
   it("exposes a Tips entry in the overflow menu that fires onOpenTips", () => {
@@ -164,5 +189,59 @@ describe("TopBar", () => {
     // reliable announcement here too.
     rerender(<TopBar {...topBarProps({ unreadCount: 0, waitingCount: 0 })} />);
     expect(getByTestId("topbar-attention-live-region").textContent).toBe("0 unread, 0 waiting for your input");
+  });
+});
+
+describe("polling connectivity consumer", () => {
+  it("shows offline on an unanswered first poll, then clears it when the replacement succeeds", async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn(
+          (_url, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              signals.push(init!.signal as AbortSignal);
+              init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+                once: true,
+              });
+            }),
+        )
+        .mockImplementationOnce(
+          (_url, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              signals.push(init!.signal as AbortSignal);
+              init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+                once: true,
+              });
+            }),
+        )
+        .mockImplementationOnce(
+          async () =>
+            new Response(JSON.stringify({ sessions: [], workspace_ordering: [] }), {
+              headers: { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "1" },
+            }),
+        ),
+    );
+    function Header() {
+      const sessions = useSessions();
+      return <TopBar {...topBarProps({ isOffline: sessions.error })} />;
+    }
+    const view = render(
+      <MemoryRouter>
+        <Header />
+      </MemoryRouter>,
+    );
+    expect(view.queryByText("offline")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(signals[0]!.aborted).toBe(true);
+    expect(view.getByText("offline")).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(view.queryByText("offline")).toBeNull();
   });
 });

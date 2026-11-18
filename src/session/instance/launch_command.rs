@@ -1,6 +1,8 @@
 //! Building the shell command a session launches with.
 
+use super::execution::{UnattestedCodexPolicy, UnpinnedCodexLaunch};
 use super::*;
+use crate::session::capture::CodexRolloutScanLimit;
 
 pub(super) struct LaunchCommandParts {
     command: Option<String>,
@@ -31,8 +33,13 @@ pub(super) struct PreparedLaunch {
     pub(super) require_conversation_publication: bool,
 }
 
+type LaunchRouting = (
+    Option<super::execution::NativeExecution>,
+    Option<UnpinnedCodexLaunch>,
+);
+
 fn prepared_fork_mints_child(
-    agent: Option<&'static crate::agents::AgentDef>,
+    agent: Option<&crate::agents::AgentDef>,
     intent: &ResumeIntent,
     context: &super::execution::AgentLaunchContext<'_>,
 ) -> bool {
@@ -45,10 +52,10 @@ fn prepared_fork_mints_child(
         })
 }
 
-fn resolved_yolo(
-    agent: &'static crate::agents::AgentDef,
+fn resolved_yolo<'a>(
+    agent: &'a crate::agents::AgentDef<'a>,
     launch_context: &super::execution::AgentLaunchContext<'_>,
-) -> Option<&'static crate::agents::YoloMode> {
+) -> Option<&'a crate::agents::YoloMode<'a>> {
     let yolo = agent.yolo.as_ref()?;
     let generation = launch_context.generation();
     match yolo.resolve(generation) {
@@ -62,6 +69,94 @@ fn resolved_yolo(
             None
         }
     }
+}
+
+/// The shell construct in `command` that would take an argument AoE appends, so
+/// the agent never receives it as argv.
+///
+/// Unlike `direct_launch_words`, which describes the output of executable
+/// discovery, anything the shell resolves before running the agent is fine here:
+/// a quoted path, `~`, `$HOME` or an escaped space all still name the agent. Only
+/// an operator, comment or substitution moves the appended argument elsewhere.
+fn shell_consumed_by(command: &str) -> Option<&'static str> {
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Quote::None;
+    // The shell only reads `#` as a comment where a word begins.
+    let mut at_word_start = true;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Quote::Single => {
+                if c == '\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => match c {
+                '"' => quote = Quote::None,
+                '\\' => drop(chars.next()),
+                _ => {}
+            },
+            Quote::None => match c {
+                '\'' => {
+                    quote = Quote::Single;
+                    at_word_start = false;
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    at_word_start = false;
+                }
+                // A backslash-newline is removed before tokenization, so it
+                // neither starts nor ends a word: `helper \<LF># x` is still a
+                // comment, while `\#` is a literal `#` inside a word.
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    _ => at_word_start = false,
+                },
+                '|' => return Some("a pipe (`|`)"),
+                '&' => return Some("a chained command (`&`)"),
+                ';' => return Some("a second command (`;`)"),
+                '<' | '>' => return Some("a redirection"),
+                '#' if at_word_start => return Some("a comment (`#`)"),
+                '(' | ')' => return Some("a subshell"),
+                '`' => return Some("a command substitution"),
+                '\n' | '\r' => return Some("a line break"),
+                _ => at_word_start = c.is_whitespace(),
+            },
+        }
+    }
+    None
+}
+
+/// The text AoE appends a mode or instruction flag to, as the user or
+/// declaration wrote it: the supplied command plus the session's extra args.
+///
+/// The flag lands after both, so both are scanned. AoE's own rendering (a quoted
+/// program path, a quoted model value) is not part of it.
+fn appended_flag_invocation(supplied: &str, extra_args: &str) -> String {
+    if extra_args.is_empty() {
+        supplied.to_owned()
+    } else {
+        format!("{supplied} {extra_args}")
+    }
+}
+
+/// Refuse an argument AoE appends for the agent when the shell would consume it,
+/// naming the construct so a declaration can be corrected.
+fn refuse_shell_consumed_argument(command: &str, argument: &str) -> Result<()> {
+    if let Some(construct) = shell_consumed_by(command) {
+        anyhow::bail!(
+            "`{}` contains {}, so the agent's {} would reach the shell instead of the agent; declare the bare agent invocation",
+            command,
+            construct,
+            argument
+        );
+    }
+    Ok(())
 }
 
 fn prime_runtime_for_capture(
@@ -110,9 +205,19 @@ fn wrap_prime_launch(
 }
 
 /// Append yolo-mode flags or environment variables to a launch command.
-fn apply_yolo_mode(cmd: &mut String, yolo: &crate::agents::YoloMode, is_sandboxed: bool) {
+///
+/// `invocation` is the command as the user or declaration wrote it plus the
+/// session's extra args, before AoE renders and pins it: the refusal is about
+/// that text, never about the quoting AoE's own rendering adds for a path.
+fn apply_yolo_mode(
+    cmd: &mut String,
+    yolo: &crate::agents::YoloMode,
+    is_sandboxed: bool,
+    invocation: &str,
+) -> Result<()> {
     match yolo {
         crate::agents::YoloMode::CliFlag(flag) => {
+            refuse_shell_consumed_argument(invocation, "mode flag")?;
             *cmd = format!("{} {}", cmd, flag);
         }
         crate::agents::YoloMode::EnvVar(key, value) if !is_sandboxed => {
@@ -122,6 +227,7 @@ fn apply_yolo_mode(cmd: &mut String, yolo: &crate::agents::YoloMode, is_sandboxe
         | crate::agents::YoloMode::AlwaysYolo
         | crate::agents::YoloMode::EitherGeneration { .. } => {}
     }
+    Ok(())
 }
 
 /// Format an environment variable assignment as a shell-safe command prefix.
@@ -167,7 +273,66 @@ fn apply_first_launch_agent_name(
     }
 }
 
+/// Keep a directly attested host agent's app server under this pane's environment.
+fn apply_no_daemon_flag(
+    cmd: &mut String,
+    agent: Option<&crate::agents::AgentDef>,
+    inst: &Instance,
+    execution: Option<&super::execution::NativeExecution>,
+    unpinned: Option<&UnpinnedCodexLaunch>,
+) {
+    let Some(agent) = agent else {
+        return;
+    };
+    let (program, probe) = match (execution, unpinned) {
+        (Some(execution), _)
+            if execution.inputs.container.is_none() && execution.binding.agent == agent.name =>
+        {
+            (&execution.program, execution.host_command())
+        }
+        (None, Some(unpinned)) if agent.name == "codex" => {
+            (&unpinned.program, unpinned.host_command())
+        }
+        _ => return,
+    };
+    let Some(invocation) = parse_launch_command(&inst.get_tool_command()) else {
+        return;
+    };
+    if invocation.words.first().map(String::as_str) != Some(agent.binary) {
+        return;
+    }
+    insert_no_daemon_flag(cmd, agent, program, &probe);
+}
+
+fn insert_no_daemon_flag(
+    cmd: &mut String,
+    agent: &crate::agents::AgentDef,
+    program: &std::path::Path,
+    probe: &std::process::Command,
+) {
+    let Some(mut parsed) = parse_launch_command(cmd) else {
+        return;
+    };
+    let words = &mut parsed.words;
+    if words.first().map(String::as_str) != program.to_str() {
+        return;
+    }
+    // Past `--` every word is a positional, so only the options before it count.
+    let options_end = words.iter().position(|w| w == "--").unwrap_or(words.len());
+    let options = &words[1..options_end];
+    let Some(flag) = agent.supported_no_daemon_flag(probe, options) else {
+        return;
+    };
+    if options.iter().any(|w| w == flag) {
+        return;
+    }
+    words.insert(options_end, flag.to_owned());
+    *cmd = render_launch_command(parsed);
+}
+
 /// Write the Pi session-id extension into the app dir and return its path.
+///
+/// Rewritten when the content differs so an upgrade ships its own version.
 pub(super) fn session_identity_extension_path() -> Result<PathBuf> {
     const SOURCE: &str = crate::session::instance::SESSION_IDENTITY_EXTENSION;
     let root = crate::session::get_app_dir()?;
@@ -179,7 +344,9 @@ pub(super) fn session_identity_extension_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Whether a host `environment` list assigns `PATH`.
+/// Whether a host `environment` list assigns `PATH`. Entries are either `KEY`
+/// (pass AoE's own value through, which cannot redirect a binary lookup) or
+/// `KEY=VALUE`, so only the assigning form counts.
 pub(super) fn environment_defines_path(environment: &[String]) -> bool {
     environment.iter().any(|entry| {
         entry
@@ -189,11 +356,11 @@ pub(super) fn environment_defines_path(environment: &[String]) -> bool {
 }
 
 pub(super) fn build_resume_flags(
-    tool: &str,
+    agent: Option<&crate::agents::AgentDef>,
     session_id: &str,
     is_existing_session: bool,
 ) -> String {
-    use crate::agents::{get_agent, ResumeStrategy};
+    use crate::agents::ResumeStrategy;
 
     if !is_valid_session_id(session_id) {
         tracing::warn!(target: "session.store",
@@ -202,12 +369,12 @@ pub(super) fn build_resume_flags(
         );
         return String::new();
     }
-    let Some(agent) = get_agent(tool) else {
+    let Some(agent) = agent else {
         return String::new();
     };
     let Some(support) = agent.session_support.as_ref() else {
         tracing::info!(target: "session.store",
-            tool = %tool,
+            tool = %agent.name,
             sid = %session_id,
             "session resume is disabled for this agent; stored ID left unused"
         );
@@ -274,6 +441,7 @@ pub(super) fn build_fork_flags(
                 _ => String::new(),
             }
         }
+        ForkStrategy::ValueFlag(fork_flag) => format!("{fork_flag} {parent_id}"),
         ForkStrategy::ServeFork
         | ForkStrategy::EitherGeneration { .. }
         | ForkStrategy::Unsupported => String::new(),
@@ -282,56 +450,84 @@ pub(super) fn build_fork_flags(
 
 pub(super) struct ParsedLaunchCommand {
     pub(super) words: Vec<String>,
+    pub(super) assignments: Vec<(String, String)>,
     pub(super) executable_end: usize,
 }
 
 pub(super) fn parse_launch_command(command: &str) -> Option<ParsedLaunchCommand> {
-    let words = shell_words::split(command).ok()?;
-    words.first()?;
-
-    let mut started = false;
+    let mut spans = Vec::new();
+    let mut start = None;
     let mut quote = None;
     let mut escaped = false;
     for (offset, ch) in command.char_indices() {
-        let separator = matches!(ch, ' ' | '\t' | '\n' | '\r');
-        if !started {
-            if separator {
+        if start.is_none() {
+            if ch.is_ascii_whitespace() {
                 continue;
             }
-            started = true;
+            start = Some(offset);
         }
         if escaped {
             escaped = false;
             continue;
         }
         match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                }
-            }
-            Some('"') => match ch {
-                '"' => quote = None,
-                '\\' => escaped = true,
-                _ => {}
-            },
-            _ => match ch {
+            Some('\'') if ch == '\'' => quote = None,
+            Some('"') if ch == '"' => quote = None,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(_) => {}
+            None => match ch {
                 '\'' | '"' => quote = Some(ch),
                 '\\' => escaped = true,
-                _ if separator => {
-                    return Some(ParsedLaunchCommand {
-                        words,
-                        executable_end: offset,
-                    });
+                _ if ch.is_ascii_whitespace() => {
+                    spans.push((start.take()?, offset));
                 }
                 _ => {}
             },
         }
     }
+    if let Some(start) = start {
+        spans.push((start, command.len()));
+    }
+    let mut words = shell_words::split(command).ok()?;
+    if spans.len() != words.len() {
+        return None;
+    }
+    let mut assignments = Vec::new();
+    for ((start, end), word) in spans.iter().zip(&words) {
+        let raw = &command[*start..*end];
+        let Some((key, _)) = raw.split_once('=') else {
+            break;
+        };
+        let mut chars = key.chars();
+        if !matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            break;
+        }
+        let (_, value) = word.split_once('=')?;
+        assignments.push((key.to_owned(), value.to_owned()));
+    }
+    let executable_end = spans.get(assignments.len())?.1;
+    words.drain(..assignments.len());
     Some(ParsedLaunchCommand {
         words,
-        executable_end: command.len(),
+        assignments,
+        executable_end,
     })
+}
+
+pub(super) fn render_launch_command(parsed: ParsedLaunchCommand) -> String {
+    let command = shell_words::join(parsed.words);
+    if parsed.assignments.is_empty() {
+        return command;
+    }
+    let assignments = parsed
+        .assignments
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", shell_words::quote(&value)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{assignments} {command}")
 }
 
 /// Insert a subcommand at the parsed executable boundary, or append flags.
@@ -351,22 +547,22 @@ pub(super) fn splice_subcommand_or_append(
 }
 
 pub(super) fn append_resume_flags(
-    tool: &str,
+    agent: Option<&crate::agents::AgentDef>,
     session_id: Option<&str>,
     is_existing_session: bool,
     cmd: &mut String,
     executable_end: usize,
     context: &str,
 ) -> bool {
-    use crate::agents::{get_agent, ResumeStrategy};
+    use crate::agents::ResumeStrategy;
 
     if let Some(session_id) = session_id {
-        let resume_part = build_resume_flags(tool, session_id, is_existing_session);
+        let resume_part = build_resume_flags(agent, session_id, is_existing_session);
         if resume_part.is_empty() {
             return false;
         }
         let subcommand_at = matches!(
-            get_agent(tool).and_then(|agent| agent.session_support.as_ref()),
+            agent.and_then(|agent| agent.session_support.as_ref()),
             Some(crate::agents::SessionSupport {
                 resume: ResumeStrategy::Subcommand(_),
                 ..
@@ -381,7 +577,13 @@ pub(super) fn append_resume_flags(
 }
 
 /// Prepend agent-specific environment overrides to a launch command.
-fn apply_agent_launch_env(cmd: &mut String, agent: Option<&'static crate::agents::AgentDef>) {
+///
+/// Some terminal agents inherit the parent tmux env, which can carry
+/// `NO_COLOR=1` and silently disable their terminal palettes even though the
+/// web renderer handles ANSI fine. Unsetting `NO_COLOR` and advertising
+/// `TERM=xterm-256color` plus `COLORTERM=truecolor` at launch keeps color on
+/// without pinning tools to a specific `FORCE_COLOR` depth.
+fn apply_agent_launch_env(cmd: &mut String, agent: Option<&crate::agents::AgentDef>) {
     if !matches!(agent.map(|a| a.name), Some("antigravity" | "codex")) {
         return;
     }
@@ -392,8 +594,10 @@ fn apply_agent_launch_env(cmd: &mut String, agent: Option<&'static crate::agents
     );
 }
 
-/// Run a script through a dedicated descriptor so its size is not constrained by the per-argument
-/// exec limit and the launched agent retains the pane TTY on standard input.
+/// Run a script through a dedicated descriptor so its size is not constrained
+/// by the per-argument exec limit and the launched agent retains the pane TTY
+/// on standard input. The delimiter grows until it cannot close a here-document
+/// present in user-controlled command text.
 pub(super) fn shell_stdin_command(shell: &str, login: bool, script: &str, stem: &str) -> String {
     let delimiter = heredoc_delimiter(script, stem);
     let flag = if login { "-l " } else { "" };
@@ -427,13 +631,16 @@ pub(super) fn wrap_command_ignore_suspend(
 }
 
 fn pin_host_program(cmd: &mut String, snapshot: &std::process::Command) -> Result<()> {
-    let mut words = shell_words::split(cmd)?;
-    *words.first_mut().context("host program is missing")? = snapshot
+    let mut parsed = parse_launch_command(cmd).context("host program is missing")?;
+    *parsed
+        .words
+        .first_mut()
+        .context("host program is missing")? = snapshot
         .get_program()
         .to_str()
         .context("host executable path is not UTF-8")?
         .to_owned();
-    *cmd = shell_words::join(words);
+    *cmd = render_launch_command(parsed);
     Ok(())
 }
 
@@ -630,11 +837,11 @@ impl Instance {
                     "sandbox executable identity is unprovable"
                 );
                 anyhow::ensure!(
-                    !Self::contains_active_shell_syntax(self.get_tool_command())
+                    !Self::contains_active_shell_syntax(&self.get_tool_command())
                         && !Self::contains_active_shell_syntax(&self.extra_args),
                     "sandbox command contains active shell syntax"
                 );
-                let parsed = parse_launch_command(self.get_tool_command())
+                let parsed = parse_launch_command(&self.get_tool_command())
                     .context("sandbox command is unparseable")?;
                 let program = execution
                     .map(|execution| execution.program.as_os_str())
@@ -706,8 +913,9 @@ impl Instance {
         self.has_command_override()
     }
 
-    /// True only when the launch command differs from the agent's default binary (ignores
-    /// extra_args).
+    /// True only when the launch command differs from the agent's default
+    /// binary (ignores extra_args). Use this for status-detection and
+    /// restart guards where only a wrapper script matters.
     pub fn has_command_override(&self) -> bool {
         if self.command.is_empty() {
             return false;
@@ -718,20 +926,33 @@ impl Instance {
     }
 
     pub fn expects_shell(&self) -> bool {
-        crate::tmux::utils::is_shell_command(self.get_tool_command())
+        crate::tmux::utils::is_shell_command(&self.get_tool_command())
     }
 
-    pub fn get_tool_command(&self) -> &str {
-        if self.command.is_empty() {
-            crate::agents::get_agent(&self.tool)
-                .map(|a| a.binary)
-                .unwrap_or("bash")
-        } else {
-            &self.command
+    pub fn get_tool_command(&self) -> std::borrow::Cow<'_, str> {
+        if !self.command.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.command);
         }
+        if let Some(declared) = self.declared_agent() {
+            if let Some(command) = &declared.contribution().command {
+                return std::borrow::Cow::Owned(command.clone());
+            }
+        }
+        std::borrow::Cow::Borrowed(
+            crate::agents::get_agent(&self.tool)
+                .or_else(|| {
+                    crate::plugin::bundled_agents::definitions()
+                        .find(|agent| agent.name == self.tool)
+                })
+                .map(|a| a.binary)
+                .unwrap_or("bash"),
+        )
     }
 
-    /// The text searched for a user-selected `--agent NAME` flag.
+    /// The text searched for a user-selected `--agent NAME` flag: both the
+    /// command override (where a custom command like `kiro-cli chat --agent x`
+    /// may live) and the extra-args field (the usual place). Joined so a flag
+    /// in either is found.
     pub(super) fn selected_agent_args(&self) -> String {
         if self.command.is_empty() {
             self.extra_args.clone()
@@ -742,10 +963,22 @@ impl Instance {
         }
     }
 
-    /// Launch command including any agent `launch_subcommand` (e.g. `kiro-cli chat`).
+    /// Launch command including any agent `launch_subcommand` (e.g.
+    /// `kiro-cli chat`). A user command override takes precedence verbatim and
+    /// the subcommand is not applied to it. Used when assembling the launch
+    /// command so subcommand-scoped flags (yolo, resume) parse correctly.
     fn get_launch_command(&self) -> String {
         if self.command.is_empty() {
+            if let Some(declared) = self.declared_agent() {
+                if let Some(command) = &declared.contribution().command {
+                    return command.clone();
+                }
+            }
             crate::agents::get_agent(&self.tool)
+                .or_else(|| {
+                    crate::plugin::bundled_agents::definitions()
+                        .find(|agent| agent.name == self.tool)
+                })
                 .map(|a| a.launch_base_command())
                 .unwrap_or_else(|| "bash".to_string())
         } else {
@@ -753,8 +986,97 @@ impl Instance {
         }
     }
 
+    pub(super) fn resolve_launch_execution(
+        &self,
+    ) -> Result<Option<super::execution::NativeExecution>> {
+        self.resolve_launch_routing()
+            .map(|(execution, _)| execution)
+    }
+
+    /// The unpinned routing a verified rollout admits despite `error`, if any.
+    fn verified_codex_resume_routing(
+        &self,
+        error: &anyhow::Error,
+        sid: &str,
+        binding: Option<&ConversationBinding>,
+    ) -> Result<Option<LaunchRouting>, CodexRolloutScanLimit> {
+        if let Some(store) = Self::unpinned_codex_resume_store(error, sid, binding)? {
+            return Ok(Some((None, Some(store.clone()))));
+        }
+        Ok(self
+            .sandboxed_codex_resume_admitted(error, sid, binding)?
+            .then_some((None, None)))
+    }
+
+    /// The execution to pin, or for an unpinned launch the executable and
+    /// routing that keep it on the store its conversation was verified in. An
+    /// admitted sandbox has neither: its container already routes to its store.
+    fn resolve_launch_routing(&self) -> Result<LaunchRouting> {
+        let target = self.conversation_target();
+        let mut resolved = self.resolve_native_execution(target);
+        if let (Err(error), Some((sid, binding, false))) = (&resolved, target) {
+            match self.verified_codex_resume_routing(error, sid, binding) {
+                Ok(Some(routing)) => {
+                    tracing::info!(target: "session.store", error = %error, "resuming a verified Codex rollout without a pinned execution");
+                    return Ok(routing);
+                }
+                Ok(None) => {}
+                Err(limit) => resolved = Err(UnattestedCodexPolicy::from(limit).into()),
+            }
+        }
+        let execution = match (resolved, target) {
+            (Ok(execution), _) => Ok(Some(execution)),
+            (Err(error), Some((sid, binding, explicit)))
+                if explicit
+                    || self.status_agent().is_some()
+                    || self.default_selector_agent().is_some()
+                    || binding.is_some_and(ConversationBinding::is_known) =>
+            {
+                if !matches!(self.resume_intent, ResumeIntent::Default) {
+                    return Err(error);
+                }
+                let cause = ManagedResumeCause::from_error(&error);
+                let recovery = if cause == ManagedResumeCause::CodexConversationUnverified {
+                    format!("restore a verifiable context, or clear it with aoe session set-session-id {} \"\", restart, and run /resume {sid} in Codex", self.id)
+                } else {
+                    format!("restore the original agent configuration and store, or rebind with aoe session set-session-id {} {sid} (use --store with the exact store or transcript where required)", self.id)
+                };
+                Err(error
+                    .context(format!(
+                        "cannot attest execution context for managed conversation {sid}; launch refused without replacing it; {recovery}"
+                    ))
+                    .context(ManagedResumeRefused(cause)))
+            }
+            (Err(error), _)
+                if self.default_selector_agent().is_some_and(|agent| {
+                    agent.name == "prime-agent"
+                        && self.launch_invokes_resolved_agent_directly(agent)
+                        && (target.is_some() || self.prime_agent_launch_options().is_some())
+                }) =>
+            {
+                Err(error)
+            }
+            // A user command with no native agent does not consume a stored ID.
+            (Err(error), _) => {
+                tracing::debug!(target: "session.store", error = %error, "native execution unavailable; using native launch flags");
+                Ok(None)
+            }
+        };
+        execution.map(|execution| (execution, None))
+    }
+
+    #[cfg(test)]
     pub(super) fn prepare_launch_command(
         &mut self,
+        expected_conversation: ConversationState,
+    ) -> Result<PreparedLaunch> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.prepare_launch_command_in(CaptureStorage::Profiles(&file_watch), expected_conversation)
+    }
+
+    pub(super) fn prepare_launch_command_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
         expected_conversation: ConversationState,
     ) -> Result<PreparedLaunch> {
         let sandbox_context_reset = match self.resolved_agent() {
@@ -774,7 +1096,7 @@ impl Instance {
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
-                if let Some(observation) = self.capture_freshest_conversation() {
+                if let Some(observation) = self.capture_freshest_conversation_in(stores) {
                     self.apply_conversation_observation(&observation);
                 }
             }
@@ -789,45 +1111,20 @@ impl Instance {
                         self.resume_intent,
                         ResumeIntent::Use(_) | ResumeIntent::Fork { .. }
                     ));
-            let execution = match self.resolve_native_execution(self.conversation_target()) {
-                Ok(execution) => {
-                    if validate_target {
-                        self.validate_conversation_target(
-                            &execution.binding,
-                            execution.target_session_id.as_deref(),
-                        )?;
-                    }
-                    Some(execution)
+            let mut handoff_prior = None;
+            let (execution, unpinned) = self.resolve_launch_routing()?;
+            if let Some(execution) = execution.as_ref() {
+                handoff_prior = self.hand_off_prime_fork_parent(execution)?;
+                if validate_target {
+                    self.validate_conversation_target(
+                        &execution.binding,
+                        execution.target_session_id.as_deref(),
+                    )?;
                 }
-                Err(error)
-                    if self.default_selector_agent().is_some_and(|agent| {
-                        agent.name == "prime-agent"
-                            && self.launch_invokes_resolved_agent_directly(agent)
-                            && (managed || self.prime_agent_launch_options().is_some())
-                    }) =>
-                {
-                    return Err(error)
-                }
-                Err(error) if managed && !matches!(self.resume_intent, ResumeIntent::Default) => {
-                    return Err(error);
-                }
-                // A stored id no context can attest is a deviation, not routine: warn.
-                Err(error) if managed => {
-                    // The `managed` arm above leaves only a Default launch, which
-                    // records an id by definition.
-                    let recorded = self
-                        .agent_session_id
-                        .as_deref()
-                        .expect("a managed default launch records a conversation id");
-                    tracing::warn!(target: "session.store", error = %error, recorded, "no attestable execution context for a recorded conversation; launching with the agent's own resume flags");
-                    None
-                }
-                Err(error) => {
-                    tracing::debug!(target: "session.store", error = %error, "native execution unavailable; using native launch flags");
-                    None
-                }
-            };
-            let prior_canonical = if let Some(target) = execution
+            }
+            let prior_canonical = if handoff_prior.is_some() {
+                handoff_prior
+            } else if let Some(target) = execution
                 .as_ref()
                 .and_then(|execution| execution.resolved_target_session_id.as_ref())
             {
@@ -851,8 +1148,12 @@ impl Instance {
             } else {
                 None
             };
-            let parts =
-                self.build_launch_command(execution.as_ref(), &mut expected_conversation)?;
+            let parts = self.build_launch_command_in(
+                stores,
+                execution.as_ref(),
+                unpinned.as_ref(),
+                &mut expected_conversation,
+            )?;
             if (managed || parts.is_existing) && validate_target {
                 if let Some(execution) = execution.as_ref() {
                     self.validate_conversation_target(
@@ -906,7 +1207,7 @@ impl Instance {
         }
         let require_conversation_publication = execution
             .as_ref()
-            .is_some_and(|execution| execution.agent.name == "opencode")
+            .is_some_and(|execution| execution.binding.agent == "opencode")
             && !fork_mints_child
             && self.stored_fork_child().is_some();
         Ok(PreparedLaunch {
@@ -924,12 +1225,36 @@ impl Instance {
         })
     }
 
-    /// Carry the last authoritative root across native daemon shutdown.
+    /// Carry a captured native Prime root across pane teardown.
+    #[cfg(test)]
     pub(super) fn refresh_prepared_prime_launch_after_pane_stop(
         &mut self,
         prepared: PreparedLaunch,
         publication: Option<PrimeRootPublication>,
     ) -> Result<PreparedLaunch> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.refresh_prepared_prime_launch_after_pane_stop_in(
+            CaptureStorage::Profiles(&file_watch),
+            prepared,
+            publication,
+        )
+    }
+
+    pub(super) fn refresh_prepared_prime_launch_after_pane_stop_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        prepared: PreparedLaunch,
+        publication: Option<PrimeRootPublication>,
+    ) -> Result<PreparedLaunch> {
+        if publication.is_none()
+            && prepared
+                .execution
+                .as_ref()
+                .and_then(|execution| prime_runtime_for_capture(execution.capture.as_ref()))
+                .is_none()
+        {
+            return Ok(prepared);
+        }
         // Preserve the already adopted child across the second preparation.
         if !prepared.is_existing && self.stored_fork_child().is_none() {
             self.set_agent_conversation(
@@ -939,7 +1264,8 @@ impl Instance {
             );
         }
         self.absorb_published_prime_session(publication);
-        let mut refreshed = self.prepare_launch_command(prepared.expected_conversation)?;
+        let mut refreshed =
+            self.prepare_launch_command_in(stores, prepared.expected_conversation)?;
         refreshed.require_conversation_publication |= prepared.require_conversation_publication;
         refreshed.expected_prior_omp_generation = prepared.expected_prior_omp_generation;
         Ok(refreshed)
@@ -947,9 +1273,27 @@ impl Instance {
 
     /// Construct the command only after hook execution has completed. Keeping this phase hook-free
     /// prevents a revalidation retry from replaying user code while the lifecycle lock is held.
+    #[cfg(test)]
     pub(super) fn build_launch_command(
         &mut self,
         execution: Option<&super::execution::NativeExecution>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.build_launch_command_in(
+            CaptureStorage::Profiles(&file_watch),
+            execution,
+            None,
+            expected,
+        )
+    }
+
+    /// `unpinned` applies to a host launch only when `execution` is absent.
+    pub(super) fn build_launch_command_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
     ) -> Result<LaunchCommandParts> {
         if self.tool == "omp" && !self.has_command_override() {
@@ -957,10 +1301,74 @@ impl Instance {
                 &self.extra_args,
             ))?;
         }
+        if let Some(super::execution::NativeAgent::Declared(declared)) =
+            execution.map(|execution| &execution.agent)
+        {
+            return declared
+                .with_definition(|agent| {
+                    self.build_launch_command_for_agent_in(
+                        stores,
+                        execution,
+                        unpinned,
+                        expected,
+                        Some(agent),
+                    )
+                })
+                .context("invalid agent declaration")?;
+        }
+        if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
+            let config = crate::session::config::repo_config::resolve_config_with_repo(
+                &self.effective_profile(),
+                std::path::Path::new(&self.project_path),
+            )?;
+            if !config
+                .session
+                .agent_command_override
+                .get(&self.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+            {
+                let declared = crate::plugin::agent_integration::declared_agent(
+                    crate::plugin::registry(),
+                    &self.tool,
+                    config
+                        .session
+                        .custom_agents
+                        .iter()
+                        .filter(|(_, command)| !command.trim().is_empty())
+                        .map(|(name, _)| name.as_str()),
+                );
+                if let Some(declared) = declared.filter(|agent| {
+                    self.command.is_empty()
+                        || agent.contribution().command.as_deref() == Some(self.command.as_str())
+                }) {
+                    return declared
+                        .with_definition(|agent| {
+                            self.build_launch_command_for_agent_in(
+                                stores,
+                                execution,
+                                unpinned,
+                                expected,
+                                Some(agent),
+                            )
+                        })
+                        .context("invalid agent declaration")?;
+                }
+            }
+        }
         let agent = execution
-            .map(|execution| execution.agent)
+            .and_then(|execution| execution.agent.builtin())
             .or_else(|| self.default_selector_agent());
+        self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent)
+    }
 
+    fn build_launch_command_for_agent_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
+        expected: &mut ConversationState,
+        agent: Option<&crate::agents::AgentDef>,
+    ) -> Result<LaunchCommandParts> {
         let parts = if self.is_sandboxed() {
             let fallback_container_name = execution
                 .is_none()
@@ -1003,7 +1411,7 @@ impl Instance {
                     None,
                     &crate::session::config::repo_config::resolve_config_with_repo(
                         &self.effective_profile(),
-                        std::path::Path::new(&self.project_path),
+                        self.repo_config_path(),
                     )?,
                 )?)
             } else {
@@ -1042,11 +1450,13 @@ impl Instance {
                     )
                 });
 
-            let launch_cmd = self.freeze_native_invocation(
-                self.get_launch_command(),
-                execution,
-                launch_context,
-            )?;
+            // The guard is about the text the user or declaration wrote, before
+            // AoE renders and pins it: quoting AoE adds for a model value or a
+            // program path is not a shell construct.
+            let supplied = self.get_launch_command();
+            let guarded = appended_flag_invocation(&supplied, &self.extra_args);
+            let launch_cmd =
+                self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
             let base_cmd = if self.extra_args.is_empty() {
                 launch_cmd
             } else if self.command.is_empty() {
@@ -1065,6 +1475,7 @@ impl Instance {
             let mut tool_cmd = if self.is_yolo_mode() {
                 match yolo {
                     Some(crate::agents::YoloMode::CliFlag(flag)) => {
+                        refuse_shell_consumed_argument(&guarded, "mode flag")?;
                         format!("{} {}", base_cmd, flag)
                     }
                     Some(crate::agents::YoloMode::EnvVar(..))
@@ -1082,6 +1493,7 @@ impl Instance {
                 .filter(|s| !s.is_empty())
             {
                 if let Some(flag_template) = agent.and_then(|a| a.instruction_flag) {
+                    refuse_shell_consumed_argument(&guarded, "instruction flag")?;
                     let escaped = shell_escape(instruction);
                     let flag = flag_template.replace("{}", &escaped);
                     tool_cmd = format!("{} {}", tool_cmd, flag);
@@ -1099,9 +1511,9 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 tool_cmd.push_str(flag);
             }
-            let is_existing = self.apply_session_flags(
+            let is_existing = self.apply_session_flags_in(
+                stores,
                 &mut tool_cmd,
-                "sandboxed",
                 agent,
                 execution,
                 launch_context,
@@ -1177,7 +1589,8 @@ impl Instance {
                 },
             }
         } else {
-            let mut result = self.build_host_command(agent, execution, expected)?;
+            let mut result =
+                self.build_host_command_in(stores, agent, execution, unpinned, expected)?;
             result.launch_env.pane = if execution.is_none() {
                 crate::session::environment::resolve_host_environment_pairs(
                     &self.resolved_host_environment(),
@@ -1195,10 +1608,29 @@ impl Instance {
 
     /// Build the tmux command for a host session after all launch hooks have
     /// completed.
+    #[cfg(test)]
     fn build_host_command(
         &mut self,
-        agent: Option<&'static crate::agents::AgentDef>,
+        agent: Option<&crate::agents::AgentDef>,
         execution: Option<&super::execution::NativeExecution>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.build_host_command_in(
+            CaptureStorage::Profiles(&file_watch),
+            agent,
+            execution,
+            None,
+            expected,
+        )
+    }
+
+    fn build_host_command_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        agent: Option<&crate::agents::AgentDef>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
     ) -> Result<LaunchCommandParts> {
         let fallback_identity = execution
@@ -1208,21 +1640,48 @@ impl Instance {
         let identity_extension = execution
             .and_then(|execution| execution.inputs.identity_extension.as_ref())
             .or(fallback_identity.as_ref());
-        self.build_host_command_with_identity_extension(
+        self.build_host_command_with_identity_extension_in(
+            stores,
             agent,
             identity_extension,
             execution,
+            unpinned,
             expected,
         )
     }
 
+    #[cfg(test)]
     fn build_host_command_with_identity_extension(
         &mut self,
-        agent: Option<&'static crate::agents::AgentDef>,
+        agent: Option<&crate::agents::AgentDef>,
         identity_extension: Option<&(String, String)>,
         execution: Option<&super::execution::NativeExecution>,
         expected: &mut ConversationState,
     ) -> Result<LaunchCommandParts> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.build_host_command_with_identity_extension_in(
+            CaptureStorage::Profiles(&file_watch),
+            agent,
+            identity_extension,
+            execution,
+            None,
+            expected,
+        )
+    }
+
+    fn build_host_command_with_identity_extension_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        agent: Option<&crate::agents::AgentDef>,
+        identity_extension: Option<&(String, String)>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let routing = execution
+            .map(|execution| execution.routing.as_slice())
+            .or(unpinned.map(|unpinned| unpinned.routing.as_slice()))
+            .unwrap_or_default();
         let host_command = agent
             .filter(|agent| agent.spans_agent_generations)
             .and_then(|agent| self.host_agent_command(agent, execution));
@@ -1249,7 +1708,7 @@ impl Instance {
             fallback_profile = self.effective_profile();
             &fallback_profile
         };
-        let program = parse_launch_command(self.get_tool_command()).and_then(|parsed| {
+        let program = parse_launch_command(&self.get_tool_command()).and_then(|parsed| {
             parsed.words.first().and_then(|word| {
                 Path::new(word)
                     .file_name()
@@ -1258,7 +1717,7 @@ impl Instance {
             })
         });
         let mut env_prefix =
-            status_hook_env_prefix(profile, &self.id, self.status_agent(), program.as_deref());
+            host_launch_env_prefix(profile, &self.id, self.status_agent(), program.as_deref());
         // The publisher is pane-scoped, including for safe Default wrappers.
         self.pi_extension_launched = false;
         if let Some((_, ref env)) = identity_extension {
@@ -1269,10 +1728,16 @@ impl Instance {
 
         if self.command.is_empty() {
             match agent {
-                Some(a) => {
+                Some(_) => {
+                    // A blank stored command can still select an approved
+                    // declaration whose command carries an assignment and fixed
+                    // arguments; the binary alone would drop them.
+                    let supplied = self.get_launch_command();
+                    let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
-                        a.launch_base_command(),
+                        supplied.clone(),
                         execution,
+                        unpinned,
                         launch_context,
                     )?;
                     if let Some((ref flag, _)) = identity_extension {
@@ -1290,12 +1755,12 @@ impl Instance {
                     }
                     if host_command.is_none() {
                         if let Some(yolo) = yolo {
-                            apply_yolo_mode(&mut cmd, yolo, false);
+                            apply_yolo_mode(&mut cmd, yolo, false, &guarded)?;
                         }
                     }
-                    let is_existing = self.apply_session_flags(
+                    let is_existing = self.apply_session_flags_in(
+                        stores,
                         &mut cmd,
-                        "host agent",
                         agent,
                         execution,
                         launch_context,
@@ -1313,11 +1778,12 @@ impl Instance {
                             if let Some(yolo) =
                                 agent.and_then(|agent| resolved_yolo(agent, launch_context))
                             {
-                                apply_yolo_mode(&mut cmd, yolo, false);
+                                apply_yolo_mode(&mut cmd, yolo, false, &guarded)?;
                             }
                         }
                     }
                     apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
+                    apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
                     apply_agent_launch_env(&mut cmd, agent);
                     let raw_command = format!(
                         "{}{}",
@@ -1354,7 +1820,7 @@ impl Instance {
                             Some(wrap_command_ignore_suspend(
                                 &command,
                                 &self.project_path,
-                                execution.map_or(&[], |execution| execution.routing.as_slice()),
+                                routing,
                                 execution
                                     .map_or(&[], |execution| execution.case_insensitive_routing),
                             ))
@@ -1374,8 +1840,14 @@ impl Instance {
                 }),
             }
         } else {
-            let mut cmd =
-                self.freeze_native_invocation(self.command.clone(), execution, launch_context)?;
+            let supplied = self.command.clone();
+            let guarded = appended_flag_invocation(&supplied, &self.extra_args);
+            let mut cmd = self.freeze_native_invocation(
+                supplied.clone(),
+                execution,
+                unpinned,
+                launch_context,
+            )?;
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
@@ -1384,12 +1856,12 @@ impl Instance {
             }
             if host_command.is_none() {
                 if let Some(yolo) = yolo {
-                    apply_yolo_mode(&mut cmd, yolo, false);
+                    apply_yolo_mode(&mut cmd, yolo, false, &guarded)?;
                 }
             }
-            let is_existing = self.apply_session_flags(
+            let is_existing = self.apply_session_flags_in(
+                stores,
                 &mut cmd,
-                "host custom",
                 agent,
                 execution,
                 launch_context,
@@ -1406,11 +1878,12 @@ impl Instance {
                 if !defer_yolo && self.is_yolo_mode() {
                     if let Some(yolo) = agent.and_then(|agent| resolved_yolo(agent, launch_context))
                     {
-                        apply_yolo_mode(&mut cmd, yolo, false);
+                        apply_yolo_mode(&mut cmd, yolo, false, &guarded)?;
                     }
                 }
             }
             apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
+            apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
             apply_agent_launch_env(&mut cmd, agent);
             let raw_command = format!(
                 "{}{}",
@@ -1446,7 +1919,7 @@ impl Instance {
                     Some(wrap_command_ignore_suspend(
                         &command,
                         &self.project_path,
-                        execution.map_or(&[], |execution| execution.routing.as_slice()),
+                        routing,
                         execution.map_or(&[], |execution| execution.case_insensitive_routing),
                     ))
                 },
@@ -1464,6 +1937,499 @@ mod tests {
     use super::*;
     use crate::agents::AgentGeneration;
     use crate::session::instance::test_helpers::*;
+
+    /// Installs launch-only declarations whose commands carry shell syntax, so a
+    /// declared instruction or YOLO flag would land on the shell.
+    fn install_shell_syntax_declarations() {
+        let manifest = r#"
+id = "acme.shell-syntax"
+name = "Shell syntax"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "zzalpha"
+command = "prime-agent | tee log"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+
+[[agent_integrations]]
+tool = "zzbeta"
+command = "prime-agent # trailing"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+
+[[agent_integrations]]
+tool = "zzgamma"
+command = "prime-agent"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+
+[[agent_integrations]]
+tool = "zzdelta"
+command = "prime-agent | tee log"
+[agent_integrations.launch.yolo]
+kind = "flag"
+flag = "--yolo"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+
+[[agent_integrations]]
+tool = "zzepsilon"
+command = "prime-agent"
+[agent_integrations.launch.yolo]
+kind = "flag"
+flag = "--yolo"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.shell-syntax");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.shell-syntax".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        granted_at: chrono::Utc::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    }
+
+    /// The mode flag is argv for the agent, so a shell-consumed supplied command
+    /// must be refused. AoE's own rendering quotes a resolved program path, and
+    /// that quoting is not the user's: it must not trip the refusal.
+    #[test]
+    fn the_mode_flag_guards_the_supplied_command_not_the_rendered_one() {
+        let mut rendered = "'/tmp/bin=tag/opencode' --standalone".to_owned();
+        apply_yolo_mode(
+            &mut rendered,
+            &crate::agents::YoloMode::CliFlag("--yolo"),
+            false,
+            "opencode",
+        )
+        .expect("a rendered program path must not read as shell syntax");
+        assert_eq!(rendered, "'/tmp/bin=tag/opencode' --standalone --yolo");
+
+        let mut plain = "opencode".to_owned();
+        let error = apply_yolo_mode(
+            &mut plain,
+            &crate::agents::YoloMode::CliFlag("--yolo"),
+            false,
+            "opencode | tee log",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mode flag would reach the shell"),
+            "{error}"
+        );
+        assert_eq!(plain, "opencode", "a refused flag must not be appended");
+    }
+
+    /// A packaged (sandboxed) launch appends the configured instruction to the
+    /// declared command. That argument is argv for the agent, so a pipeline or a
+    /// comment in the declared command must be refused instead of handing the
+    /// instruction to the shell; a bare command still receives it.
+    #[test]
+    #[serial_test::serial]
+    fn declared_instruction_requires_a_direct_sandbox_command() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_shell_syntax_declarations();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let declared = |tool: &str, command: &str| {
+            let mut inst = Instance::new(tool, project.to_str().unwrap());
+            inst.tool = tool.into();
+            inst.command = command.into();
+            inst.source_profile = "declared-shell".into();
+            let mut sandbox = test_sandbox(tool, Some("/workspace/project"));
+            sandbox.custom_instruction = Some("hello".into());
+            inst.sandbox_info = Some(sandbox);
+            inst
+        };
+
+        for tool in ["zzalpha", "zzbeta"] {
+            let command = crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                std::iter::empty(),
+            )
+            .expect("the declaration is installed")
+            .contribution()
+            .command
+            .clone()
+            .expect("the declaration names its command");
+            let mut inst = declared(tool, &command);
+            // Host runtimes differ: without the fixture the runtime lookup fails
+            // on a runner that has no container runtime, before the append.
+            let config = inst.build_container_config_for_test().unwrap();
+            let _transport = install_container_transport(temp.path(), tool, &config.volumes);
+            let error = match inst.prepare_launch_command(inst.conversation_state()) {
+                Err(error) => error,
+                Ok(_) => panic!("a shell command must not receive the declared instruction"),
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("reach the shell instead of the agent"),
+                "{tool} `{command}`: {error}"
+            );
+        }
+
+        // The session's extra args are appended before the instruction, so a
+        // construct they introduce must not receive it either.
+        for extra in ["| tee log", "# trailing", "\\\n# trailing"] {
+            let mut inst = declared("zzgamma", "prime-agent");
+            inst.extra_args = extra.into();
+            let config = inst.build_container_config_for_test().unwrap();
+            let _transport = install_container_transport(temp.path(), "zzgamma", &config.volumes);
+            let error = match inst.prepare_launch_command(inst.conversation_state()) {
+                Err(error) => error,
+                Ok(_) => panic!("extra args `{extra}` must not receive the instruction"),
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("instruction flag would reach the shell"),
+                "{extra}: {error}"
+            );
+        }
+
+        // A continuation that joins words without introducing a construct keeps
+        // the instruction as argv.
+        let mut continued = declared("zzgamma", "prime-agent");
+        continued.extra_args = "--fast \\\n--verbose".into();
+        let config = continued.build_container_config_for_test().unwrap();
+        let _transport = install_container_transport(temp.path(), "zzgamma", &config.volumes);
+        let prepared = continued
+            .prepare_launch_command(continued.conversation_state())
+            .expect("a continued invocation must launch");
+        assert!(
+            prepared.command.unwrap().contains("--prompt="),
+            "a continued command must receive the instruction"
+        );
+
+        // YOLO off and a bare command: the instruction is appended as argv. The
+        // transport is fixtures so the launch does not depend on a host runtime.
+        let mut direct = declared("zzgamma", "prime-agent");
+        let config = direct.build_container_config_for_test().unwrap();
+        let _transport = install_container_transport(temp.path(), "zzgamma", &config.volumes);
+        let prepared = direct
+            .prepare_launch_command(direct.conversation_state())
+            .expect("a bare declared command must launch");
+        assert!(
+            prepared.command.unwrap().contains("--prompt="),
+            "the direct command must receive the instruction"
+        );
+    }
+
+    /// A packaged launch of a built-in agent appends the mode flag to a command
+    /// AoE rendered itself: `quote_model_value_in_args` quotes a value the shell
+    /// would otherwise read as a glob, and pinning may quote the program path.
+    /// That rendering is not a shell construct, so the launch must not be refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_rendered_model_value_does_not_refuse_a_sandbox_mode_flag() {
+        use super::super::test_helpers::{
+            admit_sandbox_fixture, install_container_transport, test_sandbox, tool_instance,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut inst = tool_instance("qwen", project.to_str().unwrap());
+        inst.sandbox_info = Some(test_sandbox("qwen-rendered", Some("/workspace/project")));
+        inst.extra_args = "--model opus[1m]".into();
+        inst.yolo_mode = true;
+        admit_sandbox_fixture(&inst);
+        let config = inst.build_container_config_for_test().unwrap();
+        let _transport = install_container_transport(temp.path(), "qwen-rendered", &config.volumes);
+        std::fs::copy(
+            temp.path().join("native-bin/prime-agent"),
+            temp.path().join("native-bin/qwen"),
+        )
+        .unwrap();
+
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("a built-in agent keeps its mode flag in a sandbox");
+        let command = prepared.command.unwrap();
+        assert!(
+            command.contains("--yolo"),
+            "the mode flag must be appended: {command}"
+        );
+    }
+
+    /// The host launch appends the same declaration-derived arguments as the
+    /// packaged one, and they are argv for the agent. A pipeline in the declared
+    /// command would hand the mode flag to the shell, so the guard holds on the
+    /// host path too while a bare command still takes it. Resume flags need no
+    /// guard here: a command that hides the agent behind a launcher already
+    /// starts fresh instead of injecting a selector.
+    #[test]
+    #[serial_test::serial]
+    fn declared_host_launch_refuses_arguments_the_shell_would_consume() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_shell_syntax_declarations();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let declared = |tool: &str| {
+            let command = crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                tool,
+                std::iter::empty(),
+            )
+            .expect("the declaration is installed")
+            .contribution()
+            .command
+            .clone()
+            .expect("the declaration names its command");
+            let mut inst = Instance::new(tool, project.to_str().unwrap());
+            inst.tool = tool.into();
+            inst.command = command.clone();
+            inst.source_profile = "declared-shell".into();
+            (inst, command)
+        };
+
+        let (mut piped, command) = declared("zzdelta");
+        piped.yolo_mode = true;
+        let error = match piped.prepare_launch_command(piped.conversation_state()) {
+            Err(error) => error,
+            Ok(prepared) => panic!(
+                "a host pipeline must not receive the mode flag: {:?}",
+                prepared.command
+            ),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("mode flag would reach the shell"),
+            "{command}: {error}"
+        );
+
+        let (mut piped, command) = declared("zzdelta");
+        piped.set_agent_conversation(Some("4f6f3a52".into()), None, None);
+        let prepared = piped
+            .prepare_launch_command(piped.conversation_state())
+            .expect("a launcher-hidden command launches without a resume selector");
+        assert!(
+            !prepared.command.unwrap().contains("--resume"),
+            "{command} must not receive a resume flag the shell would consume"
+        );
+
+        // The session's extra args are appended before the flag, so a construct
+        // they introduce is the shell's problem too.
+        for extra in ["| tee log", "# trailing", "\\\n# trailing"] {
+            let (mut inst, _) = declared("zzepsilon");
+            inst.yolo_mode = true;
+            inst.extra_args = extra.into();
+            let error = match inst.prepare_launch_command(inst.conversation_state()) {
+                Err(error) => error,
+                Ok(prepared) => panic!(
+                    "extra args `{extra}` must not receive the mode flag: {:?}",
+                    prepared.command
+                ),
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("mode flag would reach the shell"),
+                "{extra}: {error}"
+            );
+        }
+
+        // A continuation that joins words without introducing a construct keeps
+        // the flag as argv.
+        let (mut continued, _) = declared("zzepsilon");
+        continued.yolo_mode = true;
+        continued.extra_args = "--fast \\\n--verbose".into();
+        let prepared = continued
+            .prepare_launch_command(continued.conversation_state())
+            .expect("a continued invocation must launch");
+        assert!(
+            prepared.command.unwrap().contains("--yolo"),
+            "a continued command must receive the mode flag"
+        );
+
+        let (mut direct, _) = declared("zzepsilon");
+        direct.yolo_mode = true;
+        let prepared = direct
+            .prepare_launch_command(direct.conversation_state())
+            .expect("a bare declared command must launch");
+        assert!(
+            prepared.command.unwrap().contains("--yolo"),
+            "the direct command must receive the mode flag"
+        );
+    }
+
+    /// A legacy row with a blank stored command launches the declaration's
+    /// complete command: its assignment and fixed argument are part of the
+    /// invocation, not just its binary. A stored command is rendered as written.
+    #[test]
+    #[serial_test::serial]
+    fn a_blank_stored_command_renders_the_declared_command_in_full() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::test_support::install_omp_takeover("OMP_MODE=plugin omp-next --verbose");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for stored in ["", "OMP_MODE=plugin omp-next --verbose"] {
+            let mut inst = Instance::new("omp", project.to_str().unwrap());
+            inst.tool = "omp".into();
+            inst.command = stored.into();
+            let prepared = inst
+                .prepare_launch_command(inst.conversation_state())
+                .unwrap_or_else(|error| panic!("stored `{stored}`: {error}"));
+            let command = prepared.command.expect("a declaration launches");
+            assert!(
+                command.contains("OMP_MODE=plugin omp-next --verbose"),
+                "stored `{stored}`: {command}"
+            );
+        }
+    }
+
+    /// An appended argument is argv for the agent unless the shell would route it
+    /// somewhere else. Quoting, `~` and `$HOME` name the agent, so they are not
+    /// refused; an operator, comment or substitution is, and the refusal names it.
+    #[test]
+    fn an_appended_argument_is_refused_only_where_the_shell_would_take_it() {
+        for command in [
+            "helper --verbose",
+            "TOKEN=local helper",
+            "~/bin/helper",
+            "$HOME/bin/helper",
+            "/opt/my tools/helper",
+            "'/opt/my tools/helper'",
+            "helper --model 'opus[1m]'",
+            "/opt/proj#1/bin/helper",
+        ] {
+            assert_eq!(shell_consumed_by(command), None, "{command}");
+        }
+        for (command, construct) in [
+            ("helper | tee /tmp/helper.log", "a pipe"),
+            ("helper; echo done", "a second command"),
+            ("helper && echo done", "a chained command"),
+            ("helper &", "a chained command"),
+            ("helper > /tmp/helper.log", "a redirection"),
+            ("helper < /tmp/input", "a redirection"),
+            ("helper # trailing", "a comment"),
+            ("$(which helper)", "a subshell"),
+            ("`which helper`", "a command substitution"),
+            ("helper\necho done", "a line break"),
+        ] {
+            let found = shell_consumed_by(command).unwrap_or_else(|| panic!("{command}"));
+            assert!(
+                found.contains(construct),
+                "{command} reports {found}, expected {construct}"
+            );
+        }
+        let error = refuse_shell_consumed_argument("helper | tee log", "mode flag").unwrap_err();
+        assert!(
+            error.to_string().contains("contains a pipe (`|`)"),
+            "{error}"
+        );
+        refuse_shell_consumed_argument("~/bin/helper", "mode flag").unwrap();
+        let supplied = "helper | tee log".to_owned();
+        let mut rendered = supplied.clone();
+        apply_yolo_mode(
+            &mut rendered,
+            &crate::agents::YoloMode::CliFlag("--yolo"),
+            false,
+            &supplied,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rendered, supplied,
+            "a refused mode flag must not be appended"
+        );
+    }
+
+    #[test]
+    fn parses_assignments_and_quoted_executable_for_resume() {
+        let command = "TOKEN='a b' PATH=/bin '/opt/my tools/omp' --verbose";
+        let parsed = parse_launch_command(command).unwrap();
+        assert_eq!(
+            parsed.assignments,
+            [
+                ("TOKEN".into(), "a b".into()),
+                ("PATH".into(), "/bin".into())
+            ]
+        );
+        assert_eq!(parsed.words, ["/opt/my tools/omp", "--verbose"]);
+        let mut resumed = command.to_string();
+        splice_subcommand_or_append(&mut resumed, "resume", Some(parsed.executable_end));
+        assert_eq!(
+            resumed,
+            "TOKEN='a b' PATH=/bin '/opt/my tools/omp' resume --verbose"
+        );
+        let quoted = parse_launch_command("'TOKEN=value' omp").unwrap();
+        assert!(quoted.assignments.is_empty());
+        assert_eq!(quoted.words[0], "TOKEN=value");
+        assert!(parse_launch_command("TOKEN=value").is_none());
+    }
+
+    #[test]
+    fn pinned_host_program_preserves_assignment_environment() {
+        let mut command = "AOE_PREFIX_TEST='a b' opencode".to_owned();
+        pin_host_program(&mut command, &std::process::Command::new("/usr/bin/env")).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line == "AOE_PREFIX_TEST=a b"));
+    }
     use crate::session::test_support::EnvGuard;
 
     fn host_command(inst: &mut Instance) -> String {
@@ -1481,6 +2447,13 @@ mod tests {
             .unwrap()
             .command
             .unwrap()
+    }
+
+    fn owned_codex_namespace(home: &std::path::Path) -> EnvGuard {
+        let store = home.join(".codex");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("auth.json"), r#"{"OPENAI_API_KEY":"test"}"#).unwrap();
+        EnvGuard::set(&[("CODEX_HOME", &store), ("CODEX_SQLITE_HOME", &store)])
     }
 
     const CLAUDE_HELP_WITH_NAME: &str = "  -n, --name <name>  Set a display name";
@@ -1532,7 +2505,7 @@ mod tests {
         ]);
         inst.sandbox_info = Some(sandbox);
         admit_sandbox_fixture(&inst);
-        let config = inst.build_container_config().unwrap();
+        let config = inst.build_container_config_for_test().unwrap();
         let _transport =
             install_container_transport(temp_home.path(), "aoe-pi-argv", &config.volumes);
         std::fs::copy(
@@ -1728,13 +2701,23 @@ mod tests {
             ("mistral", false, String::new()),
         ] {
             assert_eq!(
-                build_resume_flags(tool, sid, existing),
+                build_resume_flags(crate::agents::get_agent(tool), sid, existing),
                 expected,
                 "{tool}/{existing}"
             );
         }
-        assert_eq!(build_resume_flags("claude", "$(rm -rf /)", true), "");
-        assert_eq!(build_resume_flags("opencode", "id; echo pwned", false), "");
+        assert_eq!(
+            build_resume_flags(crate::agents::get_agent("claude"), "$(rm -rf /)", true),
+            ""
+        );
+        assert_eq!(
+            build_resume_flags(
+                crate::agents::get_agent("opencode"),
+                "id; echo pwned",
+                false
+            ),
+            ""
+        );
 
         for (tool, parent, child, generation, expected) in [
             (
@@ -1785,6 +2768,20 @@ mod tests {
             ),
             ("pi", "$(rm -rf /)", "child", AgentGeneration::Current, ""),
             ("pi", "parent", "; echo pwned", AgentGeneration::Current, ""),
+            (
+                "prime-agent",
+                "parent-id",
+                "ignored-child",
+                AgentGeneration::Current,
+                "--fork parent-id",
+            ),
+            (
+                "prime-agent",
+                "$(rm -rf /)",
+                "child",
+                AgentGeneration::Current,
+                "",
+            ),
         ] {
             assert_eq!(
                 build_fork_flags(tool, parent, child, generation),
@@ -1804,7 +2801,6 @@ mod tests {
         let mut cmd = "codex --some-flag".to_string();
         inst.apply_session_flags(
             &mut cmd,
-            "test",
             crate::agents::get_agent("codex"),
             None,
             &super::execution::AgentLaunchContext::host(
@@ -1871,7 +2867,6 @@ mod tests {
         let error = inst
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 crate::agents::get_agent("pi"),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1939,7 +2934,6 @@ mod tests {
             assert!(
                 inst.apply_session_flags(
                     &mut cmd,
-                    "test",
                     inst.resolved_agent(),
                     None,
                     &super::execution::AgentLaunchContext::host(
@@ -1973,7 +2967,6 @@ mod tests {
         assert!(wrapper
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 wrapper.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2001,7 +2994,6 @@ mod tests {
         assert!(launcher
             .apply_session_flags(
                 &mut launcher_cmd,
-                "test",
                 launcher.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2253,7 +3245,7 @@ mod tests {
             if agent == "codex" && crate::process::HAS_CODEX_MANAGED_PREFERENCES {
                 assert_eq!(
                     format!("{:#}", asserted.unwrap_err()),
-                    "aoe session set-session-id cannot resolve the native execution identity for this context: Codex managed preferences cannot be attested by the local file contract"
+                    "aoe session set-session-id cannot bind a Codex conversation in this context; clear it with set-session-id <session> \"\", restart, and run /resume <native-id> in Codex: Codex managed preferences cannot be attested by the local file contract"
                 );
                 continue;
             }
@@ -2417,6 +3409,13 @@ mod tests {
         };
 
         let literal = temp.path().join(".claude");
+        let transcripts =
+            work.join("projects")
+                .join(crate::session::capture::encode_claude_project_path(
+                    &crate::session::capture::canonicalize_or_raw("/tmp").to_string_lossy(),
+                ));
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join(format!("{sid}.jsonl")), "{}\n").unwrap();
         for (profile, store, expected) in [
             ("undeclared", None, None),
             ("literal", None, None),
@@ -2460,6 +3459,50 @@ mod tests {
                 "legacy profile={profile} store={store:?}"
             );
         }
+
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        declare("source", source.to_str().unwrap());
+        let mut parent = Instance::new("parent", "/tmp");
+        parent.tool = "claude".into();
+        parent.source_profile = "source".into();
+        let (_, parent_execution) = routed(&parent);
+        assert_eq!(parent_execution.exported_default_store, Some(false));
+        let parent_sid = "22222222-2222-4222-8222-222222222222";
+        let relative = transcripts
+            .strip_prefix(&work)
+            .unwrap()
+            .join(format!("{parent_sid}.jsonl"));
+        std::fs::create_dir_all(source.join(relative.parent().unwrap())).unwrap();
+        std::fs::write(source.join(&relative), "{}\n").unwrap();
+        let mut child = Instance::new("fork", "/tmp");
+        child.tool = "claude".into();
+        child.source_profile = "alias".into();
+        child.agent_session_id = Some("33333333-3333-4333-8333-333333333333".into());
+        child.resume_intent = ResumeIntent::Fork {
+            from: parent_sid.into(),
+        };
+        child.resume_binding = Some(crate::session::ConversationBinding {
+            session_id: parent_sid.into(),
+            execution: Some(parent_execution),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        crate::session::conversation_carry::carry_fork_parent(&mut child).unwrap();
+        assert_eq!(routed(&child).0, Some(work.clone()));
+        assert_eq!(
+            std::fs::read_to_string(work.join(&relative)).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join(&relative)).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            child.agent_session_id.as_deref(),
+            Some("33333333-3333-4333-8333-333333333333")
+        );
+        assert!(matches!(&child.resume_intent, ResumeIntent::Fork { from } if from == parent_sid));
     }
 
     #[test]
@@ -2489,8 +3532,9 @@ mod tests {
             custom_instruction: None,
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
         });
-        let config = inst.build_container_config().unwrap();
+        let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
             temp.path(),
             "claude-sandbox",
@@ -2550,53 +3594,86 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn an_unattestable_recorded_conversation_warns_at_launch() {
+    fn managed_resume_refuses_unattestable_execution_without_changing_identity() {
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _omp_env = crate::session::test_support::EnvGuard::unset(
+            &crate::session::capture::OMP_STORE_ENV_KEYS,
+        );
         let codex_home = root.path().join("codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", root.path().to_str().unwrap()),
-            ("CODEX_HOME", codex_home.to_str().unwrap()),
+            ("HOME", root.path().to_path_buf()),
+            ("CODEX_HOME", codex_home),
         ]);
-        // Nothing here can attest a Codex execution identity.
-        let _codex = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "codex",
-            "#!/bin/sh\nexit 1\n",
-        );
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let sid = "11111111-2222-4333-8444-555555555555";
-        let launch = |session_id: Option<&str>, intent: ResumeIntent| {
-            let mut inst = tool_instance("codex", project.to_str().unwrap());
-            inst.agent_session_id = session_id.map(str::to_owned);
-            inst.resume_intent = intent;
-            let capture = crate::session::test_support::LogCapture::start();
-            let _ = inst.prepare_launch_command(inst.conversation_state());
-            capture.contents()
-        };
-
-        let carried = launch(Some(sid), ResumeIntent::Default);
-        let warned = carried
-            .lines()
-            .find(|line| line.contains("WARN") && line.contains("no attestable execution context"))
-            .unwrap_or_else(|| panic!("no warning for the carried conversation:\n{carried}"));
-        assert!(warned.contains(sid), "the warning names the conversation");
-        assert!(!carried.contains("native execution unavailable"));
-
-        // A cleared launch still holds its stored id this early, so it must not warn.
-        for (session_id, label) in [(Some(sid), "cleared with a stored id"), (None, "fresh")] {
-            let quiet = launch(session_id, ResumeIntent::Cleared);
-            assert!(
-                !quiet.contains("no attestable execution context"),
-                "a {label} launch must stay quiet:\n{quiet}"
+        for tool in ["codex", "omp"] {
+            let _agent = crate::session::test_support::install_login_shell_path_command(
+                root.path(),
+                tool,
+                "#!/bin/sh\nexit 1\n",
             );
-            assert!(
-                quiet.lines().any(|line| line.contains("DEBUG")
-                    && line.contains("native execution unavailable; using native launch flags")),
-                "expected the debug line for a {label} launch:\n{quiet}"
-            );
+            for binding in [None, Some(ConversationBinding::unknown(sid))] {
+                let mut inst = tool_instance(tool, project.to_str().unwrap());
+                inst.set_agent_conversation(Some(sid.into()), binding, None);
+                inst.omp_capture_generation = Some("original-generation".into());
+                inst.resume_probe_failed_sid = Some(sid.into());
+                let before = inst.conversation_state();
+                let result = inst.prepare_launch_command(before.clone());
+                assert!(result.is_err(), "{tool} must not delegate an unattested ID");
+                assert_eq!(inst.conversation_state(), before);
+                assert_eq!(inst.resume_probe_failed_sid.as_deref(), Some(sid));
+                assert_eq!(
+                    inst.omp_capture_generation.as_deref(),
+                    Some("original-generation")
+                );
+            }
+            if tool == "omp" {
+                let mut inst = tool_instance(tool, project.to_str().unwrap());
+                let native = inst.resolve_native_execution(None).unwrap();
+                let store = &native.binding.stores[0];
+                assert!(store.starts_with(root.path().canonicalize().unwrap()));
+                let transcript = store.join(format!("original/time_{sid}.jsonl"));
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                let foreign = root.path().join("foreign");
+                std::fs::create_dir_all(&foreign).unwrap();
+                for cwd in [&project, &foreign] {
+                    std::fs::write(
+                        &transcript,
+                        format!(
+                            "{}\n",
+                            serde_json::json!({"type":"session","id":sid,"cwd":cwd})
+                        ),
+                    )
+                    .unwrap();
+                    let binding = inst
+                        .asserted_resume_binding(sid, Some(&transcript))
+                        .unwrap();
+                    inst.set_agent_conversation(Some(sid.into()), Some(binding), None);
+                    let before = inst.conversation_state();
+                    let prepared = inst.prepare_launch_command(before.clone());
+                    if cwd == &project {
+                        let prepared = prepared.unwrap();
+                        assert!(
+                            prepared.is_existing,
+                            "a bound transcript must resume, not start fresh"
+                        );
+                        assert_eq!(
+                            prepared.execution.unwrap().omp.unwrap().layout.sessions,
+                            transcript.parent().unwrap().canonicalize().unwrap()
+                        );
+                    } else {
+                        assert!(prepared.is_err(), "a foreign working directory must refuse");
+                    }
+                    assert_eq!(inst.conversation_state(), before);
+                }
+                std::fs::remove_file(&transcript).unwrap();
+                let before = inst.conversation_state();
+                assert!(inst.prepare_launch_command(before.clone()).is_err());
+                assert_eq!(inst.conversation_state(), before);
+            }
         }
     }
 
@@ -3014,6 +4091,138 @@ mod tests {
         );
     }
 
+    /// A literal `NAME=value` prefix must not outrank the attested store: the
+    /// frozen launch runs `env`, which would otherwise reassign the key the
+    /// snapshot already exports.
+    #[test]
+    #[serial_test::serial]
+    fn a_recorded_store_outranks_a_literal_prefix_assignment() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let stub = tempfile::tempdir().unwrap();
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            stub.path(),
+            "claude",
+            "#!/bin/sh\nexit 1\n",
+        );
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let project = home.join("project-prefix-conflict");
+        std::fs::create_dir_all(&project).unwrap();
+        let profile = crate::session::config::effective_profile("");
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+        let sid = "99999999-8888-7777-6666-555555555555";
+        for root in ["recorded", "prefix"] {
+            std::fs::create_dir_all(home.join(root)).unwrap();
+        }
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.agent_config_dir]\nclaude = \"~/recorded\"\n",
+        )
+        .unwrap();
+
+        let mut inst = Instance::new("claude-prefix-conflict", project.to_str().unwrap());
+        inst.tool = "claude".into();
+        // The stored command carries a different store than the recorded binding.
+        inst.command = format!(
+            "CLAUDE_CONFIG_DIR={} claude",
+            shell_words::quote(&home.join("prefix").to_string_lossy()),
+        );
+        inst.source_profile = profile.clone();
+        inst.agent_session_id = Some(sid.into());
+        inst.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id: sid.into(),
+            provenance: crate::session::ConversationProvenance::Asserted,
+            transcript_path: None,
+            execution: Some(
+                inst.resolve_native_execution(None)
+                    .expect("the recorded entry attests a store")
+                    .binding,
+            ),
+        });
+        inst.resume_intent = crate::session::ResumeIntent::Default;
+        let transcript = home
+            .join("recorded/projects")
+            .join(crate::session::capture::encode_claude_project_path(
+                &crate::session::capture::canonicalize_or_raw(project.to_str().unwrap())
+                    .to_string_lossy(),
+            ))
+            .join(format!("{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "conversation\n").unwrap();
+
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("a recorded store must still launch");
+        let command = prepared.command.expect("the launch has a command");
+        // The launch is a wrapped login shell, so the arguments live inside the
+        // here-document; asserting on `parsed.assignments` would never fail.
+        // This is the end-to-end wiring check: the conflicting prefix must not
+        // reach the final command at all.
+        let prefix_store = home.join("prefix");
+        assert!(
+            !command.contains(prefix_store.to_string_lossy().as_ref()),
+            "the conflicting prefix store must not reach the launch: {command}"
+        );
+        let execution = prepared.execution.expect("managed launch execution");
+        let routed = execution
+            .host_command()
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .map(|(_, value)| {
+                value
+                    .map(std::ffi::OsStr::to_string_lossy)
+                    .map(|v| v.into_owned())
+            });
+        assert_eq!(
+            routed,
+            Some(Some(
+                home.join("recorded")
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )),
+            "the effective launch environment must match the attested binding"
+        );
+
+        // The same conflict with no recorded conversation: the configured store
+        // is then the only authority the prefix must yield to.
+        let mut configured = Instance::new("claude-configured-conflict", project.to_str().unwrap());
+        configured.tool = "claude".into();
+        configured.command = inst.command.clone();
+        configured.source_profile = profile.clone();
+        let prepared = configured
+            .prepare_launch_command(configured.conversation_state())
+            .expect("a configured store must still launch");
+        let command = prepared.command.expect("the launch has a command");
+        assert!(
+            !command.contains(prefix_store.to_string_lossy().as_ref()),
+            "a configured store must outrank the prefix too: {command}"
+        );
+        let execution = prepared.execution.expect("configured launch execution");
+        let routed = execution
+            .host_command()
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .map(|(_, value)| {
+                value
+                    .map(std::ffi::OsStr::to_string_lossy)
+                    .map(|v| v.into_owned())
+            });
+        assert_eq!(
+            routed,
+            Some(Some(
+                home.join("recorded")
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )),
+            "the configured store must be the launched store"
+        );
+    }
+
     /// A typed title rides the first launch as the agent's own session name, quoted, and only
     /// once the setting is on: with it off the agent is not even probed for the flag.
     #[test]
@@ -3044,6 +4253,756 @@ mod tests {
             "want: {expected}\ngot:  {command}"
         );
         assert!(probed.exists(), "the setting on probes the agent");
+    }
+
+    /// A shared Codex daemon runs hooks under its spawner's env, so every session's status would
+    /// land on one pane's id. The flag must follow the Codex the session launches, not AoE's own.
+    #[test]
+    #[serial_test::serial]
+    fn codex_runs_its_own_app_server_only_where_the_selected_install_has_the_flag() {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp_home.path());
+        let _namespace = owned_codex_namespace(temp_home.path());
+        let project = temp_home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let stub = |help: &str| {
+            format!(
+                "#!/bin/sh\ncase \"$1\" in --help) printf '%s\\n' {};; esac\nexit 0\n",
+                shell_escape(help),
+            )
+        };
+        let install_at = |dir: &std::path::Path, help: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join("codex");
+            std::fs::write(&path, stub(help)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let with_flag = "      --no-daemon  Run without the shared background server";
+        let without_flag = "      --model <MODEL>";
+        let ambient = temp_home.path().join("ambient");
+        let profile = temp_home.path().join("profile");
+        let _path = crate::session::test_support::EnvGuard::set(&[(
+            "PATH",
+            format!("{}:/usr/bin:/bin", ambient.display()),
+        )]);
+        let mut codex = tool_instance("codex", project.to_str().unwrap());
+        let select_profile_path = |codex: &Instance| {
+            let mut config = crate::session::config::profile_config::ProfileConfig::default();
+            config.overrides.insert(
+                "environment".to_string(),
+                serde_json::json!([format!("PATH={}:/usr/bin:/bin", profile.display())]),
+            );
+            crate::session::config::profile_config::save_profile_config(
+                &codex.effective_profile(),
+                &config,
+            )
+            .unwrap();
+        };
+
+        install_at(&ambient, with_flag);
+        crate::agents::forget_agent_help_for_test();
+        if crate::process::HAS_CODEX_MANAGED_PREFERENCES {
+            let error = codex
+                .resolve_native_execution(None)
+                .err()
+                .expect("unattested managed preferences must refuse");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Codex managed preferences cannot be attested"),
+                "{error:#}"
+            );
+            return;
+        }
+        let command = attested_host_command(&mut codex);
+        assert_eq!(command.matches("--no-daemon").count(), 1, "{command}");
+
+        codex.extra_args = "--no-daemon".into();
+        let command = attested_host_command(&mut codex);
+        assert_eq!(command.matches("--no-daemon").count(), 1, "{command}");
+        codex.extra_args = String::new();
+
+        install_at(&profile, without_flag);
+        select_profile_path(&codex);
+        crate::agents::forget_agent_help_for_test();
+        let command = attested_host_command(&mut codex);
+        assert!(
+            !command.contains("--no-daemon"),
+            "the profile selects an older install: {command}"
+        );
+
+        install_at(&ambient, without_flag);
+        install_at(&profile, with_flag);
+        crate::agents::forget_agent_help_for_test();
+        let command = attested_host_command(&mut codex);
+        assert_eq!(
+            command.matches("--no-daemon").count(),
+            1,
+            "the profile selects a newer install: {command}"
+        );
+    }
+
+    /// Sandboxes share the host fallback only through their private store.
+    #[test]
+    #[serial_test::serial]
+    fn default_sandboxed_codex_resume_requires_a_verified_private_store() {
+        use super::super::test_helpers::{
+            admit_sandbox_fixture, install_container_transport, test_sandbox,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut inst = tool_instance("codex", project.to_str().unwrap());
+        inst.sandbox_info = Some(test_sandbox("codex-5477", Some("/workspace/project")));
+        admit_sandbox_fixture(&inst);
+        let config = inst.build_container_config_for_test().unwrap();
+        let _transport = install_container_transport(temp.path(), "codex-5477", &config.volumes);
+        std::fs::copy(
+            temp.path().join("native-bin/prime-agent"),
+            temp.path().join("native-bin/codex"),
+        )
+        .unwrap();
+        let store = inst.sandbox_capture_store_dir().unwrap();
+        std::fs::write(
+            store.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"t"}}"#,
+        )
+        .unwrap();
+        let day = store.join("sessions/2026/11/08");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = |sid: &str, cwd: &str| {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-08T12-00-00-{sid}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid}\",\"cwd\":\"{cwd}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let local = "01a1bbfe-4006-73e2-849e-139baf24402c";
+        let foreign = "01a1bbfe-4006-73e2-849e-139baf24402d";
+        let unknown = "01a1bbfe-4006-73e2-849e-139baf24402e";
+        rollout(local, "/workspace/project");
+        rollout(foreign, "/workspace/other");
+        let with_sid = |sid: &str| {
+            let mut inst = inst.clone();
+            inst.agent_session_id = Some(sid.into());
+            inst
+        };
+
+        let mut admitted = with_sid(local);
+        assert!(admitted.resolve_launch_execution().unwrap().is_none());
+        admitted.preflight_resume_launch().unwrap();
+        let prepared = admitted
+            .prepare_launch_command(admitted.conversation_state())
+            .unwrap();
+        assert!(prepared.is_existing);
+        let command = prepared.command.unwrap();
+        assert!(command.contains(&format!("resume {local}")), "{command}");
+
+        let binding = |session_id: &str, agent: &str, stores: Vec<PathBuf>| {
+            let mut binding = ConversationBinding::unknown(session_id);
+            binding.execution = Some(crate::session::ExecutionBinding {
+                agent: agent.into(),
+                stores,
+                configuration: Vec::new(),
+                exported_default_store: None,
+                cwd: "/workspace/project".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+            });
+            binding
+        };
+        let private = store.canonicalize().unwrap();
+        let mut bound = with_sid(local);
+        bound.agent_session_binding = Some(binding(local, "codex", vec![private.clone()]));
+        assert!(bound.resolve_launch_execution().unwrap().is_none());
+
+        let refused = |inst: Instance| {
+            let error = inst.resolve_launch_execution().err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::CodexConversationUnverified,
+                "{error:#}"
+            );
+        };
+        refused(with_sid(foreign));
+        refused(with_sid(unknown));
+        let mut elsewhere = with_sid(local);
+        elsewhere.agent_session_binding =
+            Some(binding(local, "codex", vec![temp.path().join("shared")]));
+        refused(elsewhere);
+        let mut other_agent = with_sid(local);
+        other_agent.agent_session_binding = Some(binding(local, "claude", vec![private]));
+        refused(other_agent);
+        let mut legacy = with_sid(local);
+        legacy.sandbox_store_generation = 1;
+        assert!(legacy.sandbox_capture_store_dir().is_none());
+        refused(legacy);
+        // A resolved home outside the private store refuses, though the rollout is there.
+        let routed_home = project.join(".codex");
+        std::fs::create_dir_all(&routed_home).unwrap();
+        std::fs::copy(store.join("auth.json"), routed_home.join("auth.json")).unwrap();
+        let mut routed = with_sid(local);
+        routed.sandbox_info.as_mut().unwrap().extra_env =
+            Some(vec!["CODEX_HOME=/workspace/project/.codex".into()]);
+        refused(routed);
+        // An explicit target stays on the attested path.
+        let mut explicit = inst.clone();
+        explicit.resume_intent = ResumeIntent::Use(local.into());
+        assert!(explicit.resolve_launch_execution().is_err());
+
+        let limited = crate::session::capture::with_codex_admission_scan_limit(2, || {
+            with_sid(local).resolve_launch_execution().err().unwrap()
+        });
+        let chain = format!("{limited:#}");
+        assert_eq!(
+            limited.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::CodexConversationUnverified,
+            "{chain}"
+        );
+        assert!(chain.contains("more than 2 entries"), "{chain}");
+        assert!(!chain.contains("ChatGPT"), "{chain}");
+
+        // A declared store is still a private child; a wrapper may not resume at all.
+        let declared_dir = temp.path().join("declared");
+        let profile = "codex-5477-declared";
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!(
+                "[session.agent_execution_as]\nmy-codex-wrapper = \"codex\"\n\
+                 [session.agent_config_dir]\ncodex = {dir:?}\nmy-codex-wrapper = {dir:?}\n",
+                dir = declared_dir.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut declared = with_sid(local);
+        declared.source_profile = profile.into();
+        admit_sandbox_fixture(&declared);
+        let config = declared.build_container_config_for_test().unwrap();
+        let _declared_transport =
+            install_container_transport(temp.path(), "codex-5477", &config.volumes);
+        let declared_store = declared.sandbox_capture_store_dir().unwrap();
+        assert!(declared_store.starts_with(&declared_dir));
+        let declared_day = declared_store.join("sessions/2026/11/08");
+        std::fs::create_dir_all(&declared_day).unwrap();
+        std::fs::copy(store.join("auth.json"), declared_store.join("auth.json")).unwrap();
+        let name = format!("rollout-2026-11-08T12-00-00-{local}.jsonl");
+        std::fs::copy(day.join(&name), declared_day.join(&name)).unwrap();
+        assert!(declared.resolve_launch_execution().unwrap().is_none());
+
+        std::fs::copy(
+            temp.path().join("native-bin/prime-agent"),
+            temp.path().join("native-bin/my-codex-wrapper"),
+        )
+        .unwrap();
+        let mut wrapped = declared.clone();
+        wrapped.tool = "my-codex-wrapper".into();
+        wrapped.command = "my-codex-wrapper".into();
+        refused(wrapped.clone());
+        let conversation = wrapped.conversation_state();
+        assert!(wrapped.prepare_launch_command(conversation).is_err());
+        assert_eq!(wrapped.agent_session_id.as_deref(), Some(local));
+    }
+
+    /// A ChatGPT login and a macOS host both hit the unreadable-policy refusal.
+    #[test]
+    #[serial_test::serial]
+    fn default_codex_resume_without_attested_policy_requires_a_verified_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let store = temp.path().join(".codex");
+        let day = store.join("sessions/2026/11/06");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            store.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"t"}}"#,
+        )
+        .unwrap();
+        let _env = EnvGuard::set(&[("CODEX_HOME", &store), ("CODEX_SQLITE_HOME", &store)]);
+        // The login shell's startup files compete for the executable and the store.
+        let ran = temp.path().join("ran");
+        let install = |dir: &str, help: &str| {
+            let dir = temp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("codex");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in --help) printf '%s\\n' {};; *) printf '%s\\n' \"$0\" \"$PWD\" \"$CODEX_HOME\" \"$CODEX_SQLITE_HOME\" \"${{CODEX_EXEC_SERVER_URL-unset}}\" \"$*\" > {};; esac\nexit 0\n",
+                    shell_escape(help),
+                    shell_escape(ran.to_str().unwrap()),
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        };
+        let probed = install("probed", "      --no-daemon  Run without the daemon");
+        let login = install("login", "      --model <MODEL>");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::write(
+            temp.path().join(".profile"),
+            format!(
+                "export PATH={}:$PATH CODEX_HOME={elsewhere} CODEX_SQLITE_HOME={elsewhere} CODEX_EXEC_SERVER_URL=ws://elsewhere\n",
+                shell_escape(login.to_str().unwrap()),
+                elsewhere = shell_escape(elsewhere.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", probed.display());
+        let _path = EnvGuard::set(&[("PATH", path.as_str()), ("SHELL", "/bin/sh")]);
+        crate::agents::forget_agent_help_for_test();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let local = "11111111-2222-4333-8444-555555555551";
+        std::fs::write(
+            day.join(format!("rollout-2026-11-06T12-00-00-{local}.jsonl")),
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{local}\",\"cwd\":{:?}}}}}\n",
+                project.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let instance = |sid: &str| {
+            let mut inst = tool_instance("codex", project.to_str().unwrap());
+            inst.agent_session_id = Some(sid.into());
+            inst
+        };
+
+        let mut admitted = instance(local);
+        assert!(admitted.resolve_launch_execution().unwrap().is_none());
+        admitted.preflight_resume_launch().unwrap();
+        let prepared = admitted
+            .prepare_launch_command(admitted.conversation_state())
+            .unwrap();
+        assert!(prepared.is_existing);
+        let command = prepared.command.unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("HOME", temp.path())
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command}");
+        let ran = std::fs::read_to_string(&ran).unwrap();
+        let [program, cwd, home, sqlite, exec_server, args] =
+            <[&str; 6]>::try_from(ran.lines().collect::<Vec<_>>()).unwrap();
+        let canonical_store = store.canonicalize().unwrap();
+        assert_eq!(Path::new(program), probed.join("codex"), "{command}");
+        assert_eq!(
+            Path::new(cwd).canonicalize().unwrap(),
+            project.canonicalize().unwrap()
+        );
+        assert_eq!(
+            [Path::new(home), Path::new(sqlite)],
+            [canonical_store.as_path(); 2]
+        );
+        assert_eq!(exec_server, "unset");
+        let words = shell_words::split(args).unwrap();
+        assert!(
+            words.windows(2).any(|pair| pair == ["resume", local]),
+            "{words:?}"
+        );
+        assert_eq!(
+            words.iter().filter(|word| *word == "--no-daemon").count(),
+            1,
+            "{words:?}"
+        );
+
+        let other_store = temp.path().join("other-store");
+        std::fs::create_dir_all(&other_store).unwrap();
+        // The bound execution decides before the rollout does.
+        let bound = |agent: &str, store: &Path, filesystem: &str| {
+            let mut bound = ConversationBinding::unknown(local);
+            bound.provenance = ConversationProvenance::Observed;
+            bound.execution = Some(ExecutionBinding {
+                agent: agent.into(),
+                stores: vec![store.to_path_buf()],
+                configuration: Vec::new(),
+                cwd: project.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: filesystem.into(),
+                exported_default_store: None,
+            });
+            let mut inst = instance(local);
+            inst.agent_session_binding = Some(bound);
+            inst
+        };
+        let mut other_conversation = bound("codex", &canonical_store, "host");
+        if let Some(binding) = other_conversation.agent_session_binding.as_mut() {
+            binding.session_id = "11111111-2222-4333-8444-555555555552".into();
+        }
+        for inst in [
+            bound("codex", &other_store, "host"),
+            bound("codex", &canonical_store, "container"),
+            bound("claude", &canonical_store, "host"),
+            other_conversation,
+        ] {
+            let error = inst.resolve_launch_execution().err().unwrap();
+            let chain = format!("{error:#}");
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::CodexConversationUnverified,
+                "{chain}"
+            );
+            assert!(chain.contains("/resume"), "{chain}");
+            assert!(!chain.contains("rebind"), "{chain}");
+        }
+        let advice = ManagedResumeCause::CodexConversationUnverified.message();
+        assert!(advice.contains("set-session-id <session> \"\""), "{advice}");
+        assert!(
+            advice.contains("aoe session show <session> --json"),
+            "{advice}"
+        );
+        assert!(
+            !advice.contains("set-session-id <session> <native-id>"),
+            "{advice}"
+        );
+
+        // An explicit target stays on the attested path.
+        let mut explicit = tool_instance("codex", project.to_str().unwrap());
+        explicit.resume_intent = ResumeIntent::Use(local.into());
+        assert!(explicit.resolve_launch_execution().is_err());
+
+        let refused_cause = |inst: Instance| {
+            inst.resolve_launch_execution()
+                .err()
+                .unwrap()
+                .downcast_ref::<ManagedResumeRefused>()
+                .unwrap()
+                .0
+        };
+        // Credential surfaces leave the local rollout decisive on every platform;
+        // routing AoE cannot read does not.
+        let config = store.join("config.toml");
+        let auth = store.join("auth.json");
+        let chatgpt = std::fs::read(&auth).unwrap();
+        std::fs::write(&config, "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+        assert!(instance(local)
+            .resolve_launch_execution()
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(&config).unwrap();
+        std::fs::remove_file(&auth).unwrap();
+        assert!(instance(local)
+            .resolve_launch_execution()
+            .unwrap()
+            .is_none());
+        std::fs::write(&auth, chatgpt).unwrap();
+        let project_config = project.join(".codex/config.toml");
+        std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        let keyring = "cli_auth_credentials_store = \"keyring\"\n";
+        let remote = "[experimental_thread_store]\ntype = \"remote\"\n";
+        for (user, in_project) in [
+            ("profile = \"work\"\n".to_string(), ""),
+            (remote.to_string(), ""),
+            (format!("{keyring}{remote}"), ""),
+            (keyring.to_string(), "profile = \"work\"\n"),
+            (keyring.to_string(), remote),
+        ] {
+            std::fs::write(&config, &user).unwrap();
+            std::fs::write(&project_config, in_project).unwrap();
+            assert_eq!(
+                refused_cause(instance(local)),
+                ManagedResumeCause::CodexConversationUnverified,
+                "{user}{in_project}"
+            );
+            let error = instance(local)
+                .resolve_native_execution(None)
+                .err()
+                .unwrap();
+            assert!(
+                !format!("{error:#}").contains("keyring"),
+                "routing must be what refuses: {error:#}"
+            );
+        }
+        std::fs::remove_file(&config).unwrap();
+        std::fs::remove_file(&project_config).unwrap();
+
+        // A wrapper's lookup is its own, whatever the rollout says.
+        let mut wrapper = instance(local);
+        wrapper.command = "my-codex-wrapper".into();
+        assert_ne!(
+            refused_cause(wrapper),
+            ManagedResumeCause::CodexConversationUnverified
+        );
+
+        if crate::process::HAS_CODEX_MANAGED_PREFERENCES {
+            let preferences = &super::super::execution::CODEX_MANAGED_PREFERENCES_PRESENT;
+            preferences.with(|present| present.set(true));
+            let cause = refused_cause(instance(local));
+            preferences.with(|present| present.set(false));
+            assert_eq!(cause, ManagedResumeCause::CodexConversationUnverified);
+        }
+
+        // An unpinned launch would not read a declared store.
+        let path = crate::session::config::profile_config::get_profile_config_path(
+            &admitted.effective_profile(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!("[session.agent_config_dir]\ncodex = {store:?}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            refused_cause(instance(local)),
+            ManagedResumeCause::CodexConversationUnverified
+        );
+    }
+
+    /// After `--` the flag would be a second positional, not the option.
+    #[test]
+    #[serial_test::serial]
+    fn codex_no_daemon_flag_lands_before_an_argument_terminator() {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp_home.path());
+        let _namespace = owned_codex_namespace(temp_home.path());
+        let project = temp_home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::agents::forget_agent_help_for_test();
+        let _codex = crate::session::test_support::install_login_shell_path_command(
+            temp_home.path(),
+            "codex",
+            "#!/bin/sh\ncase \"$1\" in --help) echo '      --no-daemon  Run without the daemon';; esac\nexit 0\n",
+        );
+        let codex = tool_instance("codex", project.to_str().unwrap());
+        let path = temp_home.path().join("bin/codex");
+        let program = shell_escape(path.to_str().unwrap());
+        let mut command = format!("AOE_PREFIX_TEST='a b' {program} -- 'fix the build'");
+        insert_no_daemon_flag(
+            &mut command,
+            crate::agents::get_agent("codex").unwrap(),
+            &path,
+            &std::process::Command::new(&path),
+        );
+        let parsed = parse_launch_command(&command).unwrap();
+        assert_eq!(
+            parsed.assignments,
+            [("AOE_PREFIX_TEST".into(), "a b".into())]
+        );
+        assert_eq!(&parsed.words[1..], ["--no-daemon", "--", "fix the build"]);
+        if crate::process::HAS_CODEX_MANAGED_PREFERENCES {
+            let error = codex
+                .resolve_native_execution(None)
+                .err()
+                .expect("unattested managed preferences must refuse");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Codex managed preferences cannot be attested"),
+                "{error:#}"
+            );
+            return;
+        }
+        let execution = codex.resolve_native_execution(None).unwrap();
+        // Test insertion policy, not admission of managed user arguments after `--`.
+        let program = shell_escape(execution.program.to_str().unwrap());
+        let mut command = format!("{program} -- 'fix the build'");
+        apply_no_daemon_flag(
+            &mut command,
+            execution.agent.builtin(),
+            &codex,
+            Some(&execution),
+            None,
+        );
+        let words = shell_words::split(&command).unwrap();
+        let terminator = words.iter().position(|w| w == "--").unwrap();
+        let flag = words.iter().position(|w| w == "--no-daemon").unwrap();
+        assert!(flag < terminator, "{words:?}");
+        assert_eq!(&words[terminator..], ["--", "fix the build"], "{words:?}");
+
+        let mut command = format!("{program} -- --no-daemon");
+        apply_no_daemon_flag(
+            &mut command,
+            execution.agent.builtin(),
+            &codex,
+            Some(&execution),
+            None,
+        );
+        let words = shell_words::split(&command).unwrap();
+        let terminator = words.iter().position(|w| w == "--").unwrap();
+        assert_eq!(
+            words.iter().filter(|w| *w == "--no-daemon").count(),
+            2,
+            "a positional --no-daemon is not the option: {words:?}"
+        );
+        assert!(
+            words[..terminator].iter().any(|w| w == "--no-daemon"),
+            "{words:?}"
+        );
+    }
+
+    /// `--no-daemon` belongs to the TUI, `resume` and `fork`; other subcommands reject it.
+    #[test]
+    #[serial_test::serial]
+    fn codex_no_daemon_flag_is_withheld_from_subcommands_that_reject_it() {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp_home.path());
+        let project = temp_home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::agents::forget_agent_help_for_test();
+        let _codex = crate::session::test_support::install_login_shell_path_command(
+            temp_home.path(),
+            "codex",
+            "#!/bin/sh\ncase \"$1\" in --help) echo '      --no-daemon  Run without the daemon';; esac\nexit 0\n",
+        );
+        let agent = crate::agents::get_agent("codex").unwrap();
+        let mut command = std::process::Command::new(which::which("codex").unwrap());
+        command
+            .current_dir(&project)
+            .env_clear()
+            .envs(std::env::vars_os());
+
+        for (extra_args, injected) in [
+            ("", true),
+            ("-m o3", true),
+            ("resume --last", true),
+            ("fork --last", true),
+            ("resume 019a1b2c-0000-7000-8000-000000000000 review", true),
+            ("resume review", true),
+            ("fork --last exec", true),
+            ("resume --last --remote ws://localhost:9000", false),
+            ("-- 'review'", true),
+            ("-C agents", true),
+            ("--cd review", true),
+            ("-m o3 -C agents resume --last", true),
+            ("-i a.png b.png resume --last", true),
+            ("-i a.png review", true),
+            ("hello", true),
+            ("hello exec 'fix the build'", false),
+            ("hello review", false),
+            ("-i first.png second.png -m o3 exec 'fix the build'", false),
+            ("-C agents exec 'fix the build'", false),
+            ("--remote ws://localhost:9000", false),
+            ("--remote=ws://localhost:9000", false),
+            ("cloud-tasks list", false),
+            ("execpolicy check x", false),
+            ("tcp-tunnel", false),
+            ("exec 'fix the build'", false),
+            ("-m o3 exec 'fix the build'", false),
+            ("agents", false),
+            ("review", false),
+            ("mcp list", false),
+        ] {
+            let words = shell_words::split(extra_args).unwrap();
+            let options_end = words
+                .iter()
+                .position(|word| word == "--")
+                .unwrap_or(words.len());
+            assert_eq!(
+                agent
+                    .supported_no_daemon_flag(&command, &words[..options_end])
+                    .is_some(),
+                injected,
+                "extra_args {extra_args:?}"
+            );
+        }
+    }
+
+    /// The pane runs the launch through a login shell, so the executable probed for the flag must
+    /// be the one that runs even when the shell's startup files put another install first.
+    #[test]
+    #[serial_test::serial]
+    fn codex_no_daemon_runs_the_probed_install_despite_a_login_shell_path() {
+        let temp_home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp_home.path());
+        let _namespace = owned_codex_namespace(temp_home.path());
+        let project = temp_home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let ran = temp_home.path().join("ran");
+        let install = |dir: &str, help: &str| {
+            let dir = temp_home.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("codex");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in --help) printf '%s\\n' {};; *) echo \"{}: $*\" > {};; esac\nexit 0\n",
+                    shell_escape(help),
+                    dir.display(),
+                    shell_escape(ran.to_str().unwrap()),
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        };
+        let probed = install("probed", "      --no-daemon  Run without the daemon");
+        let login = install("login", "      --model <MODEL>");
+        std::fs::write(
+            temp_home.path().join(".profile"),
+            format!(
+                "export PATH={}:$PATH\n",
+                shell_escape(login.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", format!("{}:/usr/bin:/bin", probed.display())),
+            ("SHELL", "/bin/sh".to_string()),
+        ]);
+        crate::agents::forget_agent_help_for_test();
+        let mut codex = tool_instance("codex", project.to_str().unwrap());
+        if crate::process::HAS_CODEX_MANAGED_PREFERENCES {
+            let error = codex
+                .resolve_native_execution(None)
+                .err()
+                .expect("unattested managed preferences must refuse");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Codex managed preferences cannot be attested"),
+                "{error:#}"
+            );
+            return;
+        }
+        let command = attested_host_command(&mut codex);
+
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("HOME", temp_home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", probed.display()))
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command}");
+        let ran = std::fs::read_to_string(&ran).unwrap();
+        let (install, args) = ran.trim().split_once(": ").unwrap();
+        assert_eq!(install, probed.to_str().unwrap(), "{command}");
+        let words = shell_words::split(args).unwrap();
+        assert_eq!(
+            words.iter().filter(|word| *word == "--no-daemon").count(),
+            1,
+            "{command}"
+        );
+        let sqlite = format!(
+            "sqlite_home={}",
+            temp_home
+                .path()
+                .join(".codex")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        assert!(
+            words.iter().any(|word| word == &sqlite),
+            "native namespace must reach the selected program: {ran}"
+        );
     }
 
     /// Each case starts from a launch that is named, then changes one thing that must keep the
@@ -3160,8 +5119,9 @@ mod tests {
             custom_instruction: None,
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
         });
-        let config = inst.build_container_config().unwrap();
+        let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
             temp.path(),
             "claude-sandbox",

@@ -35,6 +35,285 @@ fn minimal_manifest_parses_and_round_trips() {
 }
 
 #[test]
+fn agent_declarations_require_api_21() {
+    let declarations = [
+        "[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        "[agent_integrations.detection]\nmode = \"native_only\"\n",
+        "[agent_integrations.reply_fallback]\nallow = []\ndeny = []\n",
+    ];
+    for declaration in declarations {
+        let body = format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{declaration}"
+        );
+        let errors = invalid(20, &body);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("api_version >= 21")),
+            "{errors:?}"
+        );
+    }
+    parse(
+        21,
+        "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+    );
+    parse(
+        20,
+        "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n",
+    );
+}
+
+#[test]
+fn agent_contract_rejects_unsafe_or_unsupported_declarations() {
+    let valid = r#"
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "example"
+command = "example"
+provider_versions = ["^1"]
+[agent_integrations.launch]
+oneshot_flag = "-p"
+instruction_flag = "--instruction {}"
+[agent_integrations.launch.container_env]
+EXAMPLE_HOME = "/state"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+[agent_integrations.detection]
+mode = "native_only"
+[agent_integrations.reply_fallback]
+allow = [{ kind = "named", value = "Enter" }]
+deny = [{ kind = "literal", value = "n" }]
+"#;
+    let check = |body: &str| {
+        let parsed: PluginManifest = toml::from_str(&manifest(21, body)).unwrap();
+        match parsed.validate() {
+            Err(ManifestError::Invalid(errors)) => errors,
+            result => panic!("expected invalid declaration: {result:?}"),
+        }
+    };
+    parse(21, valid);
+    for body in [
+        valid.replace("host = \"pane_scoped\"", "host = \"unsupported\""),
+        valid.replace("sandbox = \"pane_scoped\"", "sandbox = \"unsupported\""),
+    ] {
+        parse(21, &body);
+    }
+    for (body, expected) in [
+        (
+            valid.replace("--instruction {}", "--instruction '{}'"),
+            "instruction_flag",
+        ),
+        (
+            valid.replace("--instruction {}", "--instruction {}suffix"),
+            "instruction_flag",
+        ),
+        (
+            valid.replace("oneshot_flag = \"-p\"", "oneshot_flag = \"-p\u{202e}\""),
+            "oneshot_flag",
+        ),
+        (
+            valid.replace("--instruction {}", "--instruction\u{200b} {}"),
+            "instruction_flag",
+        ),
+        (
+            valid.replace("flag = \"--resume\"", "flag = \"--resume\u{200b}\""),
+            "launch.resume",
+        ),
+        (
+            valid.replace("value = \"n\"", "value = \"n\u{202e}\""),
+            "invalid key",
+        ),
+        (valid.replace("EXAMPLE_HOME", "HOME"), "container_env"),
+        (
+            valid.replace(
+                "[agent_integrations.launch.capture]\nbackend = \"omp\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n",
+                "",
+            ),
+            "resume requires OMP capture",
+        ),
+        (
+            valid.replace(
+                "host = \"pane_scoped\"\nsandbox = \"pane_scoped\"",
+                "host = \"unsupported\"\nsandbox = \"unsupported\"",
+            ),
+            "resume requires OMP capture",
+        ),
+        (
+            valid.replace("backend = \"omp\"", "backend = \"codex\""),
+            "capture combination",
+        ),
+        (
+            valid.replace(
+                "sandbox = \"pane_scoped\"",
+                "sandbox = \"managed_exclusive_store\"",
+            ),
+            "capture combination",
+        ),
+        (
+            valid.replace("value = \"Enter\"", "value = \"F01\""),
+            "invalid key",
+        ),
+    ] {
+        let errors = check(&body);
+        assert!(
+            errors.iter().any(|error| error.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_integrations_require_api_capability_and_unique_valid_tools() {
+    let base = r#"
+id = "acme.session-agent"
+name = "Session Agent"
+version = "0.1.0"
+api_version = {api_version}
+capabilities = {capabilities}
+[[agent_integrations]]
+tool = "session-agent"
+provider_versions = ["=1.2.3"]
+command = "session-agent --"
+replies = true
+"#;
+    let valid = base
+        .replace("{api_version}", "19")
+        .replace("{capabilities}", r#"["session.integration"]"#);
+    let parsed = PluginManifest::from_toml_str(&valid).expect("valid integration parses");
+    assert_eq!(
+        parsed.agent_integrations[0].command.as_deref(),
+        Some("session-agent --")
+    );
+    assert_eq!(parsed.agent_integrations[0].tool, "session-agent");
+    let launch_only = base
+        .replace("{api_version}", "19")
+        .replace("{capabilities}", "[]")
+        .replace("provider_versions = [\"=1.2.3\"]\n", "")
+        .replace("replies = true\n", "replies = false\n");
+    let parsed_launch_only =
+        PluginManifest::from_toml_str(&launch_only).expect("launch-only agent parses");
+    assert!(parsed_launch_only.agent_integrations[0]
+        .provider_versions
+        .is_empty());
+    for version in ["1.2.2", "1.2.4", "1.2.3-rc.1", "2.0.0", "unknown"] {
+        assert!(parsed.agent_integrations[0]
+            .provider_compat(version)
+            .is_err());
+    }
+    assert!(parsed.agent_integrations[0]
+        .provider_compat("1.2.3")
+        .is_ok());
+    for ranges in ["[]", r#"["not semver"]"#, r#"[""]"#] {
+        let invalid = valid.replace(r#"["=1.2.3"]"#, ranges);
+        assert!(matches!(
+            PluginManifest::from_toml_str(&invalid),
+            Err(ManifestError::Invalid(_))
+        ));
+    }
+
+    let cases = [
+        (
+            base.replace("{api_version}", "18")
+                .replace("{capabilities}", r#"["session.integration"]"#),
+            "require api_version >= 19",
+        ),
+        (
+            base.replace("{api_version}", "19")
+                .replace("{capabilities}", "[]"),
+            "require the session.integration capability",
+        ),
+        (
+            base.replace("{api_version}", "19")
+                .replace("{capabilities}", r#"["session.integration"]"#)
+                .replace("tool = \"session-agent\"", "tool = \"Session-Agent\""),
+            "lowercase agent id",
+        ),
+        (
+            format!("{valid}\n[[agent_integrations]]\ntool = \"session-agent\"\nprovider_versions = [\"=1.2.3\"]\n"),
+            "must not repeat tool",
+        ),
+        (
+            base.replace("{api_version}", "19")
+                .replace("{capabilities}", r#"["session.integration"]"#)
+                .replace("tool = \"session-agent\"", "tool = \"\""),
+            "must be a nonempty lowercase agent id",
+        ),
+        (
+            launch_only.replace("replies = false", "replies = true"),
+            "require the session.integration capability",
+        ),
+        (
+            base.replace("{api_version}", "18")
+                .replace("{capabilities}", r#"["session.integration"]"#)
+                .replace(
+                    "\n[[agent_integrations]]\ntool = \"session-agent\"\nprovider_versions = [\"=1.2.3\"]\ncommand = \"session-agent --\"\nreplies = true\n",
+                    "\n",
+                ),
+            "session.integration capability requires api_version >= 19",
+        ),
+    ];
+    for (toml, expected_error) in cases {
+        let error = PluginManifest::from_toml_str(&toml).unwrap_err();
+        assert!(
+            matches!(&error, ManifestError::Invalid(errors) if errors.iter().any(|item| item.contains(expected_error))),
+            "expected {expected_error:?}, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_launch_commands_use_a_literal_prefix_grammar() {
+    let manifest = |command: &str| {
+        format!(
+            "id = \"acme.agent\"\nname = \"Agent\"\nversion = \"0.1.0\"\napi_version = 19\n\
+             [[agent_integrations]]\ntool = \"session-agent\"\ncommand = {command:?}\n"
+        )
+    };
+    // Only the prefix is constrained; agent arguments stay free-form.
+    for command in [
+        "session-agent",
+        "PATH=/opt/agents/bin session-agent --flag",
+        "TOKEN=local OTHER=2 session-agent --filter='a b' \"$(not run)\"",
+    ] {
+        PluginManifest::from_toml_str(&manifest(command))
+            .unwrap_or_else(|error| panic!("{command:?} should be accepted: {error}"));
+    }
+    // Shell syntax in the prefix disagrees with discovery, so it fails install.
+    for command in [
+        "PATH=$HOME/bin session-agent",
+        "PATH=\"$HOME/bin\" session-agent",
+        "PATH=${HOME}/bin session-agent",
+        "PATH=${HOME/bin session-agent",
+        "PATH=~/bin session-agent",
+        "~/bin/session-agent",
+        "PATH=/opt/agents\\\n/bin session-agent",
+        "\"session-agent",
+        "\"\" session-agent",
+        "PATH=$(printf /tmp) session-agent",
+        "PATH=`echo /tmp` session-agent",
+        "9INVALID=1 session-agent",
+        "-i session-agent",
+        // A newline ends the shell command before `env` gets an executable.
+        "TOKEN=local\nsession-agent",
+        // Separators and globs rewrite the words `env` receives.
+        "TOKEN=local; session-agent",
+        "TOKEN=local|session-agent",
+        "PATH=/opt/*/bin session-agent",
+    ] {
+        let error = PluginManifest::from_toml_str(&manifest(command)).unwrap_err();
+        assert!(
+            matches!(&error, ManifestError::Invalid(errors) if errors.iter().any(|item| item.contains("literal executable"))),
+            "{command:?} should be rejected, got {error:?}"
+        );
+    }
+}
+
+#[test]
 fn contribution_sections_parse() {
     let m = parse(
         4,
@@ -110,19 +389,55 @@ id = "nolabel"
     assert_eq!(m.status[1].label, "");
 
     assert!(m.host_compat("0.11.0").is_ok());
+    assert!(m.host_compat("0.11.1-nightly.20261108").is_ok());
+    assert!(m.host_compat("0.13.0-nightly.20261108").is_err());
+    assert!(m.host_compat("0.10.0-rc.1").is_err());
+    assert!(m.host_compat("0.11.0-rc.1").is_err());
+    assert!(m.host_compat("0.12.0-nightly.20261108").is_err());
+    assert!(m.host_compat("0.12.1-nightly.20261108").is_err());
     let err = m.host_compat("0.13.0").unwrap_err();
     assert!(
         err.contains("plugin requires aoe") && err.contains("0.13.0"),
         "{err}"
     );
     assert!(parse(4, "").host_compat("99.0.0").is_ok());
+    // A nightly is the stable it builds on, not the unreleased next patch.
+    let next = parse(4, "aoe_version = \">=0.11.1\"\n");
+    assert!(next.host_compat("0.11.1-nightly.20261108").is_err());
+    assert!(next.host_compat("0.11.2-nightly.20261108").is_ok());
+}
+
+#[test]
+fn runtime_requires_worker_capability() {
+    let runtimes = [
+        "[runtime]\nkind = \"command\"\ncommand = [\"./worker\"]\n",
+        "[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"worker\"]\n",
+        "[runtime]\nkind = \"release-binary\"\nasset = \"worker-${target}.tar.gz\"\n",
+    ];
+    for version in [2, aoe_plugin_api::API_VERSION] {
+        for runtime in runtimes {
+            for capabilities in ["", "capabilities = []\n", "capabilities = [\"net\"]\n"] {
+                let errors = invalid(version, &format!("{capabilities}{runtime}"));
+                assert!(
+                    errors.iter().any(|error| error.contains("runtime.worker")),
+                    "version {version}, {capabilities}{runtime}: {errors:?}"
+                );
+            }
+            parse(
+                version,
+                &format!("capabilities = [\"runtime.worker\"]\n{runtime}"),
+            );
+        }
+    }
+    parse(2, "capabilities = [\"runtime.worker\"]\n");
 }
 
 #[test]
 fn runtime_specs_parse() {
     let m = parse(
         2,
-        r#"[runtime]
+        r#"capabilities = ["runtime.worker"]
+[runtime]
 kind = "command"
 command = [".venv/bin/worker"]
 
@@ -150,7 +465,7 @@ platforms = ["linux", "macos"]
 
     let m = parse(
         2,
-        "[runtime]\nkind = \"release-binary\"\nasset = \"thing-${target}.tar.gz\"\nbin = \"thing\"\n",
+        "capabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"release-binary\"\nasset = \"thing-${target}.tar.gz\"\nbin = \"thing\"\n",
     );
     let Some(RuntimeSpec::ReleaseBinary { asset, bin }) = m.runtime else {
         panic!("expected release-binary runtime");
@@ -160,7 +475,7 @@ platforms = ["linux", "macos"]
 
     parse(
         2,
-        "[runtime]\nkind = \"command\"\ncommand = [\"uv\", \"run\", \"worker\"]\nsystem = true\n",
+        "capabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\ncommand = [\"uv\", \"run\", \"worker\"]\nsystem = true\n",
     );
     let m = parse(
         5,

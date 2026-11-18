@@ -1,6 +1,8 @@
 //! Disk-backed event log for structured view sessions.
 
+mod account_limits;
 mod attachments;
+pub(crate) mod identity;
 mod rate_limit;
 mod replay;
 mod search;
@@ -11,20 +13,21 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use tracing::{debug, trace, warn};
 
 use super::state::Event;
 use crate::events;
 
+pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use rate_limit::RateLimitPark;
 pub use replay::ReplayPage;
 pub use search::ContentHit;
 pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
-/// Lifecycle and metadata events that neither count as session activity nor
-/// fall to the retention prune.
+/// Lifecycle and metadata events that do not count as session activity. All
+/// of them are also retention-pinned.
 const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -34,13 +37,111 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AuthStatusUpdated",
 ];
 
+/// Selects the shell starts among task starts (`recent` is the start row).
+const SHELL_START: &str =
+    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NULL";
+const WORKFLOW_START: &str =
+    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NOT NULL";
+
+/// Background work as its (start, end, id field, kept groups) events. Teardown
+/// and cold folds find open work by pairing them, so the retention prune pins
+/// both halves, and [`prune_completed_background_work`] drops a pair once it
+/// ends, except the newest ended starts of each kept group, so the shell panel
+/// survives a reload and workflows cannot displace shells.
+const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "BackgroundTaskStarted",
+        "BackgroundTaskFinished",
+        "task_id",
+        &[SHELL_START, WORKFLOW_START],
+    ),
+    (
+        "BackgroundAgentLaunched",
+        "BackgroundAgentCompleted",
+        "agent_id",
+        &[],
+    ),
+];
+
+/// How often (in seqs) a session's completed background work is swept, which
+/// amortizes the delete scans.
+const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
+
+/// Rows the retention prune keeps: the non-substantive events above, plus the
+/// background work events of [`BACKGROUND_WORK_EVENTS`].
+const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
+    "AvailableCommandsUpdated",
+    "ModesAvailable",
+    "CurrentModeChanged",
+    "AcpSessionAssigned",
+    "SessionContextReset",
+    "SessionCleared",
+    "PromptCapabilities",
+    "AuthStatusUpdated",
+    "BackgroundAgentLaunched",
+    "BackgroundAgentCompleted",
+    "BackgroundTaskStarted",
+    "BackgroundTaskFinished",
+    "SubagentUpdated",
+];
+
+/// Idle read connections kept open; concurrent reads beyond this open more.
+const MAX_IDLE_READERS: usize = 4;
+
 /// SQLite-backed structured view event log.
 pub struct EventStore {
     conn: Mutex<Connection>,
-    /// Read-only connection used exclusively by `search_content`.
-    search_conn: Mutex<Connection>,
+    /// Independent file-backed reader; private databases share `conn`.
+    read_conn: Option<Mutex<Connection>>,
+    readers: Mutex<Vec<Connection>>,
+    db_path: std::path::PathBuf,
     schema: events::Schema,
     max_events_per_session: usize,
+    #[cfg(test)]
+    retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
+    #[cfg(any(test, debug_assertions))]
+    _temp_directory: Option<tempfile::TempDir>,
+}
+
+fn open_reader(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .with_context(|| format!("open read-only handle at {}", db_path.display()))?;
+    conn.pragma_update(None, "query_only", "ON")
+        .context("set query_only=ON on read handle")?;
+    conn.busy_timeout(std::time::Duration::from_millis(1000))
+        .context("set busy_timeout on read handle")?;
+    Ok(conn)
+}
+
+/// A pooled read connection, or the writer's when none could be opened.
+enum ReadConn<'a> {
+    Pooled(&'a EventStore, Option<Connection>),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Pooled(_, conn) => conn.as_ref().expect("held until drop"),
+            Self::Writer(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadConn<'_> {
+    fn drop(&mut self) {
+        if let Self::Pooled(store, conn) = self {
+            let mut idle = store.readers.lock().unwrap_or_else(|p| p.into_inner());
+            if idle.len() < MAX_IDLE_READERS {
+                idle.extend(conn.take());
+            }
+        }
+    }
 }
 
 impl EventStore {
@@ -48,18 +149,19 @@ impl EventStore {
     pub fn open(db_path: &Path, max_events_per_session: usize) -> Result<Self> {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
-        let conn = events::open(db_path, &schema)?;
-        let search_conn = Connection::open_with_flags(
-            db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .with_context(|| format!("open read-only search handle at {}", db_path.display()))?;
-        search_conn
-            .pragma_update(None, "query_only", "ON")
-            .context("set query_only=ON on search handle")?;
-        search_conn
-            .busy_timeout(std::time::Duration::from_millis(1000))
-            .context("set busy_timeout on search handle")?;
+        let mut conn = events::open(db_path, &schema)?;
+        identity::install(&mut conn)?;
+        account_limits::ensure_schema(&conn).context("create account limits table")?;
+        let private_database: bool = conn.query_row(
+            "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )?;
+        let read_conn = if private_database {
+            None
+        } else {
+            Some(Mutex::new(open_reader(db_path)?))
+        };
         debug!(
             target: "acp.event_store",
             path = %db_path.display(),
@@ -68,14 +170,66 @@ impl EventStore {
         );
         Ok(Self {
             conn: Mutex::new(conn),
-            search_conn: Mutex::new(search_conn),
+            read_conn,
+            readers: Mutex::new(Vec::new()),
+            db_path: db_path.to_path_buf(),
             schema,
             max_events_per_session,
+            #[cfg(test)]
+            retained_read_gate: Mutex::new(None),
+            #[cfg(any(test, debug_assertions))]
+            _temp_directory: None,
         })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn temporary_for_test(max_events_per_session: usize) -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Self::open(
+            &directory.path().join("acp_events.db"),
+            max_events_per_session,
+        )?;
+        store._temp_directory = Some(directory);
+        Ok(store)
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        self.read_conn
+            .as_ref()
+            .unwrap_or(&self.conn)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+    /// A connection for read-only queries that does not wait on writes.
+    fn reader(&self) -> ReadConn<'_> {
+        if self.read_conn.is_none() {
+            return ReadConn::Writer(self.conn());
+        }
+        let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
+            Ok(conn) => ReadConn::Pooled(self, Some(conn)),
+            Err(e) => {
+                warn!(target: "acp.event_store", "read handle unavailable; reading on the writer: {e:#}");
+                ReadConn::Writer(self.conn())
+            }
+        }
+    }
+
+    /// Make every query on the event table fail, or restore it.
+    #[cfg(test)]
+    pub(crate) fn test_set_unavailable(&self, unavailable: bool) {
+        let (from, to) = if unavailable {
+            ("acp_events", "acp_events_offline")
+        } else {
+            ("acp_events_offline", "acp_events")
+        };
+        self.conn()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
     }
 
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
@@ -104,12 +258,26 @@ impl EventStore {
             &self.schema,
             session_id,
             self.max_events_per_session,
-            NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
+        if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
+            prune_completed_background_work(
+                &conn,
+                &self.schema,
+                session_id,
+                self.max_events_per_session,
+            );
+        }
         Ok(())
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
+    /// Hold the writer connection, as a slow save does.
+    #[cfg(test)]
+    pub(crate) fn hold_writer(&self) -> MutexGuard<'_, Connection> {
+        self.conn()
+    }
+
     #[cfg(test)]
     pub(crate) fn record_at(
         &self,
@@ -132,7 +300,7 @@ impl EventStore {
 
     /// Highest seq stored for `session_id`, or 0.
     pub fn highest_seq(&self, session_id: &str) -> u64 {
-        let max = events::highest_seq(&self.conn(), &self.schema, session_id);
+        let max = events::highest_seq(&self.reader(), &self.schema, session_id);
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -144,7 +312,7 @@ impl EventStore {
 
     /// Lowest seq still stored for `session_id`, or `None` when nothing is.
     pub fn lowest_seq(&self, session_id: &str) -> Option<u64> {
-        let min = events::lowest_seq(&self.conn(), &self.schema, session_id);
+        let min = events::lowest_seq(&self.reader(), &self.schema, session_id);
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -165,6 +333,72 @@ impl EventStore {
         collected
     }
 
+    pub(crate) fn highest_seq_checked(&self, session_id: &str) -> Result<u64> {
+        let seq: i64 = self.conn().query_row(
+            &format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(seq)?)
+    }
+
+    pub(crate) fn handoff_context_event(
+        &self,
+        session_id: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<(u64, Event)>> {
+        let found: Option<(i64, String)> = self.conn().query_row(
+        &format!("SELECT seq, event_json FROM {} WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 AND discriminant IN ('AcpSessionAssigned', 'SessionContextReset', 'SessionCleared') ORDER BY seq DESC LIMIT 1", self.schema.events_table()),
+        rusqlite::params![session_id, i64::try_from(after)?, i64::try_from(through)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+        found
+            .map(|(seq, json)| -> Result<_> {
+                Ok((u64::try_from(seq)?, serde_json::from_str(&json)?))
+            })
+            .transpose()
+    }
+    pub(crate) fn delete_session_checked(&self, session_id: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in [
+            self.schema.events_table(),
+            self.schema.attachments_table(),
+            self.schema.pending_attachments_table(),
+            self.schema.rate_limit_budgets_table(),
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                rusqlite::params![session_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(&format!(
+        "SELECT event_json FROM {} WHERE session_id = ?1 AND seq > ?2 AND discriminant = 'Stopped' ORDER BY seq DESC",
+        self.schema.events_table(),
+    ))?;
+        let rows = statement.query_map(
+            rusqlite::params![session_id, i64::try_from(after)?],
+            |row| row.get::<_, String>(0),
+        )?;
+        for json in rows {
+            match serde_json::from_str::<Event>(&json?)? {
+                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { .. } => {}
+                _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
+            }
+        }
+        Ok(false)
+    }
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
@@ -177,8 +411,101 @@ impl EventStore {
     }
 }
 
+/// Deletes background work that has ended and fell past the retention cutoff,
+/// leaving open work pinned. Starts go first, so an end is never removed while
+/// its start survives (that start would then read as open).
+fn prune_completed_background_work(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    max_events: usize,
+) {
+    let events = schema.events_table();
+    // The same cutoff `events::prune_retention` uses.
+    let cutoff: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT seq FROM {events} WHERE session_id = ?1
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?2"
+            ),
+            rusqlite::params![session_id, max_events as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
+        // An end closes only the starts before it: ids may be reused.
+        let closed = |started: &str| {
+            format!(
+                "EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
+                     AND ended.seq > {started}.seq
+                     AND json_extract(ended.event_json, '$.{end}.{id}') =
+                         json_extract({started}.event_json, '$.{start}.{id}'))"
+            )
+        };
+        // Open starts are pinned, so they do not count toward the kept ones.
+        let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_SHELLS;
+        let kept: String = kept_groups
+            .iter()
+            .map(|group| {
+                format!(
+                    "AND started.seq NOT IN (
+                       SELECT recent.seq FROM {events} AS recent
+                       WHERE recent.session_id = ?1 AND recent.discriminant = '{start}'
+                         AND {group} AND {}
+                       ORDER BY recent.seq DESC LIMIT {keep})",
+                    closed("recent")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n               ");
+        let delete_started = format!(
+            "DELETE FROM {events} AS started
+             WHERE started.session_id = ?1 AND started.seq <= ?2
+               AND started.discriminant = '{start}'
+               {kept}
+               AND {}",
+            closed("started")
+        );
+        let delete_ended = format!(
+            "DELETE FROM {events} AS ended
+             WHERE ended.session_id = ?1 AND ended.seq <= ?2
+               AND ended.discriminant = '{end}'
+               AND NOT EXISTS (
+                   SELECT 1 FROM {events} AS started
+                   WHERE started.session_id = ?1 AND started.discriminant = '{start}'
+                     AND started.seq < ended.seq
+                     AND json_extract(ended.event_json, '$.{end}.{id}') =
+                         json_extract(started.event_json, '$.{start}.{id}'))"
+        );
+        for sql in [delete_started, delete_ended] {
+            if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
+                warn!(target: "acp.event_store", "prune completed work {session_id}: {e}");
+                return;
+            }
+        }
+    }
+}
+
 fn decode(json: &str) -> Option<Event> {
     serde_json::from_str(json).ok()
+}
+
+fn decode_logged(json: &str, session_id: &str, what: &str) -> Option<Event> {
+    serde_json::from_str(json)
+        .map_err(|e| {
+            warn!(
+                target: "acp.event_store",
+                session = %session_id,
+                "{what}: deserialise failed: {e}"
+            )
+        })
+        .ok()
 }
 
 /// Log a failed query as `None`.
@@ -213,6 +540,61 @@ pub(super) mod test_support {
     use super::*;
     use tempfile::TempDir;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::acp::event_store) enum RetainedReadStage {
+        Snapshot,
+        BeforeDecode,
+    }
+
+    pub(in crate::acp::event_store) struct RetainedReadGate {
+        session: String,
+        stage: RetainedReadStage,
+        reached: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    pub(in crate::acp::event_store) fn gate_retained_read(
+        store: &EventStore,
+        session: &str,
+        stage: RetainedReadStage,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, entered) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut slot = store.retained_read_gate.lock().unwrap();
+        assert!(slot.is_none());
+        *slot = Some(RetainedReadGate {
+            session: session.into(),
+            stage,
+            reached,
+            release: resume,
+        });
+        (entered, release)
+    }
+
+    impl EventStore {
+        pub(in crate::acp::event_store) fn pause_retained_read(
+            &self,
+            session: &str,
+            stage: RetainedReadStage,
+        ) {
+            let gate = {
+                let mut slot = self.retained_read_gate.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|gate| gate.session == session && gate.stage == stage)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                gate.reached.send(()).unwrap();
+                let _ = gate.release.recv();
+            }
+        }
+    }
+
     pub(in crate::acp::event_store) fn open_store(max: usize) -> (TempDir, EventStore) {
         let tmp = TempDir::new().unwrap();
         let store = EventStore::open(&tmp.path().join("acp.db"), max).unwrap();
@@ -243,6 +625,7 @@ pub(super) mod test_support {
 
     pub(in crate::acp::event_store) fn tool_call(id: &str) -> crate::acp::state::ToolCall {
         crate::acp::state::ToolCall {
+            prompt: None,
             id: id.into(),
             name: "Bash".into(),
             kind: "execute".into(),
@@ -259,6 +642,16 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn every_non_substantive_event_is_retention_pinned() {
+        for name in NON_SUBSTANTIVE_EVENT_DISCRIMINANTS {
+            assert!(
+                RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {

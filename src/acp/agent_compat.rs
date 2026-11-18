@@ -1,13 +1,13 @@
 //! Per-adapter compatibility policy for ACP agents.
 
-use agent_client_protocol::schema::v1::InitializeResponse;
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::InitializeResponse;
 
 use super::state::StartupErrorDetail;
 
 /// Single source of truth for the `claude-agent-acp` minimum-version floor.
-pub const CLAUDE_AGENT_ACP_MIN_VERSION: &str = "0.82.0";
-pub const CLAUDE_AGENT_ACP_STEERING_MIN_VERSION: &str = "0.82.0";
+pub const CLAUDE_AGENT_ACP_MIN_VERSION: &str = "0.103.0";
+pub const CLAUDE_AGENT_ACP_STEERING_MIN_VERSION: &str = "0.103.0";
 /// Single source of truth for the `opencode` minimum-version floor.
 pub const OPENCODE_MIN_VERSION: &str = "1.16.0";
 
@@ -47,11 +47,17 @@ impl ExpectedAgent {
             .split_whitespace()
             .find_map(|token| {
                 let basename = token.rsplit(['/', '\\']).next().unwrap_or(token);
-                let stem = basename
-                    .strip_suffix(".exe")
-                    .or_else(|| basename.strip_suffix(".cmd"))
-                    .or_else(|| basename.strip_suffix(".bat"))
-                    .unwrap_or(basename);
+                // Windows extensions fold case; the name itself stays exact.
+                let stem = match basename.rsplit_once('.') {
+                    Some((stem, ext))
+                        if ["exe", "cmd", "bat"]
+                            .iter()
+                            .any(|e| ext.eq_ignore_ascii_case(e)) =>
+                    {
+                        stem
+                    }
+                    _ => basename,
+                };
                 match stem {
                     "claude-agent-acp" => Some(Self::ClaudeAgentAcp),
                     "codex-acp" => Some(Self::CodexAcp),
@@ -63,6 +69,15 @@ impl ExpectedAgent {
                 }
             })
             .unwrap_or(Self::Other)
+    }
+
+    /// Env defaults AoE gives this adapter.
+    pub fn default_env(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            // Opus 5 and Sonnet 5 otherwise default to `omitted`.
+            Self::ClaudeAgentAcp => &[("CLAUDE_CODE_THINKING_DISPLAY", "summarized")],
+            _ => &[],
+        }
     }
 }
 
@@ -128,11 +143,12 @@ impl StartupErrorDetail {
             Self::MissingAgentInfo { .. } => "missing_agent_info",
             Self::MismatchedAgentName { .. } => "mismatched_agent_name",
             Self::UnparseableAgentVersion { .. } => "unparseable_agent_version",
+            Self::InvalidProxyHello { .. } => "invalid_proxy_hello",
         }
     }
 
     /// User-facing one-liner suitable for the legacy
-    /// `AgentStartupError { message }` event channel.
+    /// `AgentStartupError { message, .. }` event channel.
     pub fn user_message(&self) -> String {
         match self {
             Self::IncompatibleAgentVersion {
@@ -142,7 +158,7 @@ impl StartupErrorDetail {
                 install_command,
                 ..
             } => format!(
-                "{package_name} {installed} installed; aoe requires >={required}. Run: {install_command}",
+                "{package_name} {installed} installed; aoe requires >={required}. Run: {install_command}, or `aoe acp doctor --fix`",
             ),
             Self::MissingAgentInfo {
                 expected_package,
@@ -171,6 +187,9 @@ impl StartupErrorDetail {
             Self::UnsupportedProtocolVersion { expected, received } => format!(
                 "Adapter speaks ACP protocol {received}; aoe requires {expected}.",
             ),
+            Self::InvalidProxyHello { reason } => {
+                format!("The agent proxy's hello was rejected: {reason}")
+            }
         }
     }
 }
@@ -344,7 +363,7 @@ pub fn version_gates() -> impl Iterator<Item = VersionGate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::Implementation;
+    use agent_client_protocol::v1::schema::Implementation;
 
     fn init(info: Option<(&str, &str)>) -> InitializeResponse {
         let init = InitializeResponse::new(ProtocolVersion::V1);
@@ -439,12 +458,14 @@ mod tests {
             assert_eq!(got.as_ref().map(|e| e.kind()), want, "{agent:?} {info:?}");
         }
 
-        let Err(StartupError::IncompatibleAgentVersion {
+        let too_old = validate(ClaudeAgentAcp, &init(Some((CLAUDE, "0.0.0")))).unwrap_err();
+        assert!(too_old.user_message().contains("`aoe acp doctor --fix`"));
+        let StartupError::IncompatibleAgentVersion {
             installed,
             required,
             auto_install,
             ..
-        }) = validate(ClaudeAgentAcp, &init(Some((CLAUDE, "0.0.0"))))
+        } = too_old
         else {
             panic!("expected an incompatible version");
         };
@@ -474,8 +495,8 @@ mod tests {
             ),
             (ClaudeAgentAcp, Some(true), "999.0.0", true),
             // Advertised but pre-opt-in: the case the floor exists for.
-            (ClaudeAgentAcp, Some(true), "0.81.9", false),
-            (ClaudeAgentAcp, Some(true), "0.82.0-alpha.1", false),
+            (ClaudeAgentAcp, Some(true), "0.102.0", false),
+            (ClaudeAgentAcp, Some(true), "0.103.0-alpha.1", false),
             (ClaudeAgentAcp, Some(false), "999.0.0", false),
             (ClaudeAgentAcp, None, "999.0.0", false),
             (ClaudeAgentAcp, Some(true), "nightly", false),
@@ -591,6 +612,7 @@ mod tests {
             "/usr/local/bin/claude-agent-acp",
             "C:\\Users\\u\\AppData\\Roaming\\npm\\claude-agent-acp.cmd",
             "claude-agent-acp.exe",
+            "claude-agent-acp.EXE",
             "D:\\bin\\claude-agent-acp.bat",
             "claude-agent-acp --some-flag",
             "  /usr/local/bin/claude-agent-acp  ",
@@ -605,6 +627,10 @@ mod tests {
         }
         assert_eq!(
             ExpectedAgent::from_command("unknown-bin"),
+            ExpectedAgent::Other
+        );
+        assert_eq!(
+            ExpectedAgent::from_command("CLAUDE-AGENT-ACP"),
             ExpectedAgent::Other
         );
     }

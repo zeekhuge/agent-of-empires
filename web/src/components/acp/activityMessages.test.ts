@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { reducer, transcriptDeltaAction } from "../../hooks/useAcpSession";
-import { emptyAcpState, type AcpState, type ActivityRow, type ToolCall, type TranscriptRow } from "../../lib/acpTypes";
+import {
+  emptyAcpState,
+  type AcpState,
+  type ActivityRow,
+  type ToolCall,
+  type ToolOutputBlock,
+  type TranscriptRow,
+  transcriptRowToActivity,
+} from "../../lib/acpTypes";
 import { resolveAgentProfile } from "../../lib/agentProfiles";
 import {
   activityToThreadMessages,
@@ -70,6 +78,83 @@ const toolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
   assistantParts([...rows, message("Done.", "m-close")], ...opts).filter((p) => p.type === "tool-call");
 const names = (parts: Part[]) => parts.map((p) => p.toolName);
 const payload = (part: Part) => JSON.parse(part.argsText!);
+
+// Rows are streamed chunks, so only a server-marked message start breaks the text.
+describe("agent message boundaries", () => {
+  const texts = (rows: ActivityRow[]) => assistantParts(rows).map((p) => p.text);
+  const start = { messageStart: true };
+  it.each([
+    [
+      "one streamed message stays whole",
+      [message("…for #4656 a", "m1"), message("nd #4757.", "m2")],
+      ["…for #4656 and #4757."],
+    ],
+    [
+      "a new message starts a paragraph",
+      [message("…for #4656.", "m1"), row("m2", "message", "The waiter has the lock.", start)],
+      ["…for #4656.\n\nThe waiter has the lock."],
+    ],
+    [
+      "the empty opener carries the break",
+      [message("First.", "m1"), row("m2", "message", "", start), message("Sec", "m3"), message("ond", "m4")],
+      ["First.\n\nSecond"],
+    ],
+    [
+      "a tool call already separates the text",
+      [message("Before.", "m1"), toolStart("t1"), row("m2", "message", "After.", start)],
+      ["Before.", undefined, "After."],
+    ],
+  ])("%s", (_label, rows, expected) => {
+    expect(texts(rows)).toEqual(expected);
+  });
+
+  it("carries the server's message_start onto the activity row", () => {
+    const wire: TranscriptRow = {
+      id: "msg-2",
+      group_id: "g2",
+      kind: "message",
+      at: AT,
+      text: "x",
+      message_start: true,
+    };
+    expect(transcriptRowToActivity(wire, "s").messageStart).toBe(true);
+    expect(transcriptRowToActivity({ ...wire, message_start: undefined }, "s")).not.toHaveProperty("messageStart");
+  });
+});
+
+describe("thinking rows", () => {
+  const thought = (text: string, id: string, extra: Partial<ActivityRow> = {}) => row(id, "thinking", text, extra);
+  const shape = (rows: ActivityRow[]) => assistantParts(rows).map((p) => [p.type, p.text]);
+  it.each([
+    [
+      "adjacent chunks join one reasoning part",
+      [thought("Weighing ", "t1"), thought("options", "t2"), message("Done.")],
+      [
+        ["reasoning", "Weighing options"],
+        ["text", "Done."],
+      ],
+    ],
+    [
+      "a new thought starts its own part",
+      [thought("One.", "t1"), thought("Two.", "t2", { messageStart: true })],
+      [
+        ["reasoning", "One."],
+        ["reasoning", "Two."],
+      ],
+    ],
+    [
+      "a tool call between thoughts keeps its place",
+      [thought("Plan.", "t1"), toolStart("x"), thought("Check.", "t2")],
+      [
+        ["reasoning", "Plan."],
+        ["tool-call", undefined],
+        ["reasoning", "Check."],
+      ],
+    ],
+  ])("%s", (_label, rows, expected) => {
+    expect(shape(rows)).toEqual(expected);
+  });
+});
 
 describe("clearFoldGeneration", () => {
   const TURNS = [user("q1"), message("a1"), user("q2", "u2"), message("a2", "m2")];
@@ -242,8 +327,60 @@ describe("subagents", () => {
     expect(p.children.map((c: Part) => c.toolCallId)).toEqual(["a", "b", "c"]);
   });
 
-  it("leaves orphan children in place", () => {
-    expect(names(toolParts([child("ch-1", "elsewhere")]))).toEqual(["read"]);
+  // #5613: a background child running after its card's turn, with that card
+  // outside the rows, must not become a row of whichever turn is streaming.
+  it("drops a child whose card is outside the rows, with its result", () => {
+    const done = row("done-ch-1", "tool_complete", "out", { toolCallId: "ch-1" });
+    const cut = row("done-ch-0", "tool_complete", "out", { toolCallId: "ch-0" });
+    const msgs = activityToThreadMessages([user(), cut, child("ch-1", "elsewhere"), done, message("Next.")], true);
+    expect(msgs.filter((m) => m.role === "assistant").map((m) => m.content)).toEqual([
+      [{ type: "text", text: "Next." }],
+    ]);
+  });
+
+  describe("children after a mid-turn split", () => {
+    const answered = row("e1", "elicitation_answered", "yes");
+    const done = (id: string, extra: Partial<ActivityRow> = {}) =>
+      row(`done-${id}`, "tool_complete", `out-${id}`, { toolCallId: id, ...extra });
+    const assistants = (rows: ActivityRow[]) =>
+      activityToThreadMessages([user(), ...rows], true).filter((m) => m.role === "assistant");
+
+    it("keeps async children out of every later message", () => {
+      const msgs = assistants([
+        task(),
+        done("task-1", { asyncSubagent: true }),
+        answered,
+        message("Next.", "m2"),
+        child("a", "task-1"),
+        done("a"),
+        child("b", "task-1"),
+      ]);
+      expect(msgs).toHaveLength(2);
+      const parts = msgs[0]!.content as Part[];
+      expect(names(parts)).toEqual([SUBAGENT_TASK_NAME]);
+      expect(payload(parts[0]!)).toMatchObject({ async: true, children: [], parent: { toolCallId: "task-1" } });
+      expect(msgs[1]!.content).toEqual([{ type: "text", text: "Next." }]);
+    });
+
+    it("folds sync children into the parent card in the earlier message", () => {
+      const msgs = assistants([task(), answered, child("a", "task-1"), done("a"), done("task-1")]);
+      expect(msgs).toHaveLength(1);
+      const p = payload((msgs[0]!.content as Part[])[0]!);
+      expect(p.parent).toMatchObject({ toolCallId: "task-1", result: { content: "out-task-1" } });
+      expect(p.children).toMatchObject([{ toolCallId: "a", result: { content: "out-a" } }]);
+    });
+
+    it("does not split streamed text around a child call", () => {
+      const msgs = assistants([
+        task(),
+        message("🐤 plugin-", "m2"),
+        child("a", "task-1"),
+        message("linear#4 reviewed", "m3"),
+      ]);
+      expect((msgs[0]!.content as Part[]).filter((p) => p.type === "text")).toEqual([
+        { type: "text", text: "🐤 plugin-linear#4 reviewed" },
+      ]);
+    });
   });
 
   it("collapses a childless async launch with async set", () => {
@@ -272,9 +409,19 @@ describe("subagents", () => {
       { memory_recall: { mode: "synthesize" as const, synthesized_text: "remembered" } },
       { mode: "synthesize", synthesized_text: "remembered" },
     ],
+    ["_aoe_prompt", { prompt: "the full prompt" }, "the full prompt"],
+    [
+      "_aoe_diffs",
+      { diffs: [{ path: "/a.md", old_text: null, new_text: "x", created_at: AT }] },
+      [{ path: "/a.md", old_text: null, new_text: "x", created_at: AT }],
+    ],
   ])("smuggles %s through argsText", (key, over, expected) => {
-    const [part] = toolParts([toolStart("x", over)]);
-    expect(payload(part!)[key]).toEqual(expected);
+    const parent = toolStart("task-parent-1");
+    const [part] = toolParts(
+      key === "_aoe_parent_tool_call_id" ? [parent, toolStart("x", over)] : [toolStart("x", over)],
+    );
+    const smuggled = key === "_aoe_parent_tool_call_id" ? payload(part!).children[0].argsText : part!.argsText;
+    expect(JSON.parse(smuggled!)[key]).toEqual(expected);
   });
 
   // The server transcript drops raw_name; the client keeps the wire name from the first
@@ -384,5 +531,37 @@ describe("user and callout rows", () => {
     expect(assistantParts(state.activity)[0]!.text).toBe(
       "> ℹ️ **Notice**; warning: Model fallback: Switched to Sonnet.",
     );
+  });
+});
+
+describe("tool output media", () => {
+  const resultOf = (content: string, output: ToolOutputBlock[]) => {
+    const [msg] = activityToThreadMessages(
+      [user(), toolStart("t1"), row("done-t1", "tool_complete", content, { toolCallId: "t1", output })],
+      false,
+    ).filter((m) => m.role === "assistant");
+    const part = (msg!.content as { type: string; result?: Record<string, unknown> }[]).find(
+      (p) => p.type === "tool-call",
+    );
+    return part?.result;
+  };
+
+  it("carries a completion's media blocks onto the tool part's result, minus text that content repeats", () => {
+    const media: ToolOutputBlock[] = [
+      { kind: "image", mime_type: "image/png", data: "AAAA" },
+      { kind: "resource_link", uri: "https://example.com/r", name: "Report" },
+      // An embedded terminal has no text in `content`, so its placeholder is the only trace of it.
+      { kind: "text", text: "[terminal t-1]" },
+    ];
+    const result = resultOf("Captured", [{ kind: "text", text: "Captured" }, ...media]);
+    expect(result?.output).toEqual(media);
+    expect(result?.content).toBe("Captured");
+  });
+
+  it.each<[string, ToolOutputBlock[]]>([
+    ["no media", []],
+    ["only text that content repeats", [{ kind: "text", text: "Captured" }]],
+  ])("leaves the result without an output key for %s", (_name, output) => {
+    expect(resultOf("Captured", output)).not.toHaveProperty("output");
   });
 });

@@ -54,9 +54,10 @@ impl HooksConfig {
     }
 }
 
-/// Host-side hooks, profile/global only (never from a repo). Each prints
-/// `KEY=VALUE` lines that are injected into the launch; stdout is never logged,
-/// and a non-zero exit aborts the launch.
+/// Host-side hooks, profile/global only (never from a repo). The launch hooks
+/// print `KEY=VALUE` lines that are injected into the launch; stdout is never
+/// logged, and a non-zero exit aborts the launch. `before_destroy` is
+/// best-effort and its output is ignored.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostHooksConfig {
     /// Runs before a sandbox container comes up; pairs reach the container as
@@ -75,11 +76,22 @@ pub struct HostHooksConfig {
         deserialize_with = "crate::session::serde_helpers::string_or_vec"
     )]
     pub before_session: Vec<String>,
+    /// Runs on the host when a session is purged, before container and
+    /// worktree cleanup; not when it is moved to trash. Failures and timeouts
+    /// are logged without their output.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::session::serde_helpers::string_or_vec"
+    )]
+    pub before_destroy: Vec<String>,
 }
 
 impl HostHooksConfig {
     pub fn is_empty(&self) -> bool {
-        self.before_start.is_empty() && self.before_session.is_empty()
+        self.before_start.is_empty()
+            && self.before_session.is_empty()
+            && self.before_destroy.is_empty()
     }
 }
 
@@ -105,7 +117,7 @@ fn merge_hooks_with_config(profile: &str, repo_hooks: HooksConfig) -> Option<Hoo
 }
 
 /// Like the execution merge but keeps `on_destroy` and never collapses, for display.
-fn apply_repo_hook_overrides(mut base: HooksConfig, repo_hooks: &HooksConfig) -> HooksConfig {
+pub fn apply_repo_hook_overrides(mut base: HooksConfig, repo_hooks: &HooksConfig) -> HooksConfig {
     for (base_cmds, repo_cmds) in [
         (&mut base.on_create, &repo_hooks.on_create),
         (&mut base.on_launch, &repo_hooks.on_launch),
@@ -201,6 +213,19 @@ impl ResolvedHooks {
         })
     }
 
+    /// Attach source metadata to hooks captured from the canonical config snapshot.
+    pub(crate) fn from_merged(
+        profile: &str,
+        repo_root: Option<&Path>,
+        hooks: HooksConfig,
+    ) -> Option<Self> {
+        has_create_or_launch(hooks).map(|hooks| Self {
+            hooks,
+            profile: profile.to_string(),
+            repo_root: repo_root.map(Path::to_path_buf),
+        })
+    }
+
     /// Names the config file that declared this set's `hook_type` commands.
     /// Each layer's own declaration is matched against the commands, most
     /// specific first; `None` when none matches.
@@ -281,7 +306,8 @@ const PROMPT_SUPPRESS_ENV: &[(&str, &str)] = &[
 ];
 
 /// Local hooks run in `$SHELL`, container hooks in `bash` via `exec`, where env
-/// must be passed as `-e` because host env does not propagate.
+/// must be named with `-e` because host env does not propagate. The runtime reads
+/// each value from its own env, keeping it out of argv.
 fn build_hook_command(
     cmd: &str,
     target: &HookTarget,
@@ -322,10 +348,10 @@ fn build_hook_command(
             command.arg("exec").arg("--workdir").arg(workdir);
             let pairs = extra_env
                 .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .chain(prompt_env.map(|(k, v)| format!("{}={}", k, v)));
-            for pair in pairs {
-                command.arg("-e").arg(pair);
+                .map(|(k, v)| (*k, v.as_str()))
+                .chain(prompt_env.map(|(k, v)| (*k, *v)));
+            for (key, value) in pairs {
+                command.arg("-e").arg(key).env(key, value);
             }
             command
                 .arg(container_name)
@@ -362,6 +388,16 @@ pub(crate) fn lifecycle_env_vars(
         env.push(("AOE_REPO_SLUG", slug));
     }
     env
+}
+
+/// A hook that exited non-zero. `Display` carries its output for the TUI and
+/// logs; only `command` and `exit_code` may be shown remotely.
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+pub struct HookFailed {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    detail: String,
 }
 
 fn format_hook_error(
@@ -418,13 +454,18 @@ fn run_hooks_captured(
             format!("Failed to execute hook: {}", cmd)
         })?;
         if !output.status.success() {
-            anyhow::bail!(format_hook_error(
-                cmd,
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
-                &String::from_utf8_lossy(&output.stdout),
-                target.in_container()
-            ));
+            return Err(HookFailed {
+                command: cmd.clone(),
+                exit_code: output.status.code(),
+                detail: format_hook_error(
+                    cmd,
+                    output.status.code(),
+                    &String::from_utf8_lossy(&output.stderr),
+                    &String::from_utf8_lossy(&output.stdout),
+                    target.in_container(),
+                ),
+            }
+            .into());
         }
         tracing::debug!(target: "session.store",
             "Hook completed: {} (stdout: {} bytes, stderr: {} bytes)",
@@ -488,7 +529,7 @@ fn run_hook_with_timeout(
 fn run_hooks_streamed(
     commands: &[String],
     target: &HookTarget,
-    progress_tx: &mpsc::Sender<HookProgress>,
+    progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     use std::io::BufRead;
@@ -497,7 +538,9 @@ fn run_hooks_streamed(
 
     for (idx, cmd) in commands.iter().enumerate() {
         tracing::info!(target: "session.store", "Running hook (streamed): {}", cmd);
-        let _ = progress_tx.send(HookProgress::Started(cmd.clone()));
+        if let Some(progress) = progress {
+            progress(HookProgress::Started(cmd.clone()));
+        }
         let opts = HookSpawnOpts {
             merge_stderr: true,
             detach_tty: true,
@@ -520,7 +563,9 @@ fn run_hooks_streamed(
                     tail.pop_front();
                 }
                 tail.push_back(line.clone());
-                let _ = progress_tx.send(HookProgress::Output(line));
+                if let Some(progress) = progress {
+                    progress(HookProgress::Output(line));
+                }
             }
         }
 
@@ -552,8 +597,15 @@ fn run_hooks_streamed(
                 skipped
             ));
         }
-        let _ = progress_tx.send(HookProgress::Output(detail.clone()));
-        anyhow::bail!(detail);
+        if let Some(progress) = progress {
+            progress(HookProgress::Output(detail.clone()));
+        }
+        return Err(HookFailed {
+            command: cmd.clone(),
+            exit_code: status.code(),
+            detail,
+        }
+        .into());
     }
     Ok(())
 }
@@ -744,6 +796,47 @@ fn run_hooks_best_effort(
     errors
 }
 
+/// Runs every host command, each bounded by `timeout` (the process tree is killed on expiry),
+/// and returns the failure count. Output may carry secrets, so failures log only the command
+/// and exit status, never captured stdout or stderr.
+pub fn execute_host_hooks_best_effort(
+    commands: &[String],
+    project_path: &Path,
+    detach_tty: bool,
+    extra_env: &[(&'static str, String)],
+    timeout: std::time::Duration,
+) -> usize {
+    let target = HookTarget::Local { project_path };
+    let opts = HookSpawnOpts {
+        merge_stderr: false,
+        detach_tty,
+    };
+    let mut failures = 0;
+    for cmd in commands {
+        tracing::info!(target: "session.store", "Running host hook (output not logged): {}", cmd);
+        let mut command = build_hook_command(cmd, &target, opts, extra_env);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match run_hook_with_timeout(&mut command, timeout, cmd) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                failures += 1;
+                tracing::warn!(target: "session.store",
+                    "Host hook failed with exit code {}: {}",
+                    output.status.code().unwrap_or(-1),
+                    cmd
+                );
+            }
+            Err(error) => {
+                failures += 1;
+                tracing::warn!(target: "session.store", "Host hook failed: {:#}", error);
+            }
+        }
+    }
+    failures
+}
+
 /// `detach_tty`: true from TUI/web contexts, false from the CLI so prompts stay answerable.
 pub fn execute_hooks_best_effort(
     commands: &[String],
@@ -773,25 +866,25 @@ pub fn execute_hooks_in_container_best_effort(
 pub fn execute_hooks_streamed(
     commands: &[String],
     project_path: &Path,
-    progress_tx: &mpsc::Sender<HookProgress>,
+    progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     let target = HookTarget::Local { project_path };
-    run_hooks_streamed(commands, &target, progress_tx, extra_env)
+    run_hooks_streamed(commands, &target, progress, extra_env)
 }
 
 pub fn execute_hooks_in_container_streamed(
     commands: &[String],
     container_name: &str,
     workdir: &str,
-    progress_tx: &mpsc::Sender<HookProgress>,
+    progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     let target = HookTarget::Container {
         container_name,
         workdir,
     };
-    run_hooks_streamed(commands, &target, progress_tx, extra_env)
+    run_hooks_streamed(commands, &target, progress, extra_env)
 }
 
 #[cfg(test)]
@@ -821,12 +914,19 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    fn container_args(opts: HookSpawnOpts, env: &[(&'static str, String)]) -> Vec<String> {
+    fn container_command(
+        opts: HookSpawnOpts,
+        env: &[(&'static str, String)],
+    ) -> std::process::Command {
         let target = HookTarget::Container {
             container_name: "test_container",
             workdir: "/work",
         };
         build_hook_command("true", &target, opts, env)
+    }
+
+    fn container_args(opts: HookSpawnOpts, env: &[(&'static str, String)]) -> Vec<String> {
+        container_command(opts, env)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -1051,7 +1151,8 @@ mod tests {
             echo "SSH_ASKPASS=${SSH_ASKPASS:-unset}"
         "#;
         let (tx, rx) = mpsc::channel();
-        execute_hooks_streamed(&cmds(&[probe]), tmp.path(), &tx, &[]).unwrap();
+        let progress = |event| tx.send(event).unwrap();
+        execute_hooks_streamed(&cmds(&[probe]), tmp.path(), Some(&progress), &[]).unwrap();
         drop(tx);
         let lines: Vec<String> = rx
             .into_iter()
@@ -1081,11 +1182,10 @@ mod tests {
             "#!/bin/sh\necho 'fatal: dependency xyz not found' >&2\nexit 3\n",
         )
         .unwrap();
-        let (tx, _rx) = mpsc::channel();
         let error = |hooks: &[&str]| {
             format!(
                 "{:#}",
-                execute_hooks_streamed(&cmds(hooks), tmp.path(), &tx, &[]).unwrap_err()
+                execute_hooks_streamed(&cmds(hooks), tmp.path(), None, &[]).unwrap_err()
             )
         };
         let msg = error(&["sh hook.sh"]);
@@ -1109,6 +1209,32 @@ mod tests {
 
     /// CLI paths keep the terminal attached; TUI/web best-effort paths detach.
     #[test]
+    fn host_hooks_best_effort_kill_hung_commands_and_continue() {
+        let _shell = pin_host_shell();
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("marker");
+        let commands = vec![
+            "echo leaked-secret; exit 1".to_string(),
+            "sleep 60".to_string(),
+            format!("touch '{}'", marker.display()),
+        ];
+        let started = std::time::Instant::now();
+        let failures = execute_host_hooks_best_effort(
+            &commands,
+            tmp.path(),
+            true,
+            &[],
+            std::time::Duration::from_millis(500),
+        );
+        assert_eq!(failures, 2);
+        assert!(
+            marker.exists(),
+            "hook after a failure and a timeout must run"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
     #[serial_test::serial]
     fn captured_and_best_effort_hooks_detach_only_when_requested() {
         let _env = crate::session::test_support::EnvGuard::unset(&["GIT_TERMINAL_PROMPT"]);
@@ -1127,22 +1253,29 @@ mod tests {
     }
 
     #[test]
-    fn container_hook_forwards_env_as_single_dash_e_args() {
-        let has_pair =
-            |args: &[String], pair: &str| args.windows(2).any(|w| w[0] == "-e" && w[1] == pair);
-        let detached = container_args(
-            HookSpawnOpts {
-                merge_stderr: true,
-                detach_tty: true,
-            },
-            &[],
-        );
-        for pair in [
-            "GIT_TERMINAL_PROMPT=0",
-            "GIT_ASKPASS=true",
-            "SSH_ASKPASS=true",
+    fn container_hook_names_env_in_argv_and_carries_values_on_the_child() {
+        let has_name =
+            |args: &[String], name: &str| args.windows(2).any(|w| w[0] == "-e" && w[1] == name);
+        let child_value = |command: &std::process::Command, name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let detach = HookSpawnOpts {
+            merge_stderr: true,
+            detach_tty: true,
+        };
+        let detached = container_args(detach, &[]);
+        let command = container_command(detach, &[]);
+        for (name, value) in [
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", "true"),
+            ("SSH_ASKPASS", "true"),
         ] {
-            assert!(has_pair(&detached, pair), "{pair}: {detached:?}");
+            assert!(has_name(&detached, name), "{name}: {detached:?}");
+            assert_eq!(child_value(&command, name).as_deref(), Some(value));
         }
         let attached = container_args(HookSpawnOpts::default(), &[]);
         assert!(!attached.iter().any(|a| a == "-e"), "{attached:?}");
@@ -1152,8 +1285,12 @@ mod tests {
             ("AOE_SESSION_TITLE", "My Title".to_string()),
         ];
         let args = container_args(HookSpawnOpts::default(), &env);
-        assert!(has_pair(&args, "AOE_SESSION_ID=s_abc"), "{args:?}");
-        assert!(has_pair(&args, "AOE_SESSION_TITLE=My Title"), "{args:?}");
+        let command = container_command(HookSpawnOpts::default(), &env);
+        for (name, value) in &env {
+            assert!(has_name(&args, name), "{args:?}");
+            assert!(!args.iter().any(|a| a.contains(value.as_str())), "{args:?}");
+            assert_eq!(child_value(&command, name).as_deref(), Some(value.as_str()));
+        }
     }
 
     #[test]
@@ -1212,9 +1349,8 @@ mod tests {
         std::fs::remove_file(tmp.path().join("env.txt")).unwrap();
         assert!(execute_hooks_best_effort(&probe, tmp.path(), false, &env).is_empty());
         assert_eq!(out(), expected, "best-effort");
-        let (tx, _rx) = mpsc::channel();
         std::fs::remove_file(tmp.path().join("env.txt")).unwrap();
-        execute_hooks_streamed(&probe, tmp.path(), &tx, &env).unwrap();
+        execute_hooks_streamed(&probe, tmp.path(), None, &env).unwrap();
         assert_eq!(out(), expected, "streamed");
     }
 }

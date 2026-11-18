@@ -2,7 +2,6 @@
 
 import type { ReactNode } from "react";
 
-import { parseJsonObject, pickStr } from "../../lib/acpArgs";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile, CardKind } from "../../lib/agentProfiles";
@@ -27,9 +26,13 @@ import {
   SCHEDULE_TOOLS,
   SkillToolCard,
   SpecialToolCard,
+  WorkflowToolCard,
   classifySkill,
   classifySpecialTool,
+  classifyWorkflow,
 } from "./NamedToolCards";
+import { useSubagentFor } from "./backgroundAgentsContext";
+import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
 import { statusFor } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
@@ -38,28 +41,31 @@ import { ToolOutputMedia } from "./ToolOutputMedia";
 interface Props {
   tool: ToolCall;
   result?: ActivityRow;
-  /** Inside a SubagentCard, whose border already shows the linkage, so skip the subagent wrap. */
+  /** Inside a SubagentCard, so never the child's own launch card. */
   nested?: boolean;
 }
 
 export function ToolCard({ tool, result, nested }: Props) {
   const profile = useAgentProfile();
-  const card = renderToolCard(tool, result, profile);
-  const content = result?.output?.length ? (
-    <>
-      {card}
-      <ToolOutputMedia blocks={result.output} />
-    </>
+  // A child's launch card, however the transcript folded it, shows its roster state.
+  const hasRecord = useSubagentFor(tool.id) !== undefined;
+  const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
+  const card = delegated ? (
+    <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
-    card
+    renderToolCard(tool, result, profile)
   );
-  const wrapped =
-    !nested && pickStr(parseJsonObject(tool.args_preview), "_aoe_parent_tool_call_id") ? (
-      <SubagentChildWrap>{content}</SubagentChildWrap>
+  // The read card shows its own output media inside its body.
+  const content =
+    result?.output?.length && card.type !== ReadToolCard ? (
+      <>
+        {card}
+        <ToolOutputMedia blocks={result.output} />
+      </>
     ) : (
-      content
+      card
     );
-  return <ToolIdProvider id={tool.id}>{wrapped}</ToolIdProvider>;
+  return <ToolIdProvider id={tool.id}>{content}</ToolIdProvider>;
 }
 
 const KIND_CARDS: Record<string, (props: { tool: ToolCall; result?: ActivityRow }) => ReactNode> = {
@@ -88,6 +94,7 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
     const todos = classifyTodoWrite(tool, profile);
     if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   }
+  if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
   const special =
     (capabilities.wakeup ? classifySpecialTool(tool, specialTitles.scheduleNames, SCHEDULE_TOOLS) : null) ??
     classifySpecialTool(tool, specialTitles.harnessNames, HARNESS_TOOLS);
@@ -111,16 +118,4 @@ function resolveEffectiveKind(tool: ToolCall, reclassifiedKind: string, profile:
     if (aliases.includes(name)) return card;
   }
   return reclassifiedKind;
-}
-
-function SubagentChildWrap({ children }: { children: ReactNode }) {
-  return (
-    <div className="border-l-2 border-accent-600/60 pl-2 ml-1">
-      <div className="mb-0.5 inline-flex items-center gap-1 text-[10px] uppercase tracking-wider text-accent-600">
-        <span>↳</span>
-        <span>subagent</span>
-      </div>
-      {children}
-    </div>
-  );
 }

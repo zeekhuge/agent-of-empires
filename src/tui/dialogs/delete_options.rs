@@ -24,7 +24,7 @@ pub struct DeleteOptions {
 pub struct DeleteDialogConfig {
     pub worktree_branch: Option<String>,
     pub has_sandbox: bool,
-    pub project_path: Option<String>,
+    pub config_path: Option<String>,
     /// Surfaces the "Keep scratch directory" opt-in, off by default so the
     /// normal flow stays one keystroke.
     pub is_scratch: bool,
@@ -59,7 +59,7 @@ pub struct UnifiedDeleteDialog {
 
 impl UnifiedDeleteDialog {
     pub fn new(session_title: String, config: DeleteDialogConfig, profile: &str) -> Self {
-        let user_config = match config.project_path.as_ref() {
+        let user_config = match config.config_path.as_ref() {
             Some(p) => crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                 profile,
                 std::path::Path::new(p),
@@ -210,19 +210,13 @@ impl UnifiedDeleteDialog {
     }
 
     fn focus_next(&mut self) {
-        let idx = self.focus_index();
-        let next_idx = (idx + 1) % self.focusable_elements.len();
-        self.focus = self.focusable_elements[next_idx];
+        let next = super::cycle_focus(self.focus_index(), self.focusable_elements.len(), false);
+        self.focus = self.focusable_elements[next];
     }
 
     fn focus_prev(&mut self) {
-        let idx = self.focus_index();
-        let prev_idx = if idx == 0 {
-            self.focusable_elements.len() - 1
-        } else {
-            idx - 1
-        };
-        self.focus = self.focusable_elements[prev_idx];
+        let prev = super::cycle_focus(self.focus_index(), self.focusable_elements.len(), true);
+        self.focus = self.focusable_elements[prev];
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<DeleteOptions> {
@@ -554,7 +548,7 @@ mod tests {
             DeleteDialogConfig {
                 worktree_branch: Some("feature-branch".to_string()),
                 has_sandbox: true,
-                project_path: None,
+                config_path: None,
                 is_scratch: false,
             },
             "default",
@@ -567,7 +561,7 @@ mod tests {
             DeleteDialogConfig {
                 worktree_branch: None,
                 has_sandbox: false,
-                project_path: None,
+                config_path: None,
                 is_scratch: true,
             },
             "default",

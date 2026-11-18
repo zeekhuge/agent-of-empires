@@ -22,6 +22,7 @@ pub(super) fn is_transcript_event(event: &Event) -> bool {
             | Event::PlanUpdated { .. }
             | Event::TodoListUpdated { .. }
             | Event::ThinkingStarted
+            | Event::AgentThoughtChunk { .. }
             | Event::ThinkingEnded
             | Event::UserPromptSent { .. }
             | Event::UserDiffCommentsPrompt { .. }
@@ -33,6 +34,10 @@ pub(super) fn is_transcript_event(event: &Event) -> bool {
             // create a running record with nothing to ever complete it.
             | Event::BackgroundAgentLaunched { .. }
             | Event::PromptRuntimeError { .. }
+            // A replayed arm would read as a live watch or wakeup after every
+            // respawn, a wakeup dated from the replay.
+            | Event::MonitorArmed { .. }
+            | Event::WakeupScheduled { .. }
             // A replayed completion would re-run its side effects on every
             // reattach (a duplicate divider and summary, a re-based web
             // `usageBaseline`), and a replayed start would latch
@@ -59,6 +64,7 @@ pub(super) fn transcript_event_kind(event: &Event) -> &'static str {
         Event::PlanUpdated { .. } => "plan_updated",
         Event::TodoListUpdated { .. } => "todo_list_updated",
         Event::ThinkingStarted => "thinking_started",
+        Event::AgentThoughtChunk { .. } => "agent_thought_chunk",
         Event::ThinkingEnded => "thinking_ended",
         Event::UserPromptSent { .. } => "user_prompt_sent",
         Event::UserDiffCommentsPrompt { .. } => "user_diff_comments_prompt",

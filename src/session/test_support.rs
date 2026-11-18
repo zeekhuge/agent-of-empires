@@ -1,32 +1,8 @@
-use std::cell::Cell;
+use crate::test_env_lock::{acquire_env_lock, release_env_lock};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-thread_local! {
-    /// True while *this* thread already owns [`ENV_LOCK`] through an outer
-    /// guard. A nested guard on the same thread must not try to re-lock the
-    /// non-reentrant `Mutex` (that would deadlock the thread against
-    /// itself); it inherits the outer guard's exclusion instead and
-    /// acquires nothing. Same-thread nesting is race-free by construction,
-    /// so skipping the re-lock loses no safety.
-    static ENV_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
-}
-
-// Acquire [`ENV_LOCK`] unless this thread already holds it.
-fn acquire_env_lock() -> Option<MutexGuard<'static, ()>> {
-    if ENV_LOCK_HELD.with(Cell::get) {
-        None
-    } else {
-        let guard = lock_reporting_contention(&ENV_LOCK, tests::report_env_lock_contention)
-            .unwrap_or_else(PoisonError::into_inner);
-        ENV_LOCK_HELD.with(|held| held.set(true));
-        Some(guard)
-    }
-}
 
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
@@ -69,7 +45,7 @@ impl EnvGuard {
     pub(crate) fn set<V: AsRef<OsStr>>(pairs: &[(&'static str, V)]) -> Self {
         let mut guard = Self {
             prev: Vec::with_capacity(pairs.len()),
-            _lock: acquire_env_lock(),
+            _lock: acquire_env_lock(|| {}),
         };
         for (key, value) in pairs {
             guard.snapshot(key);
@@ -83,7 +59,7 @@ impl EnvGuard {
     pub(crate) fn unset(keys: &[&'static str]) -> Self {
         let mut guard = Self {
             prev: Vec::with_capacity(keys.len()),
-            _lock: acquire_env_lock(),
+            _lock: acquire_env_lock(|| {}),
         };
         for key in keys {
             guard.snapshot(key);
@@ -105,7 +81,7 @@ impl EnvGuard {
     pub(crate) fn read_lock() -> Self {
         Self {
             prev: Vec::new(),
-            _lock: acquire_env_lock(),
+            _lock: acquire_env_lock(|| {}),
         }
     }
 
@@ -119,9 +95,7 @@ impl Drop for EnvGuard {
         for (key, prev) in self.prev.drain(..).rev() {
             restore_or_remove(key, prev);
         }
-        if self._lock.is_some() {
-            ENV_LOCK_HELD.with(|held| held.set(false));
-        }
+        release_env_lock(self._lock.is_some());
     }
 }
 
@@ -154,6 +128,71 @@ pub(crate) fn path_prepended(dir: &Path) -> EnvGuard {
     )
     .expect("join test PATH");
     guard.and_set("PATH", path)
+}
+
+/// A pin whose runtime is a script that logs its argv to `calls`, prints `stderr` and exits `code`.
+pub(crate) fn fake_sandbox_pin(
+    dir: &Path,
+    container_id: &str,
+    code: i32,
+    stderr: &str,
+) -> (crate::session::SandboxPin, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let calls = dir.join("runtime-calls");
+    let program = dir.join("fake-runtime");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho '{stderr}' >&2\nexit {code}\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pin = crate::session::SandboxPin {
+        runtime: crate::containers::RuntimeExecutionSnapshot {
+            kind: crate::session::ContainerRuntimeName::Docker,
+            program,
+            cwd: dir.to_path_buf(),
+            endpoint: "fake://runtime".into(),
+            local_mounts: true,
+            routing: Vec::new(),
+            global_arguments: Vec::new(),
+        },
+        container_id: container_id.into(),
+    };
+    (pin, calls)
+}
+
+/// Writes an executable stub named `name` into `dir`, for a structured create to find
+/// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
+pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let stub = dir.join(name);
+    std::fs::write(&stub, "#!/bin/sh\n").expect("write stub adapter");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+        .expect("make stub adapter executable");
+}
+
+/// Puts a stub `claude-agent-acp` on the configured `environment` PATH, ahead of the
+/// inherited one, so a structured `claude` create passes the adapter check without the
+/// real adapter. Call after isolating the app dir; keep the directory alive.
+pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
+    let bin = tempfile::tempdir().expect("stub adapter dir");
+    write_stub_adapter(bin.path(), "claude-agent-acp");
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .expect("join PATH");
+    crate::session::config::update_config(|config| {
+        config.environment = vec![format!("PATH={}", path.to_string_lossy())];
+    })
+    .expect("configure the stub adapter's PATH");
+    bin
 }
 
 pub(crate) fn install_login_shell_path_command(root: &Path, name: &str, script: &str) -> EnvGuard {
@@ -189,7 +228,7 @@ pub(crate) struct TieWorkdirToNameGuard {
 
 impl TieWorkdirToNameGuard {
     pub(crate) fn set(enabled: bool) -> Self {
-        let lock = acquire_env_lock();
+        let lock = acquire_env_lock(|| {});
         let previous = super::config::load_config()
             .ok()
             .flatten()
@@ -218,9 +257,7 @@ impl Drop for TieWorkdirToNameGuard {
                 "failed to restore tie_workdir_to_name after test: {error}"
             );
         }
-        if self._lock.is_some() {
-            ENV_LOCK_HELD.with(|held| held.set(false));
-        }
+        release_env_lock(self._lock.is_some());
     }
 }
 
@@ -252,9 +289,11 @@ fn restore_or_remove(key: &str, prev: Option<OsString>) {
     // call as long as no other thread is concurrently reading or writing
     // the same env key. The invariant is enforced by:
     //   1. Every `EnvGuard` (and `AppDirGuard`, which delegates to it)
-    //      holds [`ENV_LOCK`] for its whole lifetime, so the whole call
-    //      sequence (snapshot -> set_var -> test body -> Drop ->
-    //      restore_or_remove) is linearized against every other guard in
+    //      holds `crate::test_env_lock::ENV_LOCK`, the single lock for the
+    //      whole process, shared with the server's `RuntimeEnvGuard`, for
+    //      its whole lifetime, so the whole call sequence (snapshot ->
+    //      set_var -> test body -> Drop -> restore_or_remove) is linearized
+    //      against every other guard in
     //      the process. This is structural, not annotation-dependent: it
     //      no longer matters whether a call site carries `#[serial]` or a
     //      matching `serial_test::serial(...)` group, because the mutex
@@ -279,7 +318,8 @@ fn restore_or_remove(key: &str, prev: Option<OsString>) {
 }
 
 pub(crate) fn isolate_app_dir() -> AppDirGuard {
-    let temp_home = TempDir::new().expect("create tempdir for AppDirGuard");
+    // Private Unix sockets must fit Darwin's sockaddr_un even when TMPDIR is long.
+    let temp_home = TempDir::new_in("/tmp").expect("create tempdir for AppDirGuard");
     let path = temp_home.path().to_path_buf();
     install_env_vars(path, Some(temp_home))
 }
@@ -387,6 +427,80 @@ impl LogCapture {
     }
 }
 
+/// A launch-owed terminal handoff: it blocks lifecycle claims without any reservation.
+pub(crate) fn launch_owed_handoff(
+    row: &crate::session::Instance,
+) -> crate::session::TerminalHandoffIntent {
+    crate::session::TerminalHandoffIntent {
+        id: uuid::Uuid::new_v4(),
+        profile: "default".into(),
+        profile_identity: (0, 0),
+        generation: row.lifecycle_generation,
+        target_generation: row.lifecycle_generation,
+        stage: crate::session::TerminalHandoffStage::TerminalLaunchOwed,
+        context: crate::session::TerminalHandoffContext::Discard,
+        source_acp_session_id: None,
+        source_event_seq: 0,
+        final_event_seq: None,
+        source_conversation: row.conversation_state(),
+        runner: crate::session::purge_owners::RunnerCapture::Unresolved {
+            error: "retained original authority".into(),
+        },
+        unborn_fence: None,
+        terminal: None,
+        launch_required: true,
+        launch_started: false,
+        launch: None,
+    }
+}
+
+/// Installs an approved API 21 declaration that takes OMP's listing the way a
+/// plugin release supersedes the bundled fallback. Bind an isolated app
+/// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_omp_takeover(command: &str) {
+    let manifest = format!(
+        r#"
+id = "acme.omp-cutover"
+name = "OMP cutover"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "omp"
+command = "{command}"
+
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#
+    );
+    let dir = crate::plugin::plugins_dir()
+        .unwrap()
+        .join("acme.omp-cutover");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+    crate::session::update_config(|config| {
+        config.plugins.insert(
+            "acme.omp-cutover".into(),
+            crate::session::PluginConfig {
+                grant: Some(crate::session::CapabilityGrant {
+                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
+                    capabilities: Vec::new(),
+                    granted_at: chrono::Utc::now(),
+                }),
+                ..crate::session::PluginConfig::default()
+            },
+        );
+    })
+    .unwrap();
+    crate::plugin::reload_registry();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,18 +528,6 @@ mod tests {
                 _guard: guard,
             }
         }
-    }
-
-    thread_local! {
-        static LOCK_WAITING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
-    }
-
-    pub(super) fn report_env_lock_contention() {
-        LOCK_WAITING.with_borrow_mut(|waiting| {
-            if let Some(waiting) = waiting.take() {
-                let _ = waiting.send(());
-            }
-        });
     }
 
     #[test]
@@ -464,7 +566,7 @@ mod tests {
             let (contended, observed, exclusive) = std::thread::scope(|scope| {
                 let shim = shim.path();
                 let reader = scope.spawn(move || {
-                    LOCK_WAITING.with_borrow_mut(|waiting| *waiting = Some(waiting_tx));
+                    crate::test_env_lock::observe_env_lock_contention(waiting_tx);
                     let _guard = if derive_path {
                         path_prepended(shim)
                     } else {
@@ -476,10 +578,7 @@ mod tests {
                 let contended = waiting_rx.recv_timeout(Duration::from_secs(30));
                 drop(writer);
                 let observed = observed_rx.recv_timeout(Duration::from_secs(30));
-                let exclusive = matches!(
-                    ENV_LOCK.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                );
+                let exclusive = crate::test_env_lock::env_lock_is_held_elsewhere();
                 drop(release_tx);
                 reader.join().unwrap();
                 (contended, observed, exclusive)

@@ -37,6 +37,11 @@ impl HomeView {
         Self::persist_app_state("list width", |s| s.home_list_width = Some(width));
     }
 
+    pub(super) fn save_list_height(&self) {
+        let height = self.list_height;
+        Self::persist_app_state("list height", |s| s.home_list_height = height);
+    }
+
     /// Group paths that currently exist under `key`, across all profiles so
     /// switching profile never prunes another profile's collapse state.
     fn known_group_paths(&self, key: impl Fn(&Instance) -> String) -> HashSet<String> {
@@ -90,10 +95,29 @@ impl HomeView {
         Self::persist_app_state("org group collapsed", |s| s.org_group_collapsed = collapsed);
     }
 
+    pub(super) fn save_status_group_collapsed(&self) {
+        // Status groups are the fixed status set, so a bucket whose sessions all
+        // archived keeps its collapse state instead of reloading expanded.
+        let known = crate::session::Status::attention_order()
+            .into_iter()
+            .map(|status| status.wire_str().to_string())
+            .collect();
+        let collapsed = Self::collapsed_known_paths(&self.status_group_collapsed, known);
+        Self::persist_app_state("status group collapsed", |s| {
+            s.status_group_collapsed = collapsed
+        });
+    }
+
     pub fn toggle_preview_info(&mut self) {
         self.show_preview_info = !self.show_preview_info;
         let show = self.show_preview_info;
         Self::persist_app_state("preview info", |s| s.show_preview_info = Some(show));
+    }
+
+    pub fn toggle_split_terminal(&mut self) {
+        self.split_terminal = !self.split_terminal;
+        let split = self.split_terminal;
+        Self::persist_app_state("split terminal", |s| s.home_split_terminal = Some(split));
     }
 
     /// Forget one session's passive-resize bookkeeping so the next render

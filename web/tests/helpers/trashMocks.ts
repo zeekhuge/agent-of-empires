@@ -1,6 +1,7 @@
 // Session/workspace trash mocks: the sessions list plus the trash, restore and
 // workspace-DELETE endpoints the Trash panel drives.
 
+import { randomUUID } from "node:crypto";
 import { expect, type Locator, type Page } from "@playwright/test";
 import { mockSessionShellApis, mockStaticApis } from "./apiMocks";
 import { sessionResponse } from "./sessions";
@@ -19,6 +20,14 @@ export interface TrashSession {
   /** A cleanup flag reaches the DELETE only when the session flag and its cleanup_defaults entry are both set. */
   cleanableWorktree?: boolean;
   sandboxed?: boolean;
+  pendingTrash?: boolean;
+}
+
+interface TrashState extends TrashSession {
+  createdAt: string;
+  trashedAt: string | null;
+  trashLifecycleId: string | null;
+  lifecycleGeneration: number;
 }
 
 export interface DeleteBody {
@@ -39,13 +48,15 @@ export interface TrashHandle {
 
 export interface TrashMockOptions {
   failDeleteIds?: string[];
+  /** Ids another lifecycle operation holds: reported under `busy`, never deleted. */
+  busyDeleteIds?: string[];
   /** Mirror the server's owner-last teardown: reorder ids and abort on the first failure. */
   ownerLast?: boolean;
   /** Slice the sidebar by group_path instead of repo. */
   groupAxis?: boolean;
 }
 
-function sessionPayload(s: TrashSession) {
+function sessionPayload(s: TrashState) {
   const cleanable = s.cleanableWorktree ?? false;
   const sandboxed = s.sandboxed ?? false;
   return sessionResponse({
@@ -59,7 +70,17 @@ function sessionPayload(s: TrashSession) {
     is_sandboxed: sandboxed,
     has_cleanable_worktree: cleanable,
     has_managed_worktree: false,
-    trashed_at: s.trashed ? new Date().toISOString() : null,
+    created_at: s.createdAt,
+    trashed_at: s.trashedAt,
+    trash_lifecycle_id: s.trashLifecycleId,
+    lifecycle_generation: s.lifecycleGeneration,
+    lifecycle_reservation: s.pendingTrash
+      ? {
+          op: "trash",
+          generation: s.lifecycleGeneration,
+          at: new Date(Date.parse(s.createdAt) - 3_600_000).toISOString(),
+        }
+      : null,
     cleanup_defaults: {
       delete_to_trash: s.deleteToTrash ?? true,
       delete_worktree: cleanable,
@@ -81,8 +102,22 @@ export async function installTrashMocks(
     deleteBodies: [],
     failTrash: false,
   };
-  const state = new Map(sessions.map((s) => [s.id, s]));
+  const createdAt = new Date().toISOString();
+  const state = new Map<string, TrashState>(
+    sessions.map((s) => [
+      s.id,
+      {
+        ...s,
+        createdAt,
+        trashedAt: s.trashed ? createdAt : null,
+        trashLifecycleId: s.trashed ? randomUUID() : null,
+        lifecycleGeneration: s.trashed ? 1 : 0,
+      },
+    ]),
+  );
   const failDelete = new Set(opts.failDeleteIds ?? []);
+  const busyDelete = new Set(opts.busyDeleteIds ?? []);
+  let revision = 1;
 
   if (opts.groupAxis) {
     await page.addInitScript(() => {
@@ -98,10 +133,13 @@ export async function installTrashMocks(
   await mockStaticApis(page);
   await mockSessionShellApis(page);
 
-  await page.route("**/api/sessions", (r) => {
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
     const live = sessions.filter((s) => !handle.deletedIds.includes(s.id)).map((s) => sessionPayload(state.get(s.id)!));
-    return r.fulfill({ json: { sessions: live, workspace_ordering: [] } });
+    return r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) },
+      json: { sessions: live, workspace_ordering: [] },
+    });
   });
 
   for (const s of sessions) {
@@ -113,9 +151,21 @@ export async function installTrashMocks(
         if (r.request().method() !== "POST") return r.fulfill({ status: 400 });
         log.push(s.id);
         if (trashed && handle.failTrash) return r.fulfill({ status: 500, body: "boom" });
-        const next = { ...state.get(s.id)!, trashed };
+        const previous = state.get(s.id)!;
+        const next = {
+          ...previous,
+          trashed,
+          pendingTrash: trashed && previous.pendingTrash,
+          trashedAt: trashed ? new Date().toISOString() : null,
+          trashLifecycleId: trashed ? randomUUID() : null,
+          lifecycleGeneration: previous.lifecycleGeneration + 1,
+        };
         state.set(s.id, next);
-        return r.fulfill({ json: sessionPayload(next) });
+        revision += 1;
+        return r.fulfill({
+          headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) },
+          json: sessionPayload(next),
+        });
       });
     }
   }
@@ -130,7 +180,13 @@ export async function installTrashMocks(
     const ordered = opts.ownerLast && ids.length > 0 ? [...ids.slice(1), ids[0]!] : ids;
     const deleted: string[] = [];
     const failed: Array<{ id: string; error: string }> = [];
+    const busy: Array<{ id: string; error: string }> = [];
     for (const id of ordered) {
+      if (busyDelete.has(id)) {
+        busy.push({ id, error: "busy with restore" });
+        if (opts.ownerLast) break;
+        continue;
+      }
       if (failDelete.has(id)) {
         failed.push({ id, error: "worktree locked" });
         if (opts.ownerLast) break;
@@ -147,7 +203,23 @@ export async function installTrashMocks(
         json: { error: "deletion_failed", message: failed.map((f) => f.error).join("; "), failed },
       });
     }
-    return r.fulfill({ json: { status: failed.length ? "partial" : "deleted", deleted, failed, messages: [] } });
+    // Like the server: nothing completed and only Busy blocked it is a 409.
+    if (deleted.length === 0 && failed.length === 0 && busy.length > 0) {
+      return r.fulfill({
+        status: 409,
+        json: { error: "lifecycle_busy", message: "Sessions are busy with another operation", busy },
+      });
+    }
+    if (deleted.length > 0) revision += 1;
+    return r.fulfill({
+      json: {
+        status: failed.length || busy.length ? "partial" : "deleted",
+        deleted,
+        failed,
+        busy,
+        messages: [],
+      },
+    });
   });
 
   return handle;

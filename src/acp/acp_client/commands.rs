@@ -1,7 +1,7 @@
 //! The command channel the connection task pumps, and how each connection
 //! attempt reaches its agent.
 
-use agent_client_protocol::schema::v1::ContentBlock;
+use agent_client_protocol::v1::schema::ContentBlock;
 use tokio::sync::oneshot;
 
 use super::delete::DeleteSessionOutcome;
@@ -14,6 +14,12 @@ pub(super) enum ClientCmd {
     /// forwards them to `session/prompt`. See #1000.
     Prompt(Vec<ContentBlock>),
     Cancel,
+    /// `session/cancel` for one subagent session. Answers whether it was sent:
+    /// false when the child is unknown or did not advertise `cancel`.
+    CancelChild {
+        session_id: String,
+        respond_to: oneshot::Sender<bool>,
+    },
     /// Force-stop now: end the in-flight turn with `user_forced` and let
     /// the drain task kill the worker process group + respawn. See #1727.
     ForceStop,
@@ -25,6 +31,8 @@ pub(super) enum ClientCmd {
     SetConfigOption {
         config_id: String,
         value: String,
+        /// A `model_config` pick that a conversation reset must re-send.
+        remember: bool,
     },
     /// Send the experimental `session/delete` RPC for the given ACP
     /// session id and report the outcome via `respond_to`. Issued by
@@ -58,6 +66,8 @@ pub(super) enum ClientCmd {
     /// `Supervisor::attach` once, right after the connection is up, so
     /// tracking resumes instead of the panel showing them as detached.
     ResumeBackgroundTailing(Vec<(String, String)>),
+    /// Re-tail the exact background task launches a previous daemon left open.
+    ResumeTaskTailing(Vec<crate::acp::state::BackgroundTaskLaunch>),
     #[cfg(test)]
     FlushForTest(oneshot::Sender<()>),
     CloseSession(oneshot::Sender<super::close::CloseSessionOutcome>),
@@ -79,9 +89,14 @@ pub(super) enum ConnectMode {
         /// advertises the fork capability, the handshake sends
         /// `session/fork` instead of `session/new` / `session/load`.
         fork_from: Option<String>,
+        /// A conversation existed before this launch, even without a stored id.
+        prior_conversation: bool,
     },
     Resume {
         acp_session_id: String,
         in_flight_turn: bool,
+        /// Confirmation deadline for recovery of the same verified runner.
+        /// Once confirmed, replay and silence belong to the runner's live turn.
+        live_recovery: Option<tokio::time::Instant>,
     },
 }

@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use rusqlite::{params, OptionalExtension};
 
-use super::{decode, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS};
+use super::{
+    decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+};
 use crate::acp::approvals::{Approval, Nonce};
-use crate::acp::state::{Event, Plan};
+use crate::acp::state::{BackgroundTaskLaunch, Event, Plan, SubagentRecord, WorkflowAgents};
 use crate::events;
 
 /// A background agent silent this long without completing no longer holds a turn open.
@@ -49,11 +51,83 @@ const UNRESOLVED_BACKGROUND_AGENT_WHERE: &str = "
        )
      ORDER BY seq ASC";
 
+const UNRESOLVED_BACKGROUND_TASKS_SQL: &str =
+    "SELECT json_extract(started.event_json, '$.BackgroundTaskStarted.task_id') AS task_id,
+            json_extract(started.event_json, '$.BackgroundTaskStarted.tool_call_id'),
+            json_extract(started.event_json, '$.BackgroundTaskStarted.workflow')
+     FROM acp_events AS started
+     WHERE started.session_id = ?1
+       AND started.discriminant = 'BackgroundTaskStarted'
+       AND json_extract(started.event_json, '$.BackgroundTaskStarted.task_id') IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM acp_events AS later
+           WHERE later.session_id = ?1
+             AND later.discriminant = 'BackgroundTaskStarted'
+             AND later.seq > started.seq
+             AND json_extract(later.event_json, '$.BackgroundTaskStarted.task_id') =
+                 json_extract(started.event_json, '$.BackgroundTaskStarted.task_id')
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM acp_events AS finished
+           WHERE finished.session_id = ?1
+             AND finished.discriminant = 'BackgroundTaskFinished'
+             AND finished.seq > started.seq
+             AND json_extract(finished.event_json, '$.BackgroundTaskFinished.task_id') =
+                 json_extract(started.event_json, '$.BackgroundTaskStarted.task_id')
+       )
+     ORDER BY started.seq ASC";
+
+/// Each subagent's latest snapshot, where it is still working. An
+/// `AgentSwitched` drops the children announced before it. SQLite takes the
+/// bare `event_json` from the `MAX(seq)` row of each group.
+const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
+     FROM (SELECT event_json, MAX(seq) AS seq
+           FROM acp_events
+           WHERE session_id = ?1
+             AND discriminant = 'SubagentUpdated'
+             AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                 WHERE session_id = ?1
+                                   AND discriminant = 'AgentSwitched'), 0)
+           GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS latest
+     WHERE json_extract(latest.event_json, '$.SubagentUpdated.subagent.state')
+           IN ('running', 'requires_action')
+     ORDER BY latest.seq ASC";
+
+/// The agents of workflow run `run_id` the log has launched, and those of
+/// them it has completed.
+fn workflow_agents(conn: &rusqlite::Connection, session_id: &str, run_id: &str) -> WorkflowAgents {
+    let what = "workflow_agents";
+    let ids = |sql: &str| -> std::collections::HashSet<String> {
+        let Some(mut stmt) = logged(conn.prepare_cached(sql), what, session_id) else {
+            return Default::default();
+        };
+        let rows = stmt.query_map(params![session_id, run_id], |row| row.get::<_, String>(0));
+        logged(rows, what, session_id)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    const LAUNCHED: &str = "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id')
+         FROM acp_events
+         WHERE session_id = ?1
+           AND discriminant = 'BackgroundAgentLaunched'
+           AND json_extract(event_json, '$.BackgroundAgentLaunched.workflow.run_id') = ?2";
+    WorkflowAgents {
+        launched: ids(LAUNCHED),
+        completed: ids(&format!(
+            "SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
+             FROM acp_events
+             WHERE session_id = ?1
+               AND discriminant = 'BackgroundAgentCompleted'
+               AND json_extract(event_json, '$.BackgroundAgentCompleted.agent_id') IN ({LAUNCHED})"
+        )),
+    }
+}
+
 impl EventStore {
     pub fn latest_plan(&self, session_id: &str) -> Option<Plan> {
         let (_, json) =
             events::latest_by_discriminant(&self.conn(), &self.schema, session_id, "PlanUpdated")?;
-        match decode(&json)? {
+        match decode_logged(&json, session_id, "latest_plan")? {
             Event::PlanUpdated { plan } => Some(plan),
             _ => None,
         }
@@ -67,7 +141,7 @@ impl EventStore {
             session_id,
             "PromptCapabilities",
         )?;
-        match decode(&json)? {
+        match decode_logged(&json, session_id, "latest_prompt_capabilities")? {
             Event::PromptCapabilities {
                 image,
                 audio,
@@ -92,38 +166,6 @@ impl EventStore {
         )
     }
 
-    /// Latest event the sidebar status derivation cares about.
-    pub fn latest_seed_status_event(&self, session_id: &str) -> Option<Event> {
-        let json: String = logged(
-            self.conn()
-                .query_row(
-                    "SELECT event_json FROM acp_events
-                     WHERE session_id = ?1
-                       AND (json_extract(event_json, '$.UserPromptSent') IS NOT NULL
-                         OR json_extract(event_json, '$.ApprovalRequested') IS NOT NULL
-                         OR json_extract(event_json, '$.ApprovalResolved') IS NOT NULL
-                         OR json_extract(event_json, '$.ElicitationRequested') IS NOT NULL
-                         OR json_extract(event_json, '$.ElicitationResolved') IS NOT NULL
-                         OR json_extract(event_json, '$.Stopped') IS NOT NULL
-                         OR json_extract(event_json, '$.RateLimitAutoResumed') IS NOT NULL
-                         OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL
-                         OR json_extract(event_json, '$.AgentMessageChunk') IS NOT NULL
-                         OR json_extract(event_json, '$.ToolCallStarted') IS NOT NULL
-                         -- A unit variant serializes as a bare JSON string.
-                         OR event_json = '\"ThinkingStarted\"')
-                     ORDER BY seq DESC
-                     LIMIT 1",
-                    params![session_id],
-                    |row| row.get(0),
-                )
-                .optional(),
-            "latest_seed_status_event query",
-            session_id,
-        )
-        .flatten()?;
-        decode(&json)
-    }
-
     /// Text of the session's first `UserPromptSent`.
     pub fn first_user_prompt(&self, session_id: &str) -> Option<String> {
         let json: String = logged(
@@ -142,7 +184,7 @@ impl EventStore {
             session_id,
         )
         .flatten()?;
-        match decode(&json)? {
+        match decode_logged(&json, session_id, "first_user_prompt")? {
             Event::UserPromptSent { text, .. } => Some(text),
             _ => None,
         }
@@ -165,12 +207,15 @@ impl EventStore {
         );
         let mut first_prompt: Option<String> = None;
         let mut agent = String::new();
-        for event in rows.iter().filter_map(|json| decode(json)) {
+        for event in rows
+            .iter()
+            .filter_map(|json| decode_logged(json, session_id, "first_turn_context"))
+        {
             match event {
                 Event::UserPromptSent { text, .. } if first_prompt.is_none() => {
                     first_prompt = Some(text);
                 }
-                Event::AgentMessageChunk { text }
+                Event::AgentMessageChunk { text, .. }
                     if first_prompt.is_some() && agent.len() < max_agent_bytes =>
                 {
                     agent.push_str(&text);
@@ -230,6 +275,102 @@ impl EventStore {
         )
     }
 
+    /// Task ids of `BackgroundTaskStarted` events with no later
+    /// `BackgroundTaskFinished`, for the same dead-worker detach as
+    /// [`Self::unresolved_background_agent_ids`].
+    pub fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
+        query_strings(
+            &self.conn(),
+            UNRESOLVED_BACKGROUND_TASKS_SQL,
+            "unresolved_background_task_ids",
+            session_id,
+        )
+    }
+
+    /// Subagents whose latest snapshot is still working, for the dead-worker
+    /// close-out.
+    pub fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        query_strings(
+            &self.conn(),
+            OPEN_SUBAGENTS_SQL,
+            "open_subagents",
+            session_id,
+        )
+        .iter()
+        .filter_map(
+            |json| match decode_logged(json, session_id, "open_subagents")? {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                _ => None,
+            },
+        )
+        .collect()
+    }
+
+    /// `None` when the query failed.
+    fn has_open_subagent(&self, session_id: &str) -> Option<bool> {
+        logged(
+            self.conn()
+                .prepare_cached(OPEN_SUBAGENTS_SQL)
+                .and_then(|mut statement| statement.exists(params![session_id])),
+            "has_open_subagent",
+            session_id,
+        )
+    }
+
+    pub fn has_unresolved_background_tasks(&self, session_id: &str) -> bool {
+        self.try_has_unresolved_background_tasks(session_id)
+            .unwrap_or(false)
+    }
+
+    /// `None` when the query failed.
+    fn try_has_unresolved_background_tasks(&self, session_id: &str) -> Option<bool> {
+        logged(
+            self.conn()
+                .prepare_cached(UNRESOLVED_BACKGROUND_TASKS_SQL)
+                .and_then(|mut statement| statement.exists(params![session_id])),
+            "has_unresolved_background_tasks",
+            session_id,
+        )
+    }
+
+    pub fn unresolved_background_task_launches(
+        &self,
+        session_id: &str,
+    ) -> Vec<BackgroundTaskLaunch> {
+        let conn = self.conn();
+        let what = "unresolved_background_task_launches";
+        let Some(mut statement) = logged(
+            conn.prepare_cached(UNRESOLVED_BACKGROUND_TASKS_SQL),
+            what,
+            session_id,
+        ) else {
+            return Vec::new();
+        };
+        let rows = statement.query_map(params![session_id], |row| {
+            Ok(BackgroundTaskLaunch {
+                task_id: row.get(0)?,
+                tool_call_id: row.get(1)?,
+                workflow: row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|json| serde_json::from_str(&json).ok()),
+                workflow_agents: WorkflowAgents::default(),
+            })
+        });
+        let mut launches: Vec<BackgroundTaskLaunch> = logged(rows, what, session_id)
+            .map(|rows| {
+                rows.filter_map(|row| logged(row, what, session_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        drop(statement);
+        for launch in &mut launches {
+            if let Some(workflow) = &launch.workflow {
+                launch.workflow_agents = workflow_agents(&conn, session_id, &workflow.run_id);
+            }
+        }
+        launches
+    }
+
     /// The same rows as [`Self::unresolved_background_agent_ids`], carrying
     /// the transcript path a resumed tailer needs. `Supervisor::attach` uses
     /// it to resume tracking a sub-agent that survived the restart instead of
@@ -242,20 +383,24 @@ impl EventStore {
         let what = "unresolved_background_agent_launches";
         let sql = format!(
             "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id'),\
-                    json_extract(event_json, '$.BackgroundAgentLaunched.output_file')\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.output_file'),\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.workflow') IS NOT NULL\
              {UNRESOLVED_BACKGROUND_AGENT_WHERE}"
         );
         let Some(mut stmt) = logged(conn.prepare(&sql), what, session_id) else {
             return Vec::new();
         };
+        // A workflow's agents resume with their run's journal, which owns
+        // their completion (see `acp::workflow_journal`).
         let rows = stmt.query_map(params![session_id], |row| {
-            Ok(UnresolvedBackgroundAgentLaunch {
+            let launch = UnresolvedBackgroundAgentLaunch {
                 agent_id: row.get(0)?,
                 output_file: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            })
+            };
+            Ok((!row.get::<_, bool>(2)?).then_some(launch))
         });
         logged(rows, what, session_id)
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .map(|rows| rows.filter_map(|r| r.ok().flatten()).collect())
             .unwrap_or_default()
     }
 
@@ -278,10 +423,12 @@ impl EventStore {
             session_id,
         )
         .iter()
-        .filter_map(|json| match decode(json)? {
-            Event::ApprovalRequested { approval } => Some(approval),
-            _ => None,
-        })
+        .filter_map(
+            |json| match decode_logged(json, session_id, "pending_approval_requests")? {
+                Event::ApprovalRequested { approval } => Some(approval),
+                _ => None,
+            },
+        )
         .collect()
     }
 
@@ -307,9 +454,73 @@ impl EventStore {
         .collect()
     }
 
-    /// True while the latest `UserPromptSent` has no terminal event, or a
-    /// background agent it launched is still reporting and has not completed.
-    pub fn has_in_flight_turn(&self, session_id: &str) -> bool {
+    /// Turn output after the latest `Stopped`: a turn the agent started itself
+    /// (a Monitor or background finish woke it), which opens with no
+    /// `UserPromptSent`. The between-prompt watchdog ends such a turn with a
+    /// `Stopped` once it goes quiet.
+    pub(crate) fn has_open_agent_turn(&self, session_id: &str) -> Option<bool> {
+        logged(
+            self.conn().query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant IN ('AgentMessageChunk', 'AgentThoughtChunk', 'ToolCallStarted', 'ThinkingStarted')
+                       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                           WHERE session_id = ?1
+                                             AND discriminant = 'Stopped'), 0))",
+                params![session_id],
+                |row| row.get::<_, bool>(0),
+            ),
+            "has_open_agent_turn query",
+            session_id,
+        )
+    }
+
+    /// True while a turn is open: an in-flight prompt, background work, or a turn
+    /// the agent started itself. `None` when a query failed, which callers that
+    /// would stop live work must read as busy.
+    pub fn has_open_turn(&self, session_id: &str) -> Option<bool> {
+        if self.try_in_flight_turn(session_id)? {
+            return Some(true);
+        }
+        self.has_open_agent_turn(session_id)
+    }
+
+    /// True while the agent process holds work a replacement would lose: an open
+    /// turn, a working subagent, or a recent background finish the agent has not
+    /// yet answered with a turn. `None` when a query failed.
+    pub fn holds_live_work(&self, session_id: &str) -> Option<bool> {
+        if self.has_open_turn(session_id)? || self.has_open_subagent(session_id)? {
+            return Some(true);
+        }
+        self.has_unhandled_finish(session_id)
+    }
+
+    /// A background task or agent finished after the latest `Stopped`, so the
+    /// agent's follow-up turn is still pending. Old finishes expire so a turn
+    /// that never came cannot hold the runner forever.
+    fn has_unhandled_finish(&self, session_id: &str) -> Option<bool> {
+        let stale_cutoff = chrono::Utc::now().timestamp_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
+        logged(
+            self.conn().query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                       AND created_at >= ?2
+                       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                           WHERE session_id = ?1
+                                             AND discriminant = 'Stopped'), 0))",
+                params![session_id, stale_cutoff],
+                |row| row.get::<_, bool>(0),
+            ),
+            "has_unhandled_finish query",
+            session_id,
+        )
+    }
+
+    /// `Some(None)` when no prompt exists, `None` when a query failed.
+    fn latest_prompt_state(&self, session_id: &str) -> Option<Option<bool>> {
         let conn = self.conn();
         let prompt_seq = logged(
             conn.query_row(
@@ -319,14 +530,13 @@ impl EventStore {
                 params![session_id],
                 |row| row.get::<_, Option<i64>>(0),
             ),
-            "has_in_flight_turn prompt query",
+            "main_turn_state prompt query",
             session_id,
-        )
-        .flatten();
+        )?;
         let Some(prompt_seq) = prompt_seq else {
-            return false;
+            return Some(None);
         };
-        let Some(terminator) = logged(
+        let terminator = logged(
             conn.query_row(
                 "SELECT MIN(seq) FROM acp_events
                  WHERE session_id = ?1
@@ -336,14 +546,28 @@ impl EventStore {
                 params![session_id, prompt_seq],
                 |row| row.get::<_, Option<i64>>(0),
             ),
-            "has_in_flight_turn terminator query",
+            "main_turn_state terminator query",
             session_id,
-        ) else {
-            return false;
-        };
-        if terminator.is_none() {
-            return true;
+        )?;
+        Some(Some(terminator.is_none()))
+    }
+
+    /// True while a main turn, background task, or recently reporting background agent is open.
+    pub fn has_in_flight_turn(&self, session_id: &str) -> bool {
+        self.try_in_flight_turn(session_id).unwrap_or(false)
+    }
+
+    /// [`Self::has_in_flight_turn`], or `None` when any constituent query failed.
+    pub(crate) fn try_in_flight_turn(&self, session_id: &str) -> Option<bool> {
+        if self.try_has_unresolved_background_tasks(session_id)? {
+            return Some(true);
         }
+        match self.latest_prompt_state(session_id)? {
+            None => return Some(false),
+            Some(true) => return Some(true),
+            Some(false) => {}
+        }
+        let conn = self.conn();
         let stale_cutoff = chrono::Utc::now().timestamp_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
         let bg_in_flight: i64 = logged(
             conn.query_row(
@@ -373,9 +597,8 @@ impl EventStore {
             ),
             "has_in_flight_turn bg-agent query",
             session_id,
-        )
-        .unwrap_or(0);
-        bg_in_flight > 0
+        )?;
+        Some(bg_in_flight > 0)
     }
 
     /// Read the inputs the terminal-repair pass decides on.
@@ -419,7 +642,7 @@ impl EventStore {
         .flatten()?;
         Some(TerminalRepairProbe {
             latest_seq: latest_seq as u64,
-            substantive: decode(&json)?,
+            substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
             substantive_at_ms,
         })
     }
@@ -474,7 +697,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::acp::approvals::ApprovalDecision;
-    use crate::acp::state::BackgroundAgentStatus;
+    use crate::acp::state::{BackgroundAgentStatus, WorkflowLaunch, WorkflowRef};
 
     #[test]
     fn first_prompt_and_first_turn_context() {
@@ -557,9 +780,7 @@ mod tests {
             last_text: None,
             at: chrono::Utc::now(),
         };
-        let startup_error = Event::AgentStartupError {
-            message: "boom".into(),
-        };
+        let startup_error = Event::startup_error("boom");
         // (events, in flight)
         let cases = [
             (vec![], false),
@@ -623,6 +844,209 @@ mod tests {
     }
 
     #[test]
+    fn a_background_finish_holds_live_work_until_the_agent_answers() {
+        let (_tmp, store) = open_store(1000);
+        let started = Event::BackgroundTaskStarted {
+            task_id: "t".into(),
+            tool_call_id: None,
+            description: "sleep".into(),
+            workflow: None,
+            started_at: None,
+        };
+        let finished = Event::BackgroundTaskFinished {
+            task_id: "t".into(),
+            ended_at: None,
+        };
+        // (events, holds live work)
+        let cases = [
+            (vec![user_prompt("go"), stopped("prompt_complete")], false),
+            (
+                vec![
+                    user_prompt("go"),
+                    started.clone(),
+                    stopped("prompt_complete"),
+                    finished.clone(),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    started,
+                    stopped("prompt_complete"),
+                    finished,
+                    agent_chunk("done"),
+                    stopped("prompt_complete"),
+                ],
+                false,
+            ),
+        ];
+        for (i, (events, holds)) in cases.into_iter().enumerate() {
+            let id = format!("s-{i}");
+            record_from(&store, &id, 1, events);
+            assert_eq!(store.holds_live_work(&id), Some(holds), "case {i}");
+        }
+    }
+
+    /// A child's latest snapshot decides; a switch drops the old agent's children.
+    #[test]
+    fn a_working_child_holds_live_work_until_it_idles() {
+        use crate::acp::state::SubagentState;
+        let (_tmp, store) = open_store(1000);
+        let child = |id: &str, state| Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: id.into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: Some("msg-1".into()),
+                title: None,
+                description: None,
+                state,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+            },
+            at: chrono::Utc::now(),
+        };
+        let switched = Event::AgentSwitched {
+            from: "claude".into(),
+            to: "codex".into(),
+            reason: "user".into(),
+        };
+        let root_done = || [user_prompt("go"), stopped("end_turn")];
+        // (events after the root's terminal, holds live work)
+        let cases = [
+            (vec![child("a", SubagentState::Running)], true),
+            (vec![child("a", SubagentState::RequiresAction)], true),
+            (vec![child("a", SubagentState::Unknown)], false),
+            (
+                vec![
+                    child("a", SubagentState::Running),
+                    child("a", SubagentState::Idle),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    child("a", SubagentState::Running),
+                    child("b", SubagentState::Idle),
+                ],
+                true,
+            ),
+            (vec![child("a", SubagentState::Running), switched], false),
+        ];
+        for (i, (events, holds)) in cases.into_iter().enumerate() {
+            let id = format!("c-{i}");
+            record_from(&store, &id, 1, root_done().into_iter().chain(events));
+            assert_eq!(store.holds_live_work(&id), Some(holds), "case {i}");
+        }
+    }
+
+    /// An agent-initiated turn (a Monitor or background finish waking the
+    /// agent) opens with no `UserPromptSent`, so only its own events show it.
+    #[test]
+    fn an_agent_initiated_turn_without_a_stop_is_open_work() {
+        let (_tmp, store) = open_store(1000);
+        let tool_call = || Event::ToolCallStarted {
+            tool_call: crate::acp::state::ToolCall {
+                id: "t".into(),
+                name: "Bash".into(),
+                kind: "execute".into(),
+                args_preview: "{}".into(),
+                prompt: None,
+                started_at: chrono::Utc::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        };
+        // (events, open work)
+        let cases = [
+            (vec![user_prompt("go"), stopped("prompt_complete")], false),
+            (
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    agent_chunk("woken"),
+                    tool_call(),
+                ],
+                true,
+            ),
+            // Text thinking is the only output of a thought-only turn.
+            (
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    Event::AgentThoughtChunk {
+                        text: "hmm".into(),
+                        message_id: None,
+                    },
+                ],
+                true,
+            ),
+            (
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    agent_chunk("woken"),
+                    tool_call(),
+                    stopped("agent_idle"),
+                ],
+                false,
+            ),
+        ];
+        for (i, (events, open)) in cases.into_iter().enumerate() {
+            let id = format!("s-{i}");
+            record_from(&store, &id, 1, events);
+            assert_eq!(store.holds_live_work(&id), Some(open), "case {i}");
+        }
+    }
+
+    /// A failed query is unknown, never "no live work": every aggregate that
+    /// callers use to protect work reports `None`, and recovers afterwards.
+    #[test]
+    fn a_failed_query_is_unknown_not_idle() {
+        let (_tmp, store) = open_store(1000);
+        record_from(
+            &store,
+            "s",
+            1,
+            vec![user_prompt("go"), stopped("prompt_complete")],
+        );
+        assert_eq!(store.holds_live_work("s"), Some(false));
+
+        store.test_set_unavailable(true);
+        assert_eq!(store.try_in_flight_turn("s"), None);
+        assert_eq!(store.has_open_agent_turn("s"), None);
+        assert_eq!(store.has_open_turn("s"), None);
+        assert_eq!(store.holds_live_work("s"), None);
+        assert!(!store.has_in_flight_turn("s"), "the lossy bool stays false");
+
+        store.test_set_unavailable(false);
+        assert_eq!(store.holds_live_work("s"), Some(false));
+    }
+
+    /// An unhandled finish whose follow-up turn never came does not hold the
+    /// runner forever.
+    #[test]
+    fn an_old_unhandled_finish_no_longer_holds_live_work() {
+        let (_tmp, store) = open_store(1000);
+        let old =
+            chrono::Utc::now().timestamp_millis() - (BACKGROUND_AGENT_STALE_AFTER_MS + 60_000);
+        store.record_at("s", 1, &user_prompt("go"), old).unwrap();
+        store
+            .record_at("s", 2, &stopped("prompt_complete"), old)
+            .unwrap();
+        let finished = Event::BackgroundTaskFinished {
+            task_id: "t".into(),
+            ended_at: None,
+        };
+        store.record_at("s", 3, &finished, old).unwrap();
+        assert_eq!(store.holds_live_work("s"), Some(false));
+    }
+
+    #[test]
     fn snapshot_queries_read_the_latest_event() {
         use crate::acp::state::{PlanStep, PlanStepStatus};
         let (_tmp, store) = open_store(1000);
@@ -670,26 +1094,6 @@ mod tests {
 
         record_from(
             &store,
-            "s-2",
-            1,
-            [
-                user_prompt("go"),
-                stopped("prompt_complete"),
-                agent_chunk("build done"),
-            ],
-        );
-        assert!(matches!(
-            store.latest_seed_status_event("s-2"),
-            Some(Event::AgentMessageChunk { text }) if text == "build done"
-        ));
-        store.record("s-3", 1, &Event::ThinkingStarted).unwrap();
-        assert!(matches!(
-            store.latest_seed_status_event("s-3"),
-            Some(Event::ThinkingStarted)
-        ));
-
-        record_from(
-            &store,
             "s-lifecycle",
             1,
             [
@@ -733,6 +1137,7 @@ mod tests {
                 destructive: false,
                 options: Vec::new(),
                 choice: false,
+                plan: None,
                 requested_at: chrono::Utc::now(),
                 resolved: None,
             },
@@ -853,6 +1258,353 @@ mod tests {
         );
     }
 
+    /// Retention must not erase the start of a long-running task (the open
+    /// work could never be finished at teardown, and a cold fold would lose
+    /// it) nor keep a start whose finish was pruned (it would read open).
+    #[test]
+    fn background_task_lifecycle_survives_the_retention_prune() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+
+        let (_tmp, store) = open_store(3);
+        let task = |id: &str| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: None,
+            description: "sleep".into(),
+            workflow: None,
+            started_at: None,
+        };
+        let chunk = || Event::AgentMessageChunk {
+            text: "x".into(),
+            message_id: None,
+        };
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            store.record("s-1", seq, &event).unwrap();
+        };
+        record(task("open"));
+        record(task("done"));
+        record(Event::BackgroundTaskFinished {
+            task_id: "done".into(),
+            ended_at: None,
+        });
+        // An id reused after its finish: the second start is open and must
+        // outlive the sweep that drops the completed first pair.
+        record(task("reused"));
+        record(Event::BackgroundTaskFinished {
+            task_id: "reused".into(),
+            ended_at: None,
+        });
+        record(task("reused"));
+        record(bg_launched("agent-open", ""));
+        record(bg_launched("agent-done", ""));
+        record(Event::BackgroundAgentCompleted {
+            agent_id: "agent-done".into(),
+            status: BackgroundAgentStatus::Completed,
+            tools: Vec::new(),
+            result: None,
+            warning: None,
+            ended_at: chrono::Utc::now(),
+        });
+        // Enough events for the periodic sweep of completed work to run.
+        for _ in 0..150 {
+            record(chunk());
+        }
+
+        assert_eq!(
+            store.unresolved_background_task_ids("s-1"),
+            ["open".to_string(), "reused".to_string()]
+        );
+        assert_eq!(
+            store.unresolved_background_agent_ids("s-1"),
+            ["agent-open".to_string()]
+        );
+        let lifecycle_rows: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM acp_events WHERE session_id = 's-1' AND discriminant IN
+                 ('BackgroundTaskStarted', 'BackgroundTaskFinished',
+                  'BackgroundAgentLaunched', 'BackgroundAgentCompleted')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            lifecycle_rows, 7,
+            "completed agents age out; recent task pairs stay for the shell panel"
+        );
+        let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        for (seq, event) in store.replay_from("s-1", 0) {
+            state.apply_event(seq, event).unwrap();
+        }
+        assert_eq!(
+            state.background_tasks,
+            ["open".to_string(), "reused".to_string()]
+        );
+    }
+
+    /// A finished shell stays replayable until it falls out of the newest
+    /// `MAX_FINISHED_BACKGROUND_SHELLS`, even past the retention cap.
+    #[test]
+    fn finished_shells_beyond_the_keep_count_age_out_of_the_log() {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_SHELLS;
+
+        let (_tmp, store) = open_store(3);
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            store.record("s-1", seq, &event).unwrap();
+        };
+        let total = MAX_FINISHED_BACKGROUND_SHELLS + 5;
+        for i in 0..total {
+            record(Event::BackgroundTaskStarted {
+                task_id: format!("t{i}"),
+                tool_call_id: None,
+                description: "sleep".into(),
+                workflow: None,
+                started_at: None,
+            });
+            record(Event::BackgroundTaskFinished {
+                task_id: format!("t{i}"),
+                ended_at: None,
+            });
+        }
+        // Open shells newer than every finished one must not use up kept slots.
+        for i in 0..3 {
+            record(Event::BackgroundTaskStarted {
+                task_id: format!("open{i}"),
+                tool_call_id: None,
+                description: "sleep".into(),
+                workflow: None,
+                started_at: None,
+            });
+        }
+        for _ in 0..150 {
+            record(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+
+        let kept: Vec<String> = store
+            .replay_from("s-1", 0)
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                Event::BackgroundTaskStarted { task_id, .. } => Some(task_id),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = (total - MAX_FINISHED_BACKGROUND_SHELLS..total)
+            .map(|i| format!("t{i}"))
+            .chain((0..3).map(|i| format!("open{i}")))
+            .collect();
+        assert_eq!(kept, expected);
+        assert_eq!(store.unresolved_background_task_ids("s-1").len(), 3);
+    }
+
+    /// Workflows share the task events but must not use up the shells' kept
+    /// slots, on replay or in the folded state.
+    #[test]
+    fn finished_workflows_do_not_displace_a_finished_shell() {
+        use crate::acp::state::{
+            AcpSessionId, AcpState, AgentName, WorkflowLaunch, MAX_FINISHED_BACKGROUND_SHELLS,
+        };
+
+        let (_tmp, store) = open_store(3);
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            store.record("s-1", seq, &event).unwrap();
+        };
+        let finish = |id: &str| Event::BackgroundTaskFinished {
+            task_id: id.into(),
+            ended_at: None,
+        };
+        record(Event::BackgroundTaskStarted {
+            task_id: "shell".into(),
+            tool_call_id: None,
+            description: "make build".into(),
+            workflow: None,
+            started_at: None,
+        });
+        record(finish("shell"));
+        for i in 0..MAX_FINISHED_BACKGROUND_SHELLS + 5 {
+            record(Event::BackgroundTaskStarted {
+                task_id: format!("wf{i}"),
+                tool_call_id: Some(format!("call-{i}")),
+                description: "drafts".into(),
+                workflow: Some(WorkflowLaunch {
+                    run_id: format!("wf_{i}"),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: String::new(),
+                }),
+                started_at: None,
+            });
+            record(finish(&format!("wf{i}")));
+        }
+        for _ in 0..150 {
+            record(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+
+        let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        for (seq, event) in store.replay_from("s-1", 0) {
+            state.apply_event(seq, event).unwrap();
+        }
+        assert_eq!(state.background_shells.len(), 1);
+        assert_eq!(state.background_shells[0].command, "make build");
+        assert!(state.background_shells[0].finished);
+        assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_SHELLS);
+    }
+
+    /// Nothing guarantees an adapter task id stays unique for a session, so a
+    /// finish only closes the starts before it.
+    #[test]
+    fn a_reused_task_id_is_open_after_its_earlier_finish() {
+        let (_tmp, store) = open_store(1000);
+        let started = |tool_call_id: &str| Event::BackgroundTaskStarted {
+            task_id: "t".into(),
+            tool_call_id: Some(tool_call_id.into()),
+            description: "sleep".into(),
+            workflow: None,
+            started_at: None,
+        };
+        let finished = || Event::BackgroundTaskFinished {
+            task_id: "t".into(),
+            ended_at: None,
+        };
+        store.record("s-1", 1, &started("toolu_old")).unwrap();
+        assert!(store.has_in_flight_turn("s-1"));
+        store.record("s-1", 2, &finished()).unwrap();
+        assert!(store.unresolved_background_task_ids("s-1").is_empty());
+        assert!(!store.has_in_flight_turn("s-1"));
+        store.record("s-1", 3, &started("toolu_reused")).unwrap();
+        store.record("s-1", 4, &started("toolu_latest")).unwrap();
+        store.record("s-2", 1, &finished()).unwrap();
+        assert_eq!(
+            store.unresolved_background_task_launches("s-1"),
+            [BackgroundTaskLaunch {
+                task_id: "t".into(),
+                tool_call_id: Some("toolu_latest".into()),
+                workflow: None,
+                workflow_agents: WorkflowAgents::default(),
+            }]
+        );
+        assert!(store.has_in_flight_turn("s-1"));
+        assert_eq!(
+            store.unresolved_background_task_ids("s-1"),
+            ["t".to_string()]
+        );
+    }
+
+    #[test]
+    fn unresolved_background_task_ids_skip_finished_tasks() {
+        let (_tmp, store) = open_store(1000);
+        let started = |id: &str| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: None,
+            description: "sleep".into(),
+            workflow: None,
+            started_at: None,
+        };
+        store.record("s-1", 1, &started("t-1")).unwrap();
+        store.record("s-1", 2, &started("t-2")).unwrap();
+        store
+            .record(
+                "s-1",
+                3,
+                &Event::BackgroundTaskFinished {
+                    task_id: "t-1".into(),
+                    ended_at: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.unresolved_background_task_ids("s-1"),
+            ["t-2".to_string()]
+        );
+        assert!(store.unresolved_background_task_ids("s-2").is_empty());
+    }
+
+    /// A workflow run's resume carries its launch and what the log recorded
+    /// for its agents, and those agents stay out of the generic agent resume.
+    #[test]
+    fn an_open_workflow_resumes_with_its_recorded_agents() {
+        let (_tmp, store) = open_store(1000);
+        let launch = WorkflowLaunch {
+            run_id: "wf_1".into(),
+            name: "drafts".into(),
+            summary: Some("draft them".into()),
+            transcript_dir: "/home/u/.claude/wf_1".into(),
+        };
+        let workflow_agent = |agent_id: &str, run_id: &str| {
+            let mut event = bg_launched(
+                agent_id,
+                &format!("/home/u/.claude/wf_1/agent-{agent_id}.jsonl"),
+            );
+            if let Event::BackgroundAgentLaunched { workflow, .. } = &mut event {
+                *workflow = Some(WorkflowRef {
+                    run_id: run_id.into(),
+                    name: "drafts".into(),
+                    phase: "Draft".into(),
+                });
+            }
+            event
+        };
+        record_from(
+            &store,
+            "s-1",
+            1,
+            [
+                Event::BackgroundTaskStarted {
+                    task_id: "wfx".into(),
+                    tool_call_id: Some("toolu_wf".into()),
+                    description: "drafts".into(),
+                    workflow: Some(launch.clone()),
+                    started_at: None,
+                },
+                workflow_agent("a1", "wf_1"),
+                workflow_agent("a2", "wf_1"),
+                workflow_agent("other-run", "wf_2"),
+                bg_launched("plain", "/tmp/plain.jsonl"),
+                Event::BackgroundAgentCompleted {
+                    agent_id: "a1".into(),
+                    status: BackgroundAgentStatus::Completed,
+                    tools: Vec::new(),
+                    result: None,
+                    warning: None,
+                    ended_at: chrono::Utc::now(),
+                },
+            ],
+        );
+        assert_eq!(
+            store.unresolved_background_task_launches("s-1"),
+            [BackgroundTaskLaunch {
+                task_id: "wfx".into(),
+                tool_call_id: Some("toolu_wf".into()),
+                workflow: Some(launch),
+                workflow_agents: WorkflowAgents {
+                    launched: ["a1".to_string(), "a2".to_string()].into(),
+                    completed: ["a1".to_string()].into(),
+                },
+            }]
+        );
+        let generic: Vec<String> = store
+            .unresolved_background_agent_launches("s-1")
+            .into_iter()
+            .map(|l| l.agent_id)
+            .collect();
+        assert_eq!(generic, ["plain"]);
+        // Teardown still sees every open agent, workflow ones included.
+        assert_eq!(
+            store.unresolved_background_agent_ids("s-1"),
+            ["a2", "other-run", "plain"].map(String::from)
+        );
+    }
+
     fn bg_launched(agent_id: &str, output_file: &str) -> Event {
         Event::BackgroundAgentLaunched {
             agent_id: agent_id.into(),
@@ -862,6 +1614,7 @@ mod tests {
             model: "claude-opus-4-8".into(),
             output_file: output_file.into(),
             started_at: chrono::Utc::now(),
+            workflow: None,
         }
     }
 }

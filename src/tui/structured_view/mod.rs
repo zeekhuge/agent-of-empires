@@ -30,12 +30,13 @@ use self::state::{
     ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    require_daemon, ws_connect_with, DaemonEndpoint, HttpClient, HttpError, ManagerError,
-    PluginCommandView, WsError, WsMessage, REPLAY_PAGE_SIZE,
+    ensure_daemon, ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView,
+    WsMessage, REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
-use crate::daemon::QueuedPromptEntry;
+use crate::acp::state::ConfigOptionSwitchFailure;
+use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
@@ -115,8 +116,8 @@ pub async fn run(
     theme: &Theme,
     session_id: &str,
 ) -> Result<()> {
-    let endpoint = match require_daemon().await {
-        Ok(e) => e,
+    let endpoint = match ensure_daemon().await {
+        Ok((e, _)) => e,
         Err(ManagerError::EnvOverrideUnreachable) => {
             render_error_screen(
                 terminal,
@@ -135,69 +136,17 @@ pub async fn run(
             wait_for_dismiss(event_stream).await?;
             return Ok(());
         }
-        Err(ManagerError::NoDaemonRunning(_)) => {
-            // A structured session cannot function without the daemon, so
-            // offer to start a localhost one here (Enter). Remote modes keep
-            // their manual commands: auto-picking a tunnel would hide the choice.
-            match offer_daemon_start(terminal, event_stream, theme).await? {
-                Some(endpoint) => endpoint,
-                None => return Ok(()),
-            }
-        }
-    };
-    run_for_endpoint(terminal, event_stream, theme, endpoint, session_id).await
-}
-
-/// Render the "no daemon running" screen. Enter spawns a localhost daemon and
-/// waits for it to become healthy, returning its endpoint; any other key, or a
-/// spawn or health-check failure, returns `None`.
-async fn offer_daemon_start(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    event_stream: &mut EventStream,
-    theme: &Theme,
-) -> Result<Option<DaemonEndpoint>> {
-    render_error_screen(
-        terminal,
-        theme,
-        "No structured view daemon is running.\n\n\
-         The structured view is driven by the `aoe serve` daemon.\n\n  \
-         Enter  start a local daemon now\n  \
-         Esc    back to the session list\n\n\
-         For remote access, start one by hand instead:\n  \
-         aoe serve --daemon --remote        (Tailscale Funnel or Cloudflare quick tunnel)\n  \
-         aoe serve --daemon --tunnel-name … (named Cloudflare Tunnel)\n\n\
-         Or attach to an existing remote daemon with:\n  \
-         AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …",
-    )?;
-    loop {
-        let Some(evt) = event_stream.next().await else {
-            return Ok(None);
-        };
-        match evt.context("read terminal event")? {
-            CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == crossterm::event::KeyCode::Enter {
-                    break;
-                }
-                return Ok(None);
-            }
-            _ => {}
-        }
-    }
-    render_error_screen(terminal, theme, "Starting local daemon…")?;
-    match crate::tui::dialogs::start_local_daemon_and_wait().await {
-        Ok(endpoint) => Ok(Some(endpoint)),
-        Err(e) => {
+        Err(e @ (ManagerError::NoDaemonRunning(_) | ManagerError::AutostartFailed(_))) => {
             render_error_screen(
                 terminal,
                 theme,
-                &format!(
-                    "Failed to start the daemon: {e}\n\nPress any key to return to the session list."
-                ),
+                &format!("{e}\n\nPress any key to return to the session list."),
             )?;
             wait_for_dismiss(event_stream).await?;
-            Ok(None)
+            return Ok(());
         }
-    }
+    };
+    run_for_endpoint(terminal, event_stream, theme, endpoint, session_id).await
 }
 
 /// Same as [`run`] but for a caller that already located the daemon endpoint,
@@ -517,9 +466,11 @@ async fn apply_ws_message(
             unchanged,
         }) => {
             let was_active = state.transcript.turn_active;
+            let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
                 .transcript
                 .apply_reduced_state(seq, *reduced, &unchanged);
+            toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
             auto_present_elicitation(state, toast_deadline);
@@ -624,8 +575,27 @@ fn drain_plugin_toast(state: &mut StructuredViewState, toast_deadline: &mut Opti
     // A notification carrying an href is a worker `ui.open_url`; the seq dedupe
     // in `next_plugin_toast` guarantees one open per notification.
     if let Some(href) = &n.href {
-        let url = crate::tui::open_url::resolve_href(&state.endpoint.base_url, href);
-        let _ = crate::tui::open_url::open_url(&url);
+        let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+            Ok(url) => url,
+            Err(error) => {
+                set_toast(
+                    state,
+                    toast_deadline,
+                    format!("open failed: {error}"),
+                    ToastKind::Error,
+                );
+                return;
+            }
+        };
+        if let Err(error) = crate::tui::open_url::open_url(&url) {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("open failed: {error}"),
+                ToastKind::Error,
+            );
+            return;
+        }
     }
     let text = match &n.body {
         Some(body) => format!("{}: {body}", n.title),
@@ -661,6 +631,7 @@ async fn handle_terminal_event(
                     Some(ChoicePurpose::OpenLink)
                 ),
                 has_modes: !state.transcript.available_modes.is_empty(),
+                has_toggles: state.transcript.toggles().next().is_some(),
                 has_notices: state.visible_notices().next().is_some(),
                 // Esc-to-cancel and other action gates read this: it must
                 // track only the main turn, not a display-only background
@@ -974,8 +945,48 @@ async fn handle_terminal_event(
             }
             Ok(false)
         }
+        Intent::StopSubagent => {
+            let Some(target) = state.transcript.stoppable_subagent() else {
+                set_toast(
+                    state,
+                    toast_deadline,
+                    "no stoppable subagent".into(),
+                    ToastKind::Info,
+                );
+                return Ok(false);
+            };
+            let child_id = target.session_id.clone();
+            let label = target
+                .title
+                .clone()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| child_id.chars().take(8).collect());
+            match state
+                .http
+                .cancel_subagent(&state.session_id, &child_id)
+                .await
+            {
+                Ok(()) => set_toast(
+                    state,
+                    toast_deadline,
+                    format!("stop sent to subagent: {label}"),
+                    ToastKind::Info,
+                ),
+                Err(e) => set_toast(
+                    state,
+                    toast_deadline,
+                    format!("stop subagent failed: {e}"),
+                    ToastKind::Error,
+                ),
+            }
+            Ok(false)
+        }
         Intent::OpenModePicker => {
             open_mode_picker(state);
+            Ok(false)
+        }
+        Intent::OpenToggles => {
+            open_toggle_picker(state);
             Ok(false)
         }
         Intent::AnswerElicitation => {
@@ -1006,10 +1017,20 @@ async fn handle_terminal_event(
             Ok(false)
         }
         Intent::OpenInBrowser => {
-            let url = format!(
-                "{}/sessions/{}/acp",
-                state.endpoint.base_url, state.session_id
-            );
+            let href = format!("/sessions/{}/acp", state.session_id);
+            let url =
+                match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), &href) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        set_toast(
+                            state,
+                            toast_deadline,
+                            format!("open failed: {error}"),
+                            ToastKind::Error,
+                        );
+                        return Ok(false);
+                    }
+                };
             if let Err(e) = crate::tui::open_url::open_url(&url) {
                 set_toast(
                     state,
@@ -1119,6 +1140,35 @@ fn open_mode_picker(state: &mut StructuredViewState) {
         options,
         selected,
         purpose: ChoicePurpose::Mode,
+    });
+}
+
+/// One row per Fast mode / Ultracode toggle; accepting flips it. A row's value
+/// is `<config_id>=<new value>`.
+fn open_toggle_picker(state: &mut StructuredViewState) {
+    let options: Vec<(String, String)> = state
+        .transcript
+        .toggles()
+        .map(|t| {
+            let (now, next) = if t.current_value == "on" {
+                ("on", "off")
+            } else {
+                ("off", "on")
+            };
+            (
+                format!("{}={next}", t.id),
+                format!("{}: {now} (Enter turns {next})", t.name),
+            )
+        })
+        .collect();
+    if options.is_empty() {
+        return;
+    }
+    state.choice = Some(ChoicePicker {
+        title: " Toggles (Enter=flip · Esc=close) ".to_string(),
+        options,
+        selected: 0,
+        purpose: ChoicePurpose::Toggle,
     });
 }
 
@@ -1306,6 +1356,24 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
                 );
             }
         },
+        ChoicePurpose::Toggle => {
+            let Some((config_id, next)) = value.split_once('=') else {
+                return;
+            };
+            // Pessimistic: the status line follows the adapter's reported value.
+            if let Err(e) = state
+                .http
+                .set_config_option(&state.session_id, config_id, next)
+                .await
+            {
+                set_toast(
+                    state,
+                    toast_deadline,
+                    format!("toggle failed: {e}"),
+                    ToastKind::Error,
+                );
+            }
+        }
         // `value` is the option_id the agent offered; the server checks
         // it still belongs to the pending request.
         ChoicePurpose::Approval { nonce } => {
@@ -1439,7 +1507,18 @@ async fn handle_plugin_command(
 /// Open one resolved plugin link in the browser (through the test seam) and
 /// toast the outcome.
 fn open_link(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>, href: &str) {
-    let url = crate::tui::open_url::resolve_href(&state.endpoint.base_url, href);
+    let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+        Ok(url) => url,
+        Err(error) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("open failed: {error}"),
+                ToastKind::Error,
+            );
+            return;
+        }
+    };
     if let Err(e) = crate::tui::open_url::open_url(&url) {
         set_toast(
             state,
@@ -1664,6 +1743,34 @@ fn apply_pane_scroll(state: &mut StructuredViewState, delta: i32) {
         let next = current.saturating_add(delta as u16);
         state.pane_scroll = if next >= max { u16::MAX } else { next };
     }
+}
+
+/// Surface an adapter rejection of a pick once; the 202 the daemon answers
+/// with hides it from the request that caused it.
+fn toast_new_switch_failure(
+    state: &mut StructuredViewState,
+    deadline: &mut Option<Instant>,
+    prior: Option<ConfigOptionSwitchFailure>,
+) {
+    let Some(failure) = state
+        .transcript
+        .config_option_switch_failed
+        .clone()
+        .filter(|f| prior.as_ref() != Some(f))
+    else {
+        return;
+    };
+    let option = state
+        .transcript
+        .config_options
+        .iter()
+        .find(|o| o.id == failure.config_id);
+    let name = option.map_or(failure.config_id.as_str(), |o| o.name.as_str());
+    let value = option
+        .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
+        .map_or(failure.value.as_str(), |c| c.name.as_str());
+    let text = format!("{name} could not switch to {value}: {}", failure.reason);
+    set_toast(state, deadline, text, ToastKind::Error);
 }
 
 fn set_toast(
@@ -1894,7 +2001,8 @@ async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::client::discovery::Source;
+    use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
+    use crate::daemon::Source;
 
     fn test_state() -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -2098,6 +2206,134 @@ mod tests {
         }
     }
 
+    fn config_option(
+        id: &str,
+        name: &str,
+        category: ConfigOptionCategory,
+        current: &str,
+        values: &[&str],
+    ) -> ConfigOptionDescriptor {
+        ConfigOptionDescriptor {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            category,
+            current_value: current.into(),
+            options: values
+                .iter()
+                .map(|v| ConfigOptionChoice {
+                    value: (*v).into(),
+                    name: (*v).into(),
+                    description: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn toggle_picker_rows_carry_the_flipped_value_for_on_off_model_config_options() {
+        let mut state = test_state();
+        open_toggle_picker(&mut state);
+        assert!(state.choice.is_none(), "no advertised toggles: no-op");
+
+        let model_config = || ConfigOptionCategory::Other("model_config".into());
+        state.transcript.config_options = vec![
+            config_option(
+                "model",
+                "Model",
+                ConfigOptionCategory::Model,
+                "a",
+                &["a", "b"],
+            ),
+            config_option("fast", "Fast mode", model_config(), "off", &["on", "off"]),
+            config_option(
+                "ultracode",
+                "Ultracode",
+                model_config(),
+                "on",
+                &["off", "on"],
+            ),
+            config_option("tier", "Tier", model_config(), "std", &["std", "pro"]),
+            config_option(
+                "beta",
+                "Beta",
+                ConfigOptionCategory::Other("misc".into()),
+                "off",
+                &["on", "off"],
+            ),
+        ];
+        open_toggle_picker(&mut state);
+        let picker = state.choice.as_ref().expect("picker open");
+        assert!(matches!(picker.purpose, ChoicePurpose::Toggle));
+        assert_eq!(
+            picker.options,
+            vec![
+                (
+                    "fast=on".to_string(),
+                    "Fast mode: off (Enter turns on)".to_string()
+                ),
+                (
+                    "ultracode=off".to_string(),
+                    "Ultracode: on (Enter turns off)".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// The daemon answers a pick with 202, so the adapter's rejection only
+    /// arrives on a later frame: one error toast, value display untouched.
+    #[tokio::test]
+    async fn a_rejected_toggle_pick_toasts_once_and_keeps_the_confirmed_value() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+        let model_config = ConfigOptionCategory::Other("model_config".into());
+        let mut acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        acp.apply_event(
+            1,
+            Event::ConfigOptionsUpdated {
+                options: vec![config_option(
+                    "ultracode",
+                    "Ultracode",
+                    model_config,
+                    "off",
+                    &["on", "off"],
+                )],
+            },
+        )
+        .unwrap();
+        let frame = |acp: &AcpState, seq| {
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(acp.clone()),
+                unchanged: Vec::new(),
+            })
+        };
+        let mut state = test_state();
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 1)).await;
+        assert!(state.toast.is_none());
+
+        acp.apply_event(
+            2,
+            Event::ConfigOptionSwitchFailed {
+                config_id: "ultracode".into(),
+                value: "on".into(),
+                reason: "not on this model".into(),
+            },
+        )
+        .unwrap();
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
+        let toast = state.toast.take().expect("rejection toasted");
+        assert!(matches!(toast.kind, ToastKind::Error));
+        assert_eq!(
+            toast.text,
+            "Ultracode could not switch to on: not on this model"
+        );
+        assert_eq!(state.transcript.config_options[0].current_value, "off");
+
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
+        assert!(state.toast.is_none(), "the same failure is not re-toasted");
+    }
+
     #[test]
     fn mode_picker_opens_preselecting_current_mode() {
         let mut state = test_state();
@@ -2132,6 +2368,7 @@ mod tests {
                     value: o.to_string(),
                     label: o.to_string(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
             min_items: None,
@@ -2207,7 +2444,10 @@ mod tests {
                 assert_eq!(remaining[0].field_key, "question_1");
                 assert!(answers.is_empty());
             }
-            ChoicePurpose::Mode | ChoicePurpose::OpenLink | ChoicePurpose::Approval { .. } => {
+            ChoicePurpose::Mode
+            | ChoicePurpose::Toggle
+            | ChoicePurpose::OpenLink
+            | ChoicePurpose::Approval { .. } => {
                 panic!("expected elicitation purpose")
             }
         }
@@ -2285,6 +2525,7 @@ mod tests {
                     name: (*name).into(),
                     description: String::new(),
                     accepts_input: false,
+                    input_hint: None,
                 })
                 .collect();
             state.composer.insert_str("/c");

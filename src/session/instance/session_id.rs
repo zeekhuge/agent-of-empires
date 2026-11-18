@@ -3,19 +3,6 @@
 use super::*;
 use crate::agents::SessionCaptureBackend;
 
-/// Native selectors besides the resume strategy's own flags that make Claude
-/// pick its conversation itself.
-const CLAUDE_SELECTORS: &[&str] = &[
-    "-c",
-    "--continue",
-    "-r",
-    "--from-pr",
-    "--teleport",
-    "--cloud",
-    "--remote",
-    "--fork-session",
-];
-
 pub(super) fn read_session_settings(
     path: &Path,
 ) -> anyhow::Result<Option<serde_json::Map<String, serde_json::Value>>> {
@@ -40,21 +27,29 @@ pub(super) fn read_session_settings(
 impl Instance {
     /// Explicit intents win; default intent keeps a stored id unless its backend rotated.
     /// Returns the id, resume status and whether the native API created a fresh id.
+    #[cfg(test)]
     fn acquire_session_id(
         &mut self,
         execution: Option<&super::execution::NativeExecution>,
         launch_context: &super::execution::AgentLaunchContext<'_>,
     ) -> (Option<String>, bool, bool) {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.acquire_session_id_in(
+            CaptureStorage::Profiles(&file_watch),
+            execution,
+            launch_context,
+        )
+    }
+
+    fn acquire_session_id_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        launch_context: &super::execution::AgentLaunchContext<'_>,
+    ) -> (Option<String>, bool, bool) {
         let backend = execution.map_or_else(
             || self.default_selector_backend(),
-            |execution| {
-                execution
-                    .agent
-                    .session_support
-                    .as_ref()
-                    .and_then(|support| support.capture.as_ref())
-                    .map(|capture| capture.backend)
-            },
+            |execution| execution.agent.capture_backend(),
         );
         let preassign = backend == Some(crate::agents::SessionCaptureBackend::OpenCode)
             && execution.map_or_else(
@@ -67,7 +62,7 @@ impl Instance {
         );
 
         let native_created = std::cell::Cell::new(false);
-        let result = self.acquire_session_id_with(execution, &|path| {
+        let result = self.acquire_session_id_with_in(stores, execution, &|path| {
             if pin_pi {
                 return Some(crate::session::capture::generate_session_uuid());
             }
@@ -112,21 +107,29 @@ impl Instance {
     /// tests can drive the fresh-launch arms without a real opencode binary,
     /// network, or installed pi. Production wraps this with the live preassign
     /// helper and the Pi pin.
+    #[cfg(test)]
     pub(super) fn acquire_session_id_with(
         &mut self,
         execution: Option<&super::execution::NativeExecution>,
         mint_fresh_id: &dyn Fn(&str) -> Option<String>,
     ) -> (Option<String>, bool) {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.acquire_session_id_with_in(
+            CaptureStorage::Profiles(&file_watch),
+            execution,
+            mint_fresh_id,
+        )
+    }
+
+    fn acquire_session_id_with_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        mint_fresh_id: &dyn Fn(&str) -> Option<String>,
+    ) -> (Option<String>, bool) {
         let backend = execution.map_or_else(
             || self.default_selector_backend(),
-            |execution| {
-                execution
-                    .agent
-                    .session_support
-                    .as_ref()
-                    .and_then(|support| support.capture.as_ref())
-                    .map(|capture| capture.backend)
-            },
+            |execution| execution.agent.capture_backend(),
         );
         match self.resume_intent.clone() {
             ResumeIntent::Use(sid) => {
@@ -139,7 +142,7 @@ impl Instance {
             ResumeIntent::Cleared => {
                 self.set_agent_conversation(None, None, None);
                 self.resume_probe_failed_sid = None;
-                let session_id = self.fresh_launch_session_id(backend, mint_fresh_id);
+                let session_id = self.fresh_launch_session_id(backend, execution, mint_fresh_id);
                 self.set_agent_conversation(session_id.clone(), None, None);
                 return (session_id, false);
             }
@@ -183,7 +186,7 @@ impl Instance {
         }
 
         if let Some(stored) = self.agent_session_id.clone() {
-            let stored = match self.capture_freshest_conversation() {
+            let stored = match self.capture_freshest_conversation_in(stores) {
                 Some(observation) => {
                     tracing::info!(target: "session.store", stale = %stored, fresh = %observation.sid, tool = %self.tool,
                         "Replacing stored conversation with fresher live observation");
@@ -239,7 +242,7 @@ impl Instance {
 
         let tmux_exists = self.tmux_session().is_ok_and(|s| s.exists());
         if tmux_exists {
-            if let Some(observation) = self.try_retroactive_capture() {
+            if let Some(observation) = self.try_retroactive_capture_in(stores).ok().flatten() {
                 tracing::info!(target: "session.store",
                     "Retroactive capture found session ID for {}: {}",
                     self.tool,
@@ -250,8 +253,7 @@ impl Instance {
             }
         }
 
-        let session_id = self.fresh_launch_session_id(backend, mint_fresh_id);
-
+        let session_id = self.fresh_launch_session_id(backend, execution, mint_fresh_id);
         if let Some(ref id) = session_id {
             tracing::debug!(target: "session.store", "Session ID for {}: {}", self.tool, id);
             self.set_agent_conversation(session_id.clone(), None, None);
@@ -260,16 +262,18 @@ impl Instance {
         (session_id, false)
     }
 
-    /// Mint the session id for a brand-new launch. Claude and eligible Pi
-    /// launches pin a UUID. Direct host OpenCode launches pre-create a session
-    /// automatically. A preassign failure returns no id rather than guessing
-    /// from the shared store. Other supported backends capture after launch.
+    /// Preassign with known execution identity; otherwise capture the agent's publication.
     fn fresh_launch_session_id(
         &self,
         backend: Option<crate::agents::SessionCaptureBackend>,
+        execution: Option<&super::execution::NativeExecution>,
         mint_fresh_id: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        match backend? {
+        let backend = backend?;
+        if execution.is_none() && self.resolved_agent().is_none() {
+            return None;
+        }
+        match backend {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
@@ -279,15 +283,21 @@ impl Instance {
 
     /// Preassignment requires a directly mirrorable host OpenCode launch.
     fn opencode_preassign_enabled(&self) -> bool {
-        !self.is_sandboxed()
-            && crate::session::config::profile_config::resolve_config_or_warn(
+        if self.is_sandboxed()
+            || !crate::session::config::profile_config::resolve_config_or_warn(
                 &self.effective_profile(),
             )
             .session
             .opencode_preassign_session_id
-            && self.opencode_launch_mirrorable_by_ambient_serve()
+        {
+            return false;
+        }
+        self.opencode_launch_mirrorable_by_ambient_serve()
     }
 
+    /// Whether the ephemeral `opencode serve` used for preassignment runs the
+    /// same binary as the real launch. The caller passes the resolved launch
+    /// environment to both processes so their data-store routing also matches.
     fn opencode_launch_mirrorable_by_ambient_serve(&self) -> bool {
         self.resolved_agent().is_some_and(|agent| {
             agent.name == "opencode" && self.launch_invokes_resolved_agent_directly(agent)
@@ -319,7 +329,7 @@ impl Instance {
             .context("fork working directory is not UTF-8")?;
 
         let child = crate::session::capture::fork_opencode_session_id(cwd, command, parent_id)
-            .context("the store returned no child for this fork")?;
+            .context("could not fork the conversation in the OpenCode store")?;
         anyhow::ensure!(
             child != parent_id,
             "OpenCode fork returned its parent instead of a child"
@@ -372,30 +382,46 @@ impl Instance {
     ) -> bool {
         match execution {
             Some(execution) => {
-                execution.agent.name == "opencode"
+                execution.binding.agent == "opencode"
                     && execution.inputs.container.is_none()
-                    && self.launch_invokes_resolved_agent_directly(execution.agent)
+                    && execution
+                        .agent
+                        .builtin()
+                        .is_some_and(|agent| self.launch_invokes_resolved_agent_directly(agent))
             }
             None => false,
         }
     }
 
-    fn self_heal_row_is_eligible(&self, contended: &HashSet<(String, String)>) -> bool {
+    /// Best-effort backfill of a missing `agent_session_id` during a read-only
+    /// CLI command.
+    ///
+    /// Eligibility requires default intent, an active live pane, no competing
+    /// id-less session for the same tool and cwd, and lifecycle ownership. The
+    /// declared capture context remains authoritative: pane-scoped sources may
+    /// publish their own id, while managed stores still require the in-memory
+    /// launch floor and exclusive lease. A miss or CAS race is a silent no-op.
+    fn needs_session_id_backfill(&self) -> bool {
         self.agent_session_id.is_none()
             && self.resume_intent.is_default()
             && !matches!(self.status, Status::Deleting | Status::Creating)
             && self.effective_bucket() == SessionBucket::Active
-            && !contended.contains(&self.contended_capture_key())
     }
 
-    /// Best-effort backfill of a missing `agent_session_id` from a read-only CLI
-    /// command, under a capture lifecycle reservation. Any miss is a silent no-op.
+    fn self_heal_row_is_eligible(&self, contended: &HashSet<(String, String)>) -> bool {
+        self.needs_session_id_backfill() && !contended.contains(&self.contended_capture_key())
+    }
+
+    /// Best-effort backfill under a Capture lifecycle reservation.
     pub(crate) fn self_heal_session_id(
         &mut self,
         profile: &str,
         contended: &HashSet<(String, String)>,
     ) {
-        if !self.self_heal_row_is_eligible(contended) || !self.tmux_alive_cached() {
+        if !self.self_heal_row_is_eligible(contended) {
+            return;
+        }
+        if !self.tmux_alive_cached() {
             return;
         }
         let file_watch = self.resolve_file_watch();
@@ -428,11 +454,14 @@ impl Instance {
             return;
         };
         let expected = self.conversation_state();
-        let captured = self.try_retroactive_capture();
-        let applied = captured.as_ref().is_some_and(|captured| {
-            self.resume_probe_failed_sid.as_deref() != Some(captured.sid.as_str())
-                && persist_session_to_storage(profile, &self.id, captured, &expected, &file_watch)
-                    == SidWrite::Applied
+        let captured = self
+            .try_retroactive_capture_in(CaptureStorage::Profiles(&file_watch))
+            .ok()
+            .flatten();
+        let commit = captured.as_ref().and_then(|captured| {
+            (self.resume_probe_failed_sid.as_deref() != Some(captured.sid.as_str())).then(|| {
+                persist_session_to_storage(profile, &self.id, captured, &expected, &file_watch)
+            })
         });
         let released = storage.update(|instances, _groups| {
             let Some(stored) = instances.iter_mut().find(|instance| instance.id == self.id) else {
@@ -451,24 +480,78 @@ impl Instance {
         }
         self.lifecycle_generation = generation;
         self.lifecycle_reservation = None;
-        if applied {
+        if let Some(commit) = commit.filter(|commit| commit.outcome == SidWrite::Applied) {
             if let Some(observation) = captured {
                 self.apply_conversation_observation(&observation);
             }
-            self.resume_probe_failed_sid = None;
+            self.resume_probe_failed_sid = commit.failed_sid;
             tracing::info!(
                 target: "session.store",
                 instance = %self.id,
                 tool = %self.tool,
-                "backfilled agent_session_id from a read-only CLI command; \
-                 resume is now available without a TUI or daemon",
+                "backfilled agent_session_id from a native publication",
             );
         }
     }
 
+    pub(crate) fn finished_execution_identity_is_due(
+        &self,
+        live: &crate::tmux::LiveSessionSnapshot,
+        now: std::time::Instant,
+    ) -> bool {
+        self.needs_session_id_backfill()
+            && self.capture_poller.repair().due(now)
+            && !self.has_live_agent_pane_in(live)
+    }
+
+    pub(crate) fn repair_finished_execution_identity(
+        &mut self,
+        live: &crate::tmux::LiveSessionSnapshot,
+        contended: &HashSet<(String, String)>,
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.finished_execution_identity_is_due(live, now)
+            || !self.self_heal_row_is_eligible(contended)
+            || !self.tmux_alive_cached()
+        {
+            return false;
+        }
+        // A missing publication must not acquire and persist a Capture reservation.
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        if self
+            .try_retroactive_capture_in(CaptureStorage::Profiles(&file_watch))
+            .ok()
+            .flatten()
+            .is_some_and(|observation| {
+                observation.execution.as_ref() == self.active_execution.as_ref()
+                    && self.resume_probe_failed_sid.as_deref() != Some(observation.sid.as_str())
+            })
+        {
+            let profile = self.effective_profile();
+            self.self_heal_session_id(&profile, contended);
+        }
+        // Only a released, applied CAS fills the previously missing id.
+        if self.agent_session_id.is_some() {
+            self.capture_poller.reset_repair();
+            true
+        } else {
+            self.capture_poller.reprobe(std::time::Instant::now());
+            false
+        }
+    }
+
     /// A newly observed native conversation attributed to this execution.
+    #[cfg(test)]
     pub(crate) fn capture_freshest_conversation(
         &self,
+    ) -> Option<crate::session::poller::SessionIdObservation> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.capture_freshest_conversation_in(CaptureStorage::Profiles(&file_watch))
+    }
+
+    pub(crate) fn capture_freshest_conversation_in(
+        &self,
+        stores: CaptureStorage<'_>,
     ) -> Option<crate::session::poller::SessionIdObservation> {
         if self.is_sandboxed()
             && !crate::migrations::v033_isolate_sandbox_content::instance_ready(self).ok()?
@@ -483,7 +566,9 @@ impl Instance {
             )?,
             SessionCaptureBackend::Pi => self.pi_published_conversation(false)?,
             SessionCaptureBackend::PrimeAgent => self.prime_published_conversation()?,
-            _ => self.try_retroactive_capture()?,
+            // Claude and the sidecar backend read the sidecar in every context,
+            // so the guarded arm above already answers for them.
+            _ => self.try_retroactive_capture_in(stores).ok()??,
         };
         if self.is_capture_excluded(&observation.sid, observation.source()) {
             return None;
@@ -497,9 +582,12 @@ impl Instance {
         Some(observation)
     }
 
-    /// Whether to emit the `existing` resume arm. A Pi id AoE minted takes the
-    /// pinning arm instead: `--session-id` recreates a never-prompted conversation
-    /// that `--session` would exit 1 on. User pins keep `--session`.
+    /// Whether to emit the `existing` arm of [`crate::agents::ResumeStrategy`].
+    ///
+    /// It tracks `is_existing` except for Pi on a pinnable binary, where the
+    /// pinning arm serves both: pi writes its session file on the first
+    /// message, so a pane pinned and never prompted holds an id `--session`
+    /// exits 1 on, and `--session-id` recreates it.
     pub(super) fn resume_flag_arm_is_existing(
         &self,
         execution: Option<&super::execution::NativeExecution>,
@@ -510,24 +598,59 @@ impl Instance {
     ) -> bool {
         let takes_pinning_arm = execution.map_or_else(
             || self.resolved_capture_backend() == Some(SessionCaptureBackend::Pi),
-            |execution| execution.agent.name == "pi",
+            |execution| execution.binding.agent == "pi",
         ) && pi_pinnable
             && !explicitly_pinned
-            && session_id.is_some_and(|sid| Uuid::parse_str(sid).is_ok());
+            && session_id.is_some_and(|sid| uuid::Uuid::parse_str(sid).is_ok());
         is_existing && !takes_pinning_arm
     }
 
-    /// Why this row can never resume; mirrors what `apply_session_flags` refuses.
+    /// Why this row can never resume, decided from the agent registry and the
+    /// launch shape alone. Reports what `apply_session_flags` below actually
+    /// refuses, so the availability the API and TUI render cannot drift from
+    /// the launch line.
     fn terminal_resume_static_unavailable(&self) -> Option<ResumeStaticUnavailable> {
-        let Some(agent) = self
-            .default_selector_agent()
+        let mut resolved = None;
+        self.terminal_resume_static_unavailable_with(|| {
+            resolved.insert(resume_profile_config(&self.source_profile))
+        })
+    }
+
+    /// `profile_config` runs only past the declared-agent check, which needs no config.
+    fn terminal_resume_static_unavailable_with<'a>(
+        &self,
+        profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
+    ) -> Option<ResumeStaticUnavailable> {
+        if let Some(declared) = self.declared_agent() {
+            return declared
+                .with_definition(|agent| {
+                    if agent.session_support.is_none() {
+                        Some(ResumeStaticUnavailable::Agent)
+                    } else if !self.launch_invokes_resolved_agent_directly(agent)
+                        || self.managed_user_argv(agent).is_err()
+                    {
+                        Some(ResumeStaticUnavailable::Command)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(Some(ResumeStaticUnavailable::Agent));
+        }
+        let resolved = profile_config();
+        let config = &resolved.config.session;
+        let native = resolved
+            .resolved
+            .then(|| Self::execution_agent_for(&self.tool, &self.get_tool_command(), config).ok())
+            .flatten();
+        let Some(agent) = native
+            .or_else(|| self.legacy_default_selector_agent_in(config))
             .filter(|agent| agent.session_support.is_some())
         else {
             return Some(ResumeStaticUnavailable::Agent);
         };
-        if !self.launch_can_carry_resume_selector(agent)
+        if !self.launch_carries_selector(native, agent)
             && !self.can_attempt_default_resume(agent)
-            && self.legacy_default_selector_agent().is_none()
+            && self.legacy_default_selector_agent_in(config).is_none()
         {
             return Some(ResumeStaticUnavailable::Command);
         }
@@ -541,36 +664,56 @@ impl Instance {
         None
     }
 
+    fn terminal_resume_explicit_target_invalid(&self) -> bool {
+        matches!(
+            &self.resume_intent,
+            ResumeIntent::Use(target) if !is_valid_session_id(target)
+        )
+    }
+
     pub(crate) fn terminal_context_resume_cached(&self) -> TerminalContextResume {
-        self.terminal_context_resume_with_runtime_source(|| {
+        let mut resolved = None;
+        self.terminal_context_resume_cached_with(|| {
+            resolved.insert(resume_profile_config(&self.source_profile))
+        })
+    }
+
+    /// [`Self::terminal_context_resume_cached`] with the profile config resolved
+    /// by the caller, so a projection resolves once per profile.
+    pub(crate) fn terminal_context_resume_cached_with<'a>(
+        &self,
+        profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
+    ) -> TerminalContextResume {
+        self.terminal_context_resume_with_runtime_source(profile_config, || {
             self.tmux_session()
                 .map(|session| crate::tmux::cached_session_existence(session.name()))
                 .unwrap_or(crate::tmux::SessionExistence::Unknown)
         })
     }
 
-    fn terminal_context_resume_with_runtime_source(
+    fn terminal_context_resume_with_runtime_source<'a>(
         &self,
+        profile_config: impl FnOnce() -> &'a ResumeProfileConfig,
         runtime_source: impl FnOnce() -> crate::tmux::SessionExistence,
     ) -> TerminalContextResume {
-        match (
-            self.terminal_resume_static_unavailable(),
-            &self.resume_intent,
-        ) {
-            (Some(ResumeStaticUnavailable::Agent), _) => TerminalContextResume::AgentUnsupported,
-            (Some(ResumeStaticUnavailable::Sandbox), _) => {
-                TerminalContextResume::SandboxUnsupported
+        if let Some(unavailable) = self.terminal_resume_static_unavailable_with(profile_config) {
+            return match unavailable {
+                ResumeStaticUnavailable::Agent => TerminalContextResume::AgentUnsupported,
+                ResumeStaticUnavailable::Sandbox => TerminalContextResume::SandboxUnsupported,
+                ResumeStaticUnavailable::Command => TerminalContextResume::CommandUnsupported,
+            };
+        }
+        match &self.resume_intent {
+            ResumeIntent::Cleared => TerminalContextResume::ForcedFresh,
+            ResumeIntent::Fork { .. } => TerminalContextResume::ForkPending,
+            ResumeIntent::Use(_) => {
+                if self.terminal_resume_explicit_target_invalid() {
+                    TerminalContextResume::InvalidTarget
+                } else {
+                    TerminalContextResume::Available
+                }
             }
-            (Some(ResumeStaticUnavailable::Command), _) => {
-                TerminalContextResume::CommandUnsupported
-            }
-            (None, ResumeIntent::Cleared) => TerminalContextResume::ForcedFresh,
-            (None, ResumeIntent::Fork { .. }) => TerminalContextResume::ForkPending,
-            (None, ResumeIntent::Use(target)) if !is_valid_session_id(target) => {
-                TerminalContextResume::InvalidTarget
-            }
-            (None, ResumeIntent::Use(_)) => TerminalContextResume::Available,
-            (None, ResumeIntent::Default) => {
+            ResumeIntent::Default => {
                 if self.agent_session_id.is_some()
                     && self.agent_session_id == self.resume_probe_failed_sid
                 {
@@ -586,11 +729,18 @@ impl Instance {
         }
     }
 
-    /// A native session selector the command already carries, if any.
-    fn existing_session_selector(&self, words: &[String]) -> Option<String> {
-        let agent = self.default_selector_agent()?;
+    fn existing_session_selector(
+        &self,
+        words: &[String],
+        agent: Option<&crate::agents::AgentDef>,
+    ) -> Option<String> {
+        let agent = agent?;
         let strategy = agent.session_support.as_ref()?.resume;
-        if words.first() != parse_launch_command(self.get_tool_command())?.words.first() {
+        if words.first()
+            != parse_launch_command(&self.get_tool_command())?
+                .words
+                .first()
+        {
             return None;
         }
         let flag_present = |flag: &str| {
@@ -601,13 +751,22 @@ impl Instance {
                         .is_some_and(|rest| rest.starts_with('='))
             })
         };
-        let claude_selectors = if agent.name == "claude" {
-            CLAUDE_SELECTORS
-        } else {
-            &[]
-        };
-        if let Some(selector) = claude_selectors.iter().find(|flag| flag_present(flag)) {
-            return Some(selector.to_string());
+        if agent.name == "claude" {
+            if let Some(selector) = [
+                "-c",
+                "--continue",
+                "-r",
+                "--from-pr",
+                "--teleport",
+                "--cloud",
+                "--remote",
+                "--fork-session",
+            ]
+            .into_iter()
+            .find(|selector| flag_present(selector))
+            {
+                return Some(selector.to_string());
+            }
         }
         match strategy {
             crate::agents::ResumeStrategy::Flag(flag) => {
@@ -628,17 +787,44 @@ impl Instance {
     }
 
     /// Splice resume or fork flags into `cmd`; returns whether this launch resumes.
+    #[cfg(test)]
     pub(super) fn apply_session_flags(
         &mut self,
         cmd: &mut String,
-        context: &str,
-        agent: Option<&'static crate::agents::AgentDef>,
+        agent: Option<&crate::agents::AgentDef>,
         execution: Option<&super::execution::NativeExecution>,
         launch_context: &super::execution::AgentLaunchContext<'_>,
         expected: &mut ConversationState,
     ) -> Result<bool> {
+        let file_watch = crate::file_watch::FileWatchService::noop();
+        self.apply_session_flags_in(
+            CaptureStorage::Profiles(&file_watch),
+            cmd,
+            agent,
+            execution,
+            launch_context,
+            expected,
+        )
+    }
+
+    pub(super) fn apply_session_flags_in(
+        &mut self,
+        stores: CaptureStorage<'_>,
+        cmd: &mut String,
+        agent: Option<&crate::agents::AgentDef>,
+        execution: Option<&super::execution::NativeExecution>,
+        launch_context: &super::execution::AgentLaunchContext<'_>,
+        expected: &mut ConversationState,
+    ) -> Result<bool> {
+        let context = if self.is_sandboxed() {
+            "sandboxed"
+        } else if self.command.is_empty() {
+            "host agent"
+        } else {
+            "host custom"
+        };
         let agent = execution
-            .map(|execution| execution.agent)
+            .and_then(|execution| execution.agent.builtin())
             .or(agent)
             .or_else(|| self.default_selector_agent());
         let Some(parsed_command) = parse_launch_command(cmd) else {
@@ -646,7 +832,7 @@ impl Instance {
         };
         if let Some(selector) = execution
             .is_none()
-            .then(|| self.existing_session_selector(&parsed_command.words))
+            .then(|| self.existing_session_selector(&parsed_command.words, agent))
             .flatten()
         {
             let aoe_has_state = self.agent_session_id.is_some()
@@ -664,6 +850,10 @@ impl Instance {
             return Ok(false);
         }
         if execution.is_none() && !self.supports_native_resume() {
+            if matches!(self.resume_intent, ResumeIntent::Cleared) {
+                self.set_agent_conversation(None, None, None);
+                self.resume_probe_failed_sid = None;
+            }
             anyhow::ensure!(
                 !matches!(
                     self.resume_intent,
@@ -698,13 +888,18 @@ impl Instance {
                 .fork_strategy
                 .resolve(generation)
                 .expect("the unknown generation bailed above");
+            anyhow::ensure!(
+                agent.can_fork_in(self.is_sandboxed()),
+                "{} mints the forked conversation id, and AoE can capture that id only in a sandbox",
+                agent.name
+            );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
                 if self.stored_fork_child().is_none() {
                     self.fork_session_in_store(execution, &from, expected)
                         .with_context(|| format!("{} could not fork this conversation, so the fork was refused rather than started as a fresh session", agent.name))?;
                 }
                 append_resume_flags(
-                    agent.name,
+                    Some(agent),
                     self.agent_session_id.as_deref(),
                     false,
                     cmd,
@@ -747,9 +942,11 @@ impl Instance {
             );
             return Ok(false);
         }
+        // Read before acquisition: a Use intent marks an id the user pinned
+        // rather than one AoE minted or captured.
         let explicitly_pinned = matches!(self.resume_intent, ResumeIntent::Use(_));
         let (mut session_id, is_existing, native_created) =
-            self.acquire_session_id(execution, launch_context);
+            self.acquire_session_id_in(stores, execution, launch_context);
 
         if let Some(path) = execution.and_then(|execution| execution.pi_transcript_path.as_ref()) {
             self.set_agent_conversation(
@@ -796,6 +993,7 @@ impl Instance {
                 return Ok(true);
             }
         }
+
         if flag_arm_is_existing
             && !explicitly_pinned
             && session_id.is_some()
@@ -805,7 +1003,9 @@ impl Instance {
                         == Some(crate::agents::SessionCaptureBackend::Pi)
                         && self.pi_recorded_transcript_missing()
                 },
-                |execution| execution.agent.name == "pi" && execution.pi_transcript_path.is_none(),
+                |execution| {
+                    execution.binding.agent == "pi" && execution.pi_transcript_path.is_none()
+                },
             )
         {
             tracing::info!(
@@ -818,9 +1018,8 @@ impl Instance {
             );
             session_id = None;
         }
-        let resume_tool = agent.map_or(self.tool.as_str(), |agent| agent.name);
         let emitted = append_resume_flags(
-            resume_tool,
+            agent,
             session_id.as_deref(),
             flag_arm_is_existing,
             cmd,
@@ -855,71 +1054,31 @@ impl Instance {
     }
 
     /// Persist an ambiguous resume-probe failure without clearing the durable
-    /// sid; the CAS guard keeps peer sid changes authoritative.
-    pub(super) fn mark_resume_probe_failed(&mut self, profile: &str, sid: &str) -> SidWrite {
-        let storage =
-            match crate::session::storage::Storage::new(profile, self.resolve_file_watch()) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(target: "session.store",
-                        "Failed to create storage for resume-probe failure marker for {}: {}",
-                        self.id,
-                        e
-                    );
-                    return SidWrite::Failed;
-                }
-            };
-
-        let outcome = storage.update(|instances, _groups| {
-            let Some(inst) = instances.iter_mut().find(|i| i.id == self.id) else {
-                return Ok(SidWrite::Failed);
-            };
-            if inst.agent_session_id.as_deref() != Some(sid) {
-                tracing::warn!(target: "session.store",
-                    instance_id = %self.id,
-                    expected_sid = %sid,
-                    disk_sid = ?inst.agent_session_id,
-                    "sid CAS mismatch in resume-probe failure marker; skipping write"
-                );
-                return Ok(SidWrite::Skipped);
+    /// resume sid. The CAS guard keeps peer sid changes authoritative.
+    pub(super) fn mark_resume_probe_failed(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        sid: &str,
+    ) -> Result<()> {
+        storage.update(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.id)
+                .ok_or(LifecycleReservationError::Superseded)?;
+            if row.agent_session_id.as_deref() == Some(sid) {
+                row.resume_probe_failed_sid = Some(sid.to_owned());
             }
-            inst.resume_probe_failed_sid = Some(sid.to_string());
-            Ok(SidWrite::Applied)
-        });
-
-        match outcome {
-            Ok(write @ (SidWrite::Applied | SidWrite::Skipped)) => {
-                if let Some(disk) = storage
-                    .load()
-                    .ok()
-                    .and_then(|insts| insts.into_iter().find(|i| i.id == self.id))
-                {
-                    self.agent_session_id = disk.agent_session_id;
-                    self.resume_intent = disk.resume_intent;
-                    self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
-                }
-                write
-            }
-            Ok(SidWrite::Failed) => {
-                tracing::warn!(target: "session.store",
-                    "Resume-probe failure marker found no instance row for {}", self.id);
-                SidWrite::Failed
-            }
-            // The closure above writes a marker on the caller's own row, so it can
-            // neither lose a peer-owned sid nor meet a foreign pin. Fail closed if
-            // that ever stops holding rather than reloading a refusal we cannot act on.
-            Ok(refused @ (SidWrite::OwnershipConflict | SidWrite::PinnedForeign)) => {
-                tracing::warn!(target: "session.store",
-                    instance = %self.id, sid, ?refused,
-                    "Resume-probe failure marker hit an unexpected refusal");
-                SidWrite::Failed
-            }
-            Err(e) => {
-                tracing::warn!(target: "session.store",
-                    "Failed to mark resume-probe failure for {}: {}", self.id, e);
-                SidWrite::Failed
-            }
-        }
+            Ok(())
+        })?;
+        let disk = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == self.id)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.agent_session_id = disk.agent_session_id;
+        self.resume_intent = disk.resume_intent;
+        self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
+        Ok(())
     }
 }
 
@@ -962,7 +1121,6 @@ mod tests {
             let mut cmd = format!("opencode {args}");
             let result = inst.apply_session_flags(
                 &mut cmd,
-                "test",
                 Some(agent),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1080,7 +1238,6 @@ mod tests {
         assert!(!inst
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 crate::agents::get_agent("claude"),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1130,7 +1287,6 @@ mod tests {
         assert!(!fresh
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1148,7 +1304,6 @@ mod tests {
         assert!(fresh
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1165,9 +1320,9 @@ mod tests {
 
     #[test]
     #[serial]
-    fn default_bare_alias_pins_and_resumes_without_execution_attestation() {
-        const PROFILE: &str = "legacy-default-claude-wrapper";
-        let root = tempfile::tempdir().unwrap();
+    fn resume_availability_resolves_config_once_per_session() {
+        const PROFILE: &str = "resume-resolve-once";
+        let root = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
         let profile_path =
             crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
@@ -1178,148 +1333,20 @@ mod tests {
         )
         .unwrap();
         let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
-        let _home = EnvGuard::set(&[
-            ("HOME", root.path().to_path_buf()),
-            ("CLAUDE_CONFIG_DIR", root.path().join(".claude")),
-        ]);
-        let mut inst = tool_instance("work-claude", root.path().to_str().unwrap());
-        inst.source_profile = PROFILE.into();
-        inst.command = "work-claude".into();
-        assert!(inst.execution_agent().is_err());
-        let mut first = inst.command.clone();
-        assert!(!inst
-            .apply_session_flags(
-                &mut first,
-                "test",
-                None,
-                None,
-                &super::execution::AgentLaunchContext::host(
-                    inst.default_selector_agent(),
-                    inst.default_selector_agent()
-                        .and_then(|agent| inst.host_agent_command(agent, None))
-                        .as_ref()
-                ),
-                &mut inst.conversation_state()
-            )
-            .unwrap());
-        let sid = inst.agent_session_id.clone().expect("fresh Claude pin");
-        assert_eq!(first, format!("work-claude --session-id {sid}"));
-
-        let canonical_project = std::fs::canonicalize(&inst.project_path).unwrap();
-        let encoded = crate::session::capture::encode_claude_project_path(
-            &canonical_project.to_string_lossy(),
-        );
-        let project = root.path().join(".claude/projects").join(encoded);
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
-        let mut resumed = inst.command.clone();
-        assert!(inst
-            .apply_session_flags(
-                &mut resumed,
-                "test",
-                None,
-                None,
-                &super::execution::AgentLaunchContext::host(
-                    inst.default_selector_agent(),
-                    inst.default_selector_agent()
-                        .and_then(|agent| inst.host_agent_command(agent, None))
-                        .as_ref()
-                ),
-                &mut inst.conversation_state()
-            )
-            .unwrap());
-        assert_eq!(resumed, format!("work-claude --resume {sid}"));
-        for intent in [
-            ResumeIntent::Use(sid.clone()),
-            ResumeIntent::Fork { from: sid.clone() },
+        // Direct launch, bare wrapper, and a tool with no session support.
+        for (tool, command) in [
+            ("claude", "claude"),
+            ("work-claude", "work-claude"),
+            ("shell", ""),
         ] {
-            inst.resume_intent = intent;
-            let mut command = inst.command.clone();
-            assert!(inst
-                .apply_session_flags(
-                    &mut command,
-                    "test",
-                    None,
-                    None,
-                    &super::execution::AgentLaunchContext::host(
-                        inst.default_selector_agent(),
-                        inst.default_selector_agent()
-                            .and_then(|agent| inst.host_agent_command(agent, None))
-                            .as_ref()
-                    ),
-                    &mut inst.conversation_state()
-                )
-                .is_err());
-            assert_eq!(command, "work-claude");
+            let mut inst = tool_instance(tool, root.path().to_str().unwrap());
+            inst.source_profile = PROFILE.into();
+            inst.command = command.into();
+            crate::session::config::profile_config::RESOLVES.with(|n| n.set(0));
+            inst.terminal_context_resume_cached();
+            let resolves = crate::session::config::profile_config::RESOLVES.with(|n| n.get());
+            assert_eq!(resolves, 1, "{tool} resolved config {resolves} times");
         }
-        inst.resume_intent = ResumeIntent::Default;
-        for unsafe_command in [
-            "ssh -t host claude",
-            "/opt/work-claude",
-            "work-claude | cat",
-            "work-claude --",
-        ] {
-            inst.command = unsafe_command.into();
-            assert!(!inst.supports_native_resume(), "{unsafe_command}");
-            let mut command = unsafe_command.to_string();
-            assert!(!inst
-                .apply_session_flags(
-                    &mut command,
-                    "test",
-                    None,
-                    None,
-                    &super::execution::AgentLaunchContext::host(
-                        inst.default_selector_agent(),
-                        inst.default_selector_agent()
-                            .and_then(|agent| inst.host_agent_command(agent, None))
-                            .as_ref()
-                    ),
-                    &mut inst.conversation_state()
-                )
-                .unwrap());
-            assert_eq!(command, unsafe_command);
-        }
-        inst.command = "codex".into();
-        assert!(inst.legacy_default_selector_agent().is_none());
-        inst.command = "work-claude".into();
-        inst.extra_args = "--resume external".into();
-        let mut conflict = "work-claude --resume external".to_string();
-        assert!(inst
-            .apply_session_flags(
-                &mut conflict,
-                "test",
-                None,
-                None,
-                &super::execution::AgentLaunchContext::host(
-                    inst.default_selector_agent(),
-                    inst.default_selector_agent()
-                        .and_then(|agent| inst.host_agent_command(agent, None))
-                        .as_ref()
-                ),
-                &mut inst.conversation_state()
-            )
-            .is_err());
-        let mut launched = tool_instance("work-claude", root.path().to_str().unwrap());
-        launched.source_profile = PROFILE.into();
-        launched.command = "work-claude".into();
-        let fresh = launched
-            .prepare_launch_command(launched.conversation_state())
-            .unwrap();
-        let launched_sid = launched.agent_session_id.clone().unwrap();
-        assert!(!fresh.is_existing);
-        assert!(fresh
-            .command
-            .unwrap()
-            .contains(&format!("work-claude --session-id {launched_sid}")));
-        std::fs::write(project.join(format!("{launched_sid}.jsonl")), "{}\n").unwrap();
-        let restart = launched
-            .prepare_launch_command(launched.conversation_state())
-            .unwrap();
-        assert!(restart.is_existing);
-        assert!(restart
-            .command
-            .unwrap()
-            .contains(&format!("work-claude --resume {launched_sid}")));
     }
 
     #[test]
@@ -1383,25 +1410,11 @@ work-opencode = "opencode"
             assert_eq!((sid, existing), (Some(SID.into()), true), "{tool}");
             assert_eq!(inst.agent_session_id.as_deref(), Some(SID), "{tool}");
             if tool == "work-claude" {
-                let mut command = tool.to_string();
-                assert!(inst
-                    .apply_session_flags(
-                        &mut command,
-                        "test",
-                        None,
-                        None,
-                        &super::execution::AgentLaunchContext::host(
-                            inst.default_selector_agent(),
-                            inst.default_selector_agent()
-                                .and_then(|agent| inst.host_agent_command(agent, None))
-                                .as_ref()
-                        ),
-                        &mut inst.conversation_state()
-                    )
-                    .unwrap());
-                assert_eq!(command, format!("{tool} --resume {SID}"));
+                let before = inst.conversation_state();
+                assert!(inst.prepare_launch_command(before.clone()).is_err());
+                assert_eq!(inst.conversation_state(), before);
             }
-            if tool == "work-pi" && crate::agents::pi_supports_session_id_flag() {
+            if tool == "work-pi" {
                 let mut fresh = tool_instance(tool, root.path().to_str().unwrap());
                 fresh.source_profile = PROFILE.into();
                 fresh.command = tool.into();
@@ -1409,7 +1422,6 @@ work-opencode = "opencode"
                 assert!(!fresh
                     .apply_session_flags(
                         &mut command,
-                        "test",
                         None,
                         None,
                         &super::execution::AgentLaunchContext::host(
@@ -1422,10 +1434,8 @@ work-opencode = "opencode"
                         &mut fresh.conversation_state()
                     )
                     .unwrap());
-                assert!(
-                    command.starts_with(&format!("{tool} --session-id ")),
-                    "{command}"
-                );
+                assert_eq!(command, tool);
+                assert!(fresh.agent_session_id.is_none());
             }
         }
 
@@ -1623,7 +1633,6 @@ work-opencode = "opencode"
         ] {
             let result = sandboxed.apply_session_flags(
                 &mut command,
-                "sandbox fork",
                 Some(agent),
                 None,
                 &super::execution::AgentLaunchContext::resolved(generation),
@@ -1633,6 +1642,47 @@ work-opencode = "opencode"
             assert!(initial.matches(&sandboxed));
             assert_eq!(command, "opencode", "a refused fork must not alter argv");
         }
+    }
+
+    /// Prime mints the child id, so the fork carries only the parent, and only a
+    /// sandbox can capture what it mints.
+    #[test]
+    #[serial_test::serial]
+    fn prime_fork_launches_with_the_parent_only_and_only_in_a_sandbox() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let agent = crate::agents::get_agent("prime-agent").expect("prime is a builtin agent");
+        let generation = crate::agents::AgentGeneration::Current;
+
+        let fork = |sandboxed: bool| {
+            let mut inst = tool_instance("prime-agent", project.to_str().unwrap());
+            if sandboxed {
+                inst.sandbox_info =
+                    Some(super::super::test_helpers::test_sandbox("prime-fork", None));
+            }
+            inst.resume_intent = ResumeIntent::Fork {
+                from: "parent-1111".to_string(),
+            };
+            inst.agent_session_id = Some("child-2222".to_string());
+            let mut command = "prime-agent".to_string();
+            let result = inst.apply_session_flags(
+                &mut command,
+                Some(agent),
+                None,
+                &super::execution::AgentLaunchContext::resolved(generation),
+                &mut inst.conversation_state(),
+            );
+            (result, command)
+        };
+
+        let (result, command) = fork(false);
+        assert!(result.is_err());
+        assert_eq!(command, "prime-agent", "a refused fork must not alter argv");
+        let (result, command) = fork(true);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(command, "prime-agent --fork parent-1111");
     }
 
     /// An attested host launch forks whatever binary it resolved, even when the
@@ -1666,7 +1716,9 @@ work-opencode = "opencode"
             identity_extension: None,
         };
         let execution = super::execution::NativeExecution {
-            agent: crate::agents::get_agent("opencode").unwrap(),
+            agent: super::execution::NativeAgent::Builtin(
+                crate::agents::get_agent("opencode").unwrap(),
+            ),
             binding: crate::session::ExecutionBinding {
                 agent: "opencode".into(),
                 stores: Vec::new(),
@@ -1732,6 +1784,129 @@ work-opencode = "opencode"
     }
 
     #[test]
+    #[serial]
+    #[serial(hook_base)]
+    fn daemon_backfills_legacy_capture_and_scoped_publications_without_writes_on_misses() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        const PROFILE: &str = "daemon-finished-capture";
+        const SID: &str = "11111111-2222-4333-8444-555555555555";
+        let root = tempdir().unwrap();
+        let _env = crate::server::test_support::RuntimeEnvGuard::set(root.path());
+        let (_hooks, hook_base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                crate::hooks::test_support::BaseGuard::set_thread_base(hook_base.clone());
+            })
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (scoped, published, rejected) in [
+                (true, false, false),
+                (true, true, true),
+                (true, true, false),
+                (false, false, false),
+                (false, true, true),
+                (false, true, false),
+            ] {
+                let mut inst = tool_instance("claude", root.path().to_str().unwrap());
+                inst.source_profile = PROFILE.into();
+                inst.status = Status::Stopped;
+                inst.resume_probe_failed_sid = rejected.then(|| SID.to_owned());
+                let directory = write_sidecar(&inst.id, SID);
+                if scoped {
+                    let launch_id = uuid::Uuid::new_v4().to_string();
+                    let leaf = crate::hooks::session_id_leaf(Some(&launch_id)).unwrap();
+                    let sidecar = directory.join(leaf.as_ref());
+                    if published {
+                        std::fs::write(&sidecar, SID).unwrap();
+                    }
+                    inst.active_execution = Some(ActiveExecution {
+                        launch_id,
+                        binding: ExecutionBinding {
+                            agent: "claude".into(),
+                            stores: vec![root.path().join("claude")],
+                            configuration: Vec::new(),
+                            cwd: root.path().into(),
+                            cwd_filesystem: "host".into(),
+                            filesystem: "host".into(),
+                            exported_default_store: None,
+                        },
+                        capture: Some(CaptureContext::Hooks(sidecar)),
+                        container: None,
+                    });
+                } else if !published {
+                    std::fs::remove_file(directory.join("session_id")).unwrap();
+                }
+                let session = inst.tmux_session().unwrap();
+                let owned = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+                for args in [
+                    vec!["new-session", "-d", "-s", owned.name(), "sleep 60"],
+                    vec![
+                        "set-option",
+                        "-w",
+                        "-t",
+                        owned.name(),
+                        "remain-on-exit",
+                        "on",
+                    ],
+                    vec!["respawn-pane", "-k", "-t", owned.name(), "true"],
+                ] {
+                    let result = crate::tmux::tmux_command().args(args).output().unwrap();
+                    assert!(
+                        result.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                }
+                let pane = crate::tmux::test_helpers::only_pane_id(owned.name());
+                crate::tmux::test_helpers::wait_for_pane_dead(&pane);
+                crate::tmux::refresh_session_cache();
+                let live = crate::tmux::LiveSessionSnapshot::new();
+                assert!(!inst.has_live_agent_pane_in(&live));
+                assert!(inst.tmux_alive_cached());
+                assert_eq!(
+                    inst.try_retroactive_capture().map(|value| value.sid),
+                    published.then(|| SID.to_owned())
+                );
+                seed_disk_for_sidecar_test(PROFILE, &inst);
+                let storage = crate::session::Storage::open_unwatched(PROFILE).unwrap();
+                let registry = crate::session::get_app_dir()
+                    .unwrap()
+                    .join("profiles")
+                    .join(PROFILE)
+                    .join("sessions.json");
+                let before = std::fs::read(&registry).unwrap();
+                let state = crate::server::test_support::build_test_app_state(
+                    storage.load_with_groups().unwrap().0,
+                );
+                let repair_started = std::time::Instant::now();
+                crate::server::test_support::drain_session_id_updates_for_test(&state).await;
+                let rows = state.instances.read().await;
+                let persisted = storage.load_with_groups().unwrap().0;
+                assert_eq!(
+                    rows[0].agent_session_id.as_deref(),
+                    (published && !rejected).then_some(SID)
+                );
+                assert_eq!(
+                    persisted[0].agent_session_id.as_deref(),
+                    (published && !rejected).then_some(SID)
+                );
+                assert!(rows[0].capture_poller.handle().is_none());
+                assert!(persisted[0].lifecycle_reservation.is_none());
+                if !published || rejected {
+                    assert_eq!(std::fs::read(&registry).unwrap(), before);
+                    assert!(!rows[0].finished_execution_identity_is_due(&live, repair_started));
+                }
+                state.shutdown.cancel();
+            }
+        });
+    }
+
+    #[test]
     #[serial_test::serial]
     fn persisted_native_id_roundtrip_resumes_the_same_conversation() {
         let temp = tempfile::tempdir().unwrap();
@@ -1773,7 +1948,7 @@ work-opencode = "opencode"
         assert!(is_existing);
         assert_eq!(
             crate::session::instance::launch_command::build_resume_flags(
-                "claude",
+                crate::agents::get_agent("claude"),
                 session_id.as_deref().unwrap(),
                 is_existing,
             ),
@@ -1798,7 +1973,6 @@ work-opencode = "opencode"
             assert_eq!(
                 inst.apply_session_flags(
                     &mut cmd,
-                    "test",
                     crate::agents::get_agent(tool),
                     None,
                     &super::execution::AgentLaunchContext::host(
@@ -1824,7 +1998,6 @@ work-opencode = "opencode"
         assert!(!automatic_copilot
             .apply_session_flags(
                 &mut automatic_cmd,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1846,7 +2019,6 @@ work-opencode = "opencode"
         assert!(host_prime
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1922,7 +2094,6 @@ work-opencode = "opencode"
         assert!(wrapped
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 wrapped.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1955,7 +2126,6 @@ work-opencode = "opencode"
         assert!(direct
             .apply_session_flags(
                 &mut direct_cmd,
-                "test",
                 direct.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -1984,7 +2154,6 @@ work-opencode = "opencode"
         assert!(qualified
             .apply_session_flags(
                 &mut qualified_cmd,
-                "test",
                 qualified.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2015,7 +2184,6 @@ work-opencode = "opencode"
             assert!(
                 bare.apply_session_flags(
                     &mut bare_cmd,
-                    "test",
                     bare.resolved_agent(),
                     None,
                     &super::execution::AgentLaunchContext::host(
@@ -2042,7 +2210,6 @@ work-opencode = "opencode"
         assert!(!inst
             .apply_session_flags(
                 &mut cmd,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2056,8 +2223,8 @@ work-opencode = "opencode"
             .unwrap());
         assert_eq!(cmd, "gemini");
         inst.capture_started_at = Some(std::time::SystemTime::now());
-        inst.maybe_start_poller_since(None);
-        assert!(inst.session_id_poller.is_none());
+        inst.maybe_start_poller_since();
+        assert!(inst.capture_poller.handle().is_none());
     }
 
     /// A command's own session selector skips AoE injection, and conflicts with AoE state.
@@ -2083,7 +2250,6 @@ work-opencode = "opencode"
             assert!(!inst
                 .apply_session_flags(
                     &mut actual,
-                    "test",
                     None,
                     None,
                     &super::execution::AgentLaunchContext::host(
@@ -2113,7 +2279,6 @@ work-opencode = "opencode"
                 let error = managed
                     .apply_session_flags(
                         &mut command.to_string(),
-                        "test",
                         None,
                         None,
                         &super::execution::AgentLaunchContext::host(
@@ -2143,7 +2308,6 @@ work-opencode = "opencode"
         assert!(!external
             .apply_session_flags(
                 &mut command,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2165,7 +2329,6 @@ work-opencode = "opencode"
         assert!(value_token
             .apply_session_flags(
                 &mut command,
-                "test",
                 value_token.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2190,7 +2353,6 @@ work-opencode = "opencode"
         assert!(!alias
             .apply_session_flags(
                 &mut command,
-                "test",
                 alias.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2210,22 +2372,26 @@ work-opencode = "opencode"
     fn terminal_context_resume_matches_emission_constraints() {
         let sid = "44444444-4444-4444-8444-444444444444".to_string();
         let mut inst = tool_instance("claude", "/tmp/context");
+        let config = resume_profile_config(&inst.source_profile);
         assert_eq!(
-            inst.terminal_context_resume_with_runtime_source(|| {
-                crate::tmux::SessionExistence::Absent
-            }),
+            inst.terminal_context_resume_with_runtime_source(
+                || &config,
+                || { crate::tmux::SessionExistence::Absent }
+            ),
             TerminalContextResume::NoTarget
         );
         assert_eq!(
-            inst.terminal_context_resume_with_runtime_source(|| {
-                crate::tmux::SessionExistence::Present
-            }),
+            inst.terminal_context_resume_with_runtime_source(
+                || &config,
+                || { crate::tmux::SessionExistence::Present }
+            ),
             TerminalContextResume::RuntimeCheckRequired
         );
         assert_eq!(
-            inst.terminal_context_resume_with_runtime_source(|| {
-                crate::tmux::SessionExistence::Unknown
-            }),
+            inst.terminal_context_resume_with_runtime_source(
+                || &config,
+                || { crate::tmux::SessionExistence::Unknown }
+            ),
             TerminalContextResume::RuntimeCheckRequired
         );
         inst.agent_session_id = Some(sid.clone());
@@ -2257,7 +2423,6 @@ work-opencode = "opencode"
         assert!(inst
             .apply_session_flags(
                 &mut command,
-                "test",
                 inst.resolved_agent(),
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2310,7 +2475,6 @@ work-opencode = "opencode"
         assert!(inst
             .apply_session_flags(
                 &mut pinned,
-                "test",
                 None,
                 None,
                 &super::execution::AgentLaunchContext::host(
@@ -2351,6 +2515,19 @@ work-opencode = "opencode"
             pairs.push(("XDG_CONFIG_HOME", temp.path().join(".config")));
             pairs.push(("CLAUDE_CONFIG_DIR", temp.path().join(".claude")));
             EnvGuard::set(&pairs)
+        }
+
+        /// The transcript probe resolves the existing prefix of the project
+        /// path, so a literal `/tmp/...` fixture would be looked up under
+        /// `/private/tmp/...` on macOS. Create the directory and hand back its
+        /// canonical spelling so the fixture and the probe agree.
+        fn canonical_project(temp: &TempDir, name: &str) -> String {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::canonicalize(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
         }
 
         fn write_transcript(claude_home: &Path, project_path: &str, sid: &str, age_secs: u64) {
@@ -2467,11 +2644,11 @@ work-opencode = "opencode"
                 let temp = tempdir().unwrap();
                 let _home = claude_home_guard(&temp);
                 let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
-                let project_path = "/tmp/aoe-test-verify-on-resume";
+                let project_path = canonical_project(&temp, "aoe-test-verify-on-resume");
                 for (sid, age) in transcripts {
-                    write_transcript(&temp.path().join(".claude"), project_path, sid, *age);
+                    write_transcript(&temp.path().join(".claude"), &project_path, sid, *age);
                 }
-                let mut inst = tool_instance(tool, project_path);
+                let mut inst = tool_instance(tool, &project_path);
                 inst.agent_session_id = Some(stored.to_string());
                 if sandboxed {
                     inst.sandbox_info = Some(test_sandbox("verify-sandbox", None));
@@ -2533,14 +2710,14 @@ work-opencode = "opencode"
         fn same_cwd_sessions_resume_their_own_profile_scoped_conversation() {
             let temp = tempdir().unwrap();
             let _guard = claude_home_guard(&temp);
-            let project_path = "/tmp/aoe-test-3399-shared-cwd";
+            let project_path = canonical_project(&temp, "aoe-test-3399-shared-cwd");
             let cases = [
                 ("aoe-3399-personal", "11111111-1111-4111-8111-111111111111"),
                 ("aoe-3399-work", "22222222-2222-4222-8222-222222222222"),
             ];
             let home_for = |profile: &str| temp.path().join(format!(".claude-{profile}"));
             for (profile, sid) in cases {
-                write_transcript(&home_for(profile), project_path, sid, 3600);
+                write_transcript(&home_for(profile), &project_path, sid, 3600);
                 let config_path = crate::session::get_profile_dir_path(profile)
                     .unwrap()
                     .join("config.toml");
@@ -2552,7 +2729,7 @@ work-opencode = "opencode"
                 fs::write(&config_path, config).unwrap();
             }
             let acquire = |profile: &str, sid: &str, minted: Option<&str>| {
-                let mut inst = tool_instance("claude", project_path);
+                let mut inst = tool_instance("claude", &project_path);
                 inst.source_profile = profile.to_string();
                 inst.agent_session_id = Some(sid.to_string());
                 inst.pending_host_env = minted
@@ -2596,7 +2773,7 @@ work-opencode = "opencode"
             assert_eq!(acquired, (Some(pinned.to_string()), false));
             assert_eq!(inst.agent_session_id.as_deref(), Some(pinned));
             assert_eq!(
-                build_resume_flags("pi", pinned, false),
+                build_resume_flags(crate::agents::get_agent("pi"), pinned, false),
                 format!("--session-id {pinned}")
             );
 

@@ -1,7 +1,7 @@
 //! Structured view render: transcript, approval shelf, queue, composer, and
 //! status line, with pickers floating above the composer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -21,7 +21,9 @@ use super::reducer::{
 use super::state::{FileIndex, PickerKind, PickerTarget, StructuredViewState, ViewLayout};
 use crate::acp::approvals::{tool_target, ToolTarget, CMD_KEYS, PATH_KEYS};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
-use crate::acp::state::{AuthStatusKind, SessionUsage, ToolOutputBlock};
+use crate::acp::state::{
+    AuthStatusKind, SessionUsage, SubagentRecord, SubagentState, ToolOutputBlock,
+};
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
 use crate::tui::plugin_ui;
@@ -571,6 +573,12 @@ fn render_slash_picker(
         &matches,
         |cmd| {
             let mut spans = vec![Span::raw(format!("/{}", cmd.name))];
+            if let Some(hint) = &cmd.input_hint {
+                spans.push(Span::styled(
+                    format!(" {hint}"),
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
             if !cmd.description.is_empty() {
                 spans.push(Span::styled(
                     format!("  {}", cmd.description),
@@ -719,7 +727,7 @@ fn render_transcript(
         );
     }
 
-    let text = wrapped_transcript(state, theme, text_area.width);
+    let text = wrapped_transcript(state, theme, text_area.width, ToolOutputMode::Compact);
     // Pre-wrapped at the render width, so visual rows are logical rows.
     let total = text.lines.len().min(u16::MAX as usize) as u16;
     let max = total.saturating_sub(text_area.height);
@@ -867,14 +875,26 @@ pub struct TranscriptGeometry {
     pub total_lines: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ToolOutputMode<'a> {
+    Compact,
+    Retained(&'a [crate::acp::transcript::UnfinishedToolOutput]),
+}
+
 /// The transcript pre-wrapped at `width`: the single source of transcript
 /// geometry for painting, scroll clamping, and selection.
-pub(crate) fn wrapped_transcript(
+pub(super) fn wrapped_transcript(
     state: &StructuredViewState,
     theme: &Theme,
     width: u16,
+    tool_output: ToolOutputMode,
 ) -> Text<'static> {
-    let lines = transcript_lines(&state.transcript, theme, state.path_roots.as_ref());
+    let lines = transcript_lines(
+        &state.transcript,
+        theme,
+        state.path_roots.as_ref(),
+        tool_output,
+    );
     let mut wrapped: Vec<Line<'static>> = Vec::with_capacity(lines.len());
     for line in lines {
         wrap_line_into(own_line(line), width, &mut wrapped);
@@ -928,57 +948,211 @@ fn own_line(line: Line<'_>) -> Line<'static> {
     Line::from(spans).style(line.style)
 }
 
-/// Word-wrap a styled line at the last space, hard-breaking long words.
-/// Unlike `markdown::wrap_line_into`, tabs are not expanded.
-fn wrap_line_into(line: Line<'static>, width: u16, out: &mut Vec<Line<'static>>) {
-    use unicode_width::UnicodeWidthChar;
+/// Keep each grapheme in its first scalar's style without copying unaffected spans.
+fn join_split_graphemes(line: &mut Line<'static>) {
+    use std::borrow::Cow;
+    use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
+    let spans = &line.spans;
+    if spans.len() < 2 {
+        return;
+    }
+    let total = spans.iter().map(|span| span.content.len()).sum();
+    let Some(mut chunk) = spans.iter().position(|span| !span.content.is_empty()) else {
+        return;
+    };
+    let mut cursor = GraphemeCursor::new(0, total, true);
+    let mut chunk_start = 0;
+    let mut previous_chunk = chunk;
+    let mut first = chunk;
+    let mut crossings = Vec::new();
+    let mut bridge = [0; 8];
+    let mut bridge_len = 0;
+    let mut bridge_start = 0;
+    let mut backward_context = None;
+    loop {
+        let (text, start) = if bridge_len == 0 {
+            (spans[chunk].content.as_ref(), chunk_start)
+        } else {
+            (
+                std::str::from_utf8(&bridge[..bridge_len]).expect("encoded scalars"),
+                bridge_start,
+            )
+        };
+        match cursor.next_boundary(text, start) {
+            Ok(Some(end)) => {
+                backward_context = None;
+                bridge_len = 0;
+                let (last, prefix) = if end == chunk_start {
+                    (previous_chunk, spans[previous_chunk].content.len())
+                } else {
+                    (chunk, end - chunk_start)
+                };
+                if first != last {
+                    crossings.push((first, last, prefix));
+                }
+                first = chunk;
+                if end == chunk_start + spans[chunk].content.len() {
+                    first += 1;
+                    while first < spans.len() && spans[first].content.is_empty() {
+                        first += 1;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(GraphemeIncomplete::NextChunk) => {
+                backward_context = None;
+                if bridge_len != 0 {
+                    bridge_len = 0;
+                } else {
+                    let previous = spans[chunk]
+                        .content
+                        .chars()
+                        .next_back()
+                        .expect("nonempty span");
+                    previous_chunk = chunk;
+                    chunk_start += spans[chunk].content.len();
+                    chunk += 1;
+                    while spans[chunk].content.is_empty() {
+                        chunk += 1;
+                    }
+                    let next = spans[chunk].content.chars().next().expect("nonempty span");
+                    // Overlap prevents chunk-start pre-context from recounting cached scalars.
+                    previous.encode_utf8(&mut bridge);
+                    next.encode_utf8(&mut bridge[previous.len_utf8()..]);
+                    bridge_len = previous.len_utf8() + next.len_utf8();
+                    bridge_start = chunk_start - previous.len_utf8();
+                }
+            }
+            Err(GraphemeIncomplete::PreContext(end)) => {
+                let (mut context, mut start) = backward_context
+                    .filter(|(_, start)| end <= *start)
+                    .unwrap_or((chunk, chunk_start));
+                while start >= end {
+                    context -= 1;
+                    start -= spans[context].content.len();
+                }
+                cursor.provide_context(&spans[context].content[..end - start], start);
+                backward_context = Some((context, start));
+            }
+            Err(error) => unreachable!("valid span cursor: {error:?}"),
+        }
+    }
+    if crossings.is_empty() {
+        return;
+    }
+    for (first, last, prefix) in crossings {
+        let extra = line.spans[first + 1..last]
+            .iter()
+            .map(|span| span.content.len())
+            .sum::<usize>()
+            + prefix;
+        let (before, after) = line.spans.split_at_mut(first + 1);
+        let target = &mut before[first].content;
+        match target {
+            Cow::Borrowed(text) => {
+                let mut joined = String::with_capacity(text.len() + extra);
+                joined.push_str(text);
+                *target = Cow::Owned(joined);
+            }
+            Cow::Owned(text) => text.reserve(extra),
+        }
+        let target = target.to_mut();
+        for span in &mut after[..last - first - 1] {
+            target.push_str(&std::mem::take(&mut span.content));
+        }
+        let tail = &mut after[last - first - 1].content;
+        match std::mem::take(tail) {
+            Cow::Borrowed(text) => {
+                target.push_str(&text[..prefix]);
+                *tail = Cow::Borrowed(&text[prefix..]);
+            }
+            Cow::Owned(mut text) => {
+                target.push_str(&text[..prefix]);
+                text.drain(..prefix);
+                *tail = Cow::Owned(text);
+            }
+        }
+    }
+    line.spans.retain(|span| !span.content.is_empty());
+}
+
+pub(super) fn wrap_line_into(mut line: Line<'static>, width: u16, out: &mut Vec<Line<'static>>) {
+    use ratatui::buffer::CellWidth;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    join_split_graphemes(&mut line);
     let width = width.max(1) as usize;
-    if line.width() <= width {
+    let painted_width: usize = line
+        .spans
+        .iter()
+        .map(|span| crate::tui::components::text::rendered_width(&span.content))
+        .sum();
+    if painted_width <= width {
         out.push(line);
         return;
     }
-    let chars: Vec<(char, Style)> = line
-        .spans
-        .iter()
-        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
-        .collect();
-    let mut row: Vec<(char, Style)> = Vec::new();
-    let mut row_width = 0usize;
-    let mut last_space: Option<usize> = None;
-    let flush = |row: &mut Vec<(char, Style)>, out: &mut Vec<Line<'static>>| {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (c, style) in row.drain(..) {
-            match spans.last_mut() {
-                Some(last) if last.style == style => last.content.to_mut().push(c),
-                _ => spans.push(Span::styled(c.to_string(), style)),
-            }
+    let emit = |glyphs: &[(usize, std::ops::Range<usize>, usize)], out: &mut Vec<Line<'static>>| {
+        if glyphs.is_empty() {
+            return;
         }
-        out.push(Line::from(spans));
+        let mut spans = Vec::new();
+        let mut i = 0;
+        while i < glyphs.len() {
+            let source = glyphs[i].0;
+            let start = glyphs[i].1.start;
+            let mut end = glyphs[i].1.end;
+            i += 1;
+            while i < glyphs.len() && glyphs[i].0 == source {
+                end = glyphs[i].1.end;
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line.spans[source].content[start..end].to_owned(),
+                line.spans[source].style,
+            ));
+        }
+        let mut wrapped = Line::from(spans).style(line.style);
+        wrapped.alignment = line.alignment;
+        out.push(wrapped);
     };
-    for (c, style) in chars {
-        let cw = c.width().unwrap_or(0);
-        if row_width + cw > width && !row.is_empty() {
-            if let Some(cut) = last_space {
-                // The break space is dropped, like a terminal word wrap.
-                let tail: Vec<(char, Style)> = row.split_off(cut + 1);
-                row.truncate(cut);
-                flush(&mut row, out);
-                row = tail;
-                row_width = row.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+    let mut row: Vec<(usize, std::ops::Range<usize>, usize)> = Vec::new();
+    let mut row_width = 0;
+    let mut last_space = None;
+    for (span_index, span) in line.spans.iter().enumerate() {
+        for (byte, grapheme) in span.content.grapheme_indices(true) {
+            let cells = if grapheme.contains(char::is_control) {
+                0
             } else {
-                flush(&mut row, out);
-                row_width = 0;
+                grapheme.cell_width() as usize
+            };
+            while row_width + cells > width && row_width > 0 {
+                if let Some(cut) = last_space {
+                    emit(&row[..cut], out);
+                    row.drain(..=cut);
+                } else {
+                    emit(&row, out);
+                    row.clear();
+                }
+                row_width = row.iter().map(|glyph| glyph.2).sum();
+                last_space = row.iter().rposition(|(index, range, _)| {
+                    &line.spans[*index].content[range.clone()] == " "
+                });
             }
-            last_space = None;
+            if grapheme == " " {
+                last_space = Some(row.len());
+            }
+            row.push((span_index, byte..byte + grapheme.len(), cells));
+            row_width += cells;
+            if cells > width {
+                emit(&row, out);
+                row.clear();
+                row_width = 0;
+                last_space = None;
+            }
         }
-        if c == ' ' {
-            last_space = Some(row.len());
-        }
-        row.push((c, style));
-        row_width += cw;
     }
-    flush(&mut row, out);
+    emit(&row, out);
 }
 
 fn render_status(
@@ -1019,6 +1193,13 @@ fn render_status(
         spans.push(Span::styled(
             format!("· {mode} "),
             Style::default().fg(theme.title),
+        ));
+    }
+    for toggle in state.transcript.toggles() {
+        let on = toggle.current_value == "on";
+        spans.push(Span::styled(
+            format!("· {} {} ", toggle.name, if on { "on" } else { "off" }),
+            Style::default().fg(if on { theme.title } else { theme.hint }),
         ));
     }
     // Label only: the payload can carry the account email, which has no place
@@ -1344,6 +1525,7 @@ fn transcript_lines(
     transcript: &AcpTranscript,
     theme: &Theme,
     path_roots: Option<&SessionPathRoots>,
+    tool_output: ToolOutputMode,
 ) -> Vec<Line<'static>> {
     let rows = &transcript.server_rows;
     // One card per tool call at its start row; the last terminal row wins.
@@ -1355,6 +1537,31 @@ fn transcript_lines(
             }
         }
     }
+
+    // Child tool calls nest under a parent card present in the window; others
+    // stay at top level.
+    let starts: HashSet<&str> = rows
+        .iter()
+        .filter(|row| row.kind == TranscriptRowKind::ToolStart)
+        .filter_map(|row| row.tool_call_id.as_deref())
+        .collect();
+    let mut children: HashMap<&str, Vec<&TranscriptRow>> = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.kind == TranscriptRowKind::ToolStart)
+    {
+        if let Some(parent) = in_window_parent(row, &starts) {
+            children.entry(parent).or_default().push(row);
+        }
+    }
+    let blocks = ToolBlocks {
+        completions: &completions,
+        children: &children,
+        subagents: &transcript.subagents,
+        theme,
+        path_roots,
+        tool_output,
+    };
 
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut i = 0;
@@ -1376,6 +1583,20 @@ fn transcript_lines(
                 out.push(Line::default());
                 continue;
             }
+            TranscriptRowKind::Thinking => {
+                let group = &row.group_id;
+                let mut text = String::new();
+                while i < rows.len()
+                    && rows[i].kind == TranscriptRowKind::Thinking
+                    && &rows[i].group_id == group
+                {
+                    text.push_str(&rows[i].text);
+                    i += 1;
+                }
+                out.push(thinking_preview_line(&text));
+                out.push(Line::default());
+                continue;
+            }
             TranscriptRowKind::UserPrompt => {
                 // Note attachments so an image-only prompt doesn't look empty.
                 let mut text = match &row.origin_plugin {
@@ -1394,9 +1615,10 @@ fn transcript_lines(
                 out.push(Line::default());
             }
             TranscriptRowKind::ToolStart => {
-                let card = tool_card_from_rows(row, &completions);
-                out.extend(render_tool_lines(&card, theme, path_roots));
-                out.push(Line::default());
+                if in_window_parent(row, &starts).is_none() {
+                    out.extend(blocks.lines(row));
+                    out.push(Line::default());
+                }
             }
             TranscriptRowKind::ToolComplete
             | TranscriptRowKind::ToolError
@@ -1445,6 +1667,19 @@ fn transcript_lines(
         }
         i += 1;
     }
+    if let ToolOutputMode::Retained(outputs) = tool_output {
+        for output in outputs {
+            out.push(Line::styled(
+                format!(
+                    "Retained tool output · completion unavailable · {}",
+                    output.tool_call_id
+                ),
+                Style::default().fg(theme.hint),
+            ));
+            out.extend(styled_output_lines(&output.text));
+            out.push(Line::default());
+        }
+    }
     if out.is_empty() {
         out.push(Line::from(Span::styled(
             "(no events yet, waiting for the agent…)",
@@ -1452,6 +1687,114 @@ fn transcript_lines(
         )));
     }
     out
+}
+
+/// The spawning tool call of `row`, when its card is in the window.
+fn in_window_parent<'a>(row: &'a TranscriptRow, starts: &HashSet<&str>) -> Option<&'a str> {
+    let parent = row.tool.as_ref()?.parent_tool_call_id.as_deref()?;
+    (starts.contains(parent) && row.tool_call_id.as_deref() != Some(parent)).then_some(parent)
+}
+
+/// What nested tool rendering needs, shared across the recursion.
+struct ToolBlocks<'a> {
+    completions: &'a HashMap<&'a str, &'a TranscriptRow>,
+    children: &'a HashMap<&'a str, Vec<&'a TranscriptRow>>,
+    subagents: &'a [SubagentRecord],
+    theme: &'a Theme,
+    path_roots: Option<&'a SessionPathRoots>,
+    tool_output: ToolOutputMode<'a>,
+}
+
+impl ToolBlocks<'_> {
+    /// A tool card, then its child calls indented below it.
+    fn lines(&self, row: &TranscriptRow) -> Vec<Line<'static>> {
+        let id = row.tool_call_id.as_deref();
+        let record = id.and_then(|id| {
+            self.subagents
+                .iter()
+                .find(|record| record.parent_tool_call_id.as_deref() == Some(id))
+        });
+        let mut lines = if matches!(self.tool_output, ToolOutputMode::Retained(_)) {
+            let completion = id.and_then(|id| self.completions.get(id)).copied();
+            retained_tool_lines(row, completion, self.theme, self.path_roots)
+        } else {
+            let mut card = tool_card_from_rows(row, self.completions);
+            // The roster, not the launch call, says whether the child is still
+            // active: a stop at turn end must not close a running child's card,
+            // and an idle child may never send a reply.
+            if let Some(record) = record {
+                let stopped = matches!(
+                    &card.completed,
+                    Some(c) if c.outcome == ToolOutcome::Stopped
+                );
+                match record.state {
+                    SubagentState::Running | SubagentState::RequiresAction if stopped => {
+                        card.completed = None;
+                    }
+                    SubagentState::Idle if card.completed.is_none() || stopped => {
+                        card.completed = Some(ToolCompletion {
+                            outcome: match record.stop_reason.as_deref() {
+                                Some("error") => ToolOutcome::Error,
+                                Some("cancelled") => ToolOutcome::Stopped,
+                                _ => ToolOutcome::Ok,
+                            },
+                            content: String::new(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(title) = record
+                .and_then(|r| r.title.as_ref())
+                .filter(|t| !t.is_empty())
+            {
+                card.name = title.clone();
+            }
+            render_tool_lines(&card, self.theme, self.path_roots)
+        };
+        if let (Some(record), Some(header)) = (record, lines.first_mut()) {
+            header.spans.push(subagent_badge(record.state, self.theme));
+        }
+        for child in id
+            .and_then(|id| self.children.get(id))
+            .into_iter()
+            .flatten()
+        {
+            for mut line in self.lines(child) {
+                line.spans.insert(0, Span::raw("  "));
+                lines.push(line);
+            }
+        }
+        lines
+    }
+}
+
+fn subagent_badge(state: SubagentState, theme: &Theme) -> Span<'static> {
+    let (text, color) = match state {
+        SubagentState::Running => ("running", theme.running),
+        SubagentState::RequiresAction => ("waiting on you", theme.waiting),
+        SubagentState::Idle => ("idle", theme.hint),
+        SubagentState::Unknown => ("unknown", theme.hint),
+    };
+    Span::styled(format!(" · {text}"), Style::default().fg(color))
+}
+
+/// One dim preview per thought: the TUI has no expansion state to show it all.
+fn thinking_preview_line(text: &str) -> Line<'static> {
+    const MAX_CHARS: usize = 120;
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut preview: String = first.chars().take(MAX_CHARS).collect();
+    if preview.len() < text.trim().len() {
+        preview.push('…');
+    }
+    Line::from(Span::styled(
+        format!("· Thinking: {preview}"),
+        Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC),
+    ))
 }
 
 fn is_tool_terminal(kind: TranscriptRowKind) -> bool {
@@ -1472,6 +1815,60 @@ fn note_line(kind: NoteKind, text: &str) -> Line<'static> {
         format!("· {text}"),
         Style::default().add_modifier(modifier),
     ))
+}
+
+fn retained_tool_lines(
+    start: &TranscriptRow,
+    completion: Option<&TranscriptRow>,
+    theme: &Theme,
+    path_roots: Option<&SessionPathRoots>,
+) -> Vec<Line<'static>> {
+    let marker = match completion.map(|row| row.kind) {
+        Some(TranscriptRowKind::ToolComplete) => "✓ ",
+        Some(TranscriptRowKind::ToolError) => "✗ ",
+        Some(TranscriptRowKind::ToolStopped) => "◼ ",
+        _ => "",
+    };
+    let mut lines = vec![Line::styled(
+        format!("tool {marker}· {}", start.text),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(tool) = &start.tool {
+        lines.extend(styled_output_lines(&tool.args_preview));
+        for diff in &tool.diffs {
+            let path = relative_display_path(&diff.path, path_roots);
+            if let Some(before) = &diff.old_text {
+                lines.push(Line::from(format!("Before: {path}")));
+                lines.extend(styled_output_lines(before));
+            }
+            if let Some(after) = &diff.new_text {
+                lines.push(Line::from(format!("After: {path}")));
+                lines.extend(styled_output_lines(after));
+            }
+        }
+    }
+    if let Some(completion) = completion {
+        if completion.async_subagent {
+            lines.push(Line::from("runs in background"));
+        } else if completion.output.is_empty() {
+            lines.extend(styled_output_lines(&completion.text));
+        } else {
+            let has_text = completion.output.iter().any(|block| match block {
+                ToolOutputBlock::Text { text }
+                | ToolOutputBlock::Resource {
+                    text: Some(text), ..
+                } => !text.is_empty(),
+                _ => false,
+            });
+            if !has_text && !completion.text.is_empty() {
+                lines.extend(styled_output_lines(&completion.text));
+            }
+            lines.extend(styled_output_lines(&summarize_output_blocks(
+                &completion.output,
+            )));
+        }
+    }
+    lines
 }
 
 fn tool_card_from_rows(
@@ -1901,9 +2298,9 @@ fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::client::discovery::Source;
-    use crate::acp::client::{DaemonEndpoint, HttpClient};
+    use crate::acp::client::HttpClient;
     use crate::acp::state::{AvailableCommand, Event, SessionNotice};
+    use crate::daemon::{DaemonEndpoint, Source};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -2061,6 +2458,7 @@ mod tests {
             name: name.to_string(),
             description: desc.to_string(),
             accepts_input: false,
+            input_hint: None,
         }
     }
 
@@ -2148,6 +2546,166 @@ mod tests {
         assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
         assert!(!help_hint(Focus::Approval, true, false).contains("always"));
         assert!(help_hint(Focus::Approval, false, false).contains("A always"));
+    }
+
+    #[test]
+    fn wrapping_keeps_cross_style_ansi_graphemes_in_paint_and_copy() {
+        use crate::tui::components::text::line_columns;
+        use unicode_segmentation::UnicodeSegmentation;
+
+        for text in [
+            "Ae\u{301}XYZ",
+            "A♥\u{fe0f}x",
+            "A👩\u{200d}💻x",
+            "A👩\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{200d}💻x",
+            "A🇫🇷🇨🇦x",
+            "Aक्\u{200d}षx",
+            "Aｶﾞx",
+        ] {
+            for group in 1..=text.chars().count() {
+                let mut ansi = String::new();
+                for (index, ch) in text.chars().enumerate() {
+                    let color = if (index / group) % 2 == 0 { 31 } else { 34 };
+                    ansi.push_str(&format!("\x1b[{color}m{ch}"));
+                }
+                let expected: Vec<_> = text
+                    .grapheme_indices(true)
+                    .map(|(byte, glyph)| {
+                        let index = text[..byte].chars().count();
+                        let color = if (index / group) % 2 == 0 {
+                            Color::Red
+                        } else {
+                            Color::Blue
+                        };
+                        (glyph.to_string(), color)
+                    })
+                    .collect();
+                for width in [4, 7, 80] {
+                    let mut line = styled_output_lines(&ansi)
+                        .remove(0)
+                        .style(Style::default().bg(Color::Green));
+                    line.spans.insert(0, Span::raw(""));
+                    line.spans.push(Span::raw(""));
+                    let mut rows = Vec::new();
+                    wrap_line_into(line, width, &mut rows);
+                    let copied = rows
+                        .iter()
+                        .map(|row| line_columns(row, width).slice(0, width))
+                        .collect::<String>();
+                    assert_eq!(copied, text, "width={width}, group={group}");
+                    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                        width,
+                        rows.len() as u16,
+                    ))
+                    .unwrap();
+                    terminal
+                        .draw(|frame| {
+                            frame.render_widget(Paragraph::new(Text::from(rows)), frame.area());
+                        })
+                        .unwrap();
+                    let painted: Vec<_> = terminal
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .filter(|cell| cell.symbol() != " ")
+                        .map(|cell| {
+                            assert_eq!(cell.bg, Color::Green);
+                            (cell.symbol().to_owned(), cell.fg)
+                        })
+                        .collect();
+                    assert_eq!(
+                        painted, expected,
+                        "text={text:?}, width={width}, group={group}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_preserves_painted_and_copied_graphemes() {
+        use crate::tui::components::text::line_columns;
+        for (text, width) in [
+            ("a".repeat(31) + "♥️x", 32),
+            ("a".repeat(30) + "ｶﾞx", 32),
+            ("a".repeat(31) + "e\u{301}x", 32),
+            ("a".repeat(31) + "👩‍💻x", 32),
+            (" bbb界".into(), 4),
+            ("界a".into(), 1),
+        ] {
+            let mut rows = Vec::new();
+            wrap_line_into(Line::from(text.clone()), width, &mut rows);
+            let copied = rows
+                .iter()
+                .map(|row| line_columns(row, width).slice(0, width))
+                .collect::<String>();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                width,
+                rows.len() as u16,
+            ))
+            .unwrap();
+            terminal
+                .draw(|frame| frame.render_widget(Paragraph::new(Text::from(rows)), frame.area()))
+                .unwrap();
+            let painted: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            if width == 1 {
+                assert_eq!(copied, "a");
+                assert!(painted.contains('a'));
+            } else {
+                assert_eq!(copied, text.trim_start(), "width={width}, screen={painted}");
+                assert!(painted.contains('x') || painted.contains('界'));
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_preserves_equal_style_ansi_graphemes_and_line_style() {
+        use crate::tui::components::text::line_columns;
+        for (prefix, suffix, width) in [
+            ("Ae".to_string(), "\u{301}XYZ", 3),
+            ("a".repeat(31) + "♥", "\u{fe0f}x", 32),
+        ] {
+            let text = format!("{prefix}{suffix}");
+            let ansi = format!("\x1b[31m{prefix}\x1b[31m{suffix}");
+            let line = styled_output_lines(&ansi)
+                .remove(0)
+                .style(Style::default().bg(Color::Blue));
+            let mut rows = Vec::new();
+            wrap_line_into(line, width, &mut rows);
+            let copied = rows
+                .iter()
+                .map(|row| line_columns(row, width).slice(0, width))
+                .collect::<String>();
+            assert_eq!(copied, text);
+            assert!(rows.iter().all(|row| row.style.bg == Some(Color::Blue)));
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                width,
+                rows.len() as u16,
+            ))
+            .unwrap();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(Paragraph::new(Text::from(rows)), frame.area());
+                })
+                .unwrap();
+            let painted: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .filter(|symbol| *symbol != " ")
+                .collect();
+            assert_eq!(painted, text);
+            assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Red);
+        }
     }
 
     #[test]
@@ -2309,6 +2867,15 @@ mod tests {
         let dump = render_dump(&state, 80, 24);
         assert!(dump.contains("Commands") && dump.contains("/compact") && dump.contains('▶'));
 
+        let mut state = test_state();
+        state.focus = Focus::Composer;
+        let mut mcp = cmd("mcp", "MCP servers");
+        mcp.input_hint = Some("[reconnect|enable|disable]".into());
+        state.transcript.available_commands = vec![mcp];
+        state.composer.insert_str("/mc");
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("/mcp [reconnect|enable|disable]"), "{dump:?}");
+
         // A short terminal must keep the selected last row on screen.
         let mut state = test_state();
         state.focus = Focus::Composer;
@@ -2353,6 +2920,66 @@ mod tests {
         assert!(dump.contains("src/main.rs") && !dump.contains("zzz/other.md"));
     }
 
+    /// Two agent messages render as two bubbles; one streamed message
+    /// stays whole.
+    #[test]
+    fn agent_messages_with_different_ids_render_apart() {
+        let chunk = |text: &str, id: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(id.into()),
+        };
+        let mut t = AcpTranscript::new("s-1");
+        t.server_rows = server_rows(&[
+            chunk("for #4656.", "m-a"),
+            chunk("", "m-b"),
+            chunk("The waiter has the lock.", "m-b"),
+            Event::ThinkingStarted,
+            chunk("Build", "m-c"),
+            chunk("ing now", "m-c"),
+        ]);
+        let out = joined(&transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            ToolOutputMode::Compact,
+        ));
+        assert!(!out.contains("#4656.The waiter"), "{out:?}");
+        assert!(
+            out.contains("for #4656.") && out.contains("The waiter has the lock."),
+            "{out:?}"
+        );
+        assert!(out.contains("Building now"), "{out:?}");
+    }
+
+    /// #5088: each thought renders as one truncated preview line.
+    #[test]
+    fn thoughts_render_one_preview_line_each() {
+        let thought = |text: &str, id: &str| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: Some(id.into()),
+        };
+        let long = "é".repeat(130);
+        let mut t = AcpTranscript::new("s-1");
+        t.server_rows = server_rows(&[
+            thought("Weighing ", "t-a"),
+            thought("options\nsecond line", "t-a"),
+            thought(&long, "t-b"),
+        ]);
+        let lines: Vec<String> =
+            transcript_lines(&t, &Theme::default(), None, ToolOutputMode::Compact)
+                .iter()
+                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                .filter(|line: &String| !line.is_empty())
+                .collect();
+        assert_eq!(
+            lines,
+            [
+                "· Thinking: Weighing options…".to_string(),
+                format!("· Thinking: {}…", "é".repeat(120)),
+            ]
+        );
+    }
+
     #[test]
     fn transcript_projection() {
         use crate::acp::approvals::Nonce;
@@ -2376,6 +3003,7 @@ mod tests {
         t.server_rows = server_rows(&[
             Event::AgentMessageChunk {
                 text: "working on it".into(),
+                message_id: None,
             },
             Event::ElicitationResolved {
                 nonce: Nonce("e-1".into()),
@@ -2391,7 +3019,12 @@ mod tests {
                 text: String::new(),
             },
         ]);
-        let out = joined(&transcript_lines(&t, &Theme::default(), None));
+        let out = joined(&transcript_lines(
+            &t,
+            &Theme::default(),
+            None,
+            ToolOutputMode::Compact,
+        ));
         assert_eq!(out.matches("Compaction summary").count(), 1, "{out:?}");
         for want in [
             "working on it",
@@ -2427,6 +3060,154 @@ mod tests {
 
     fn tool_text(row: &ToolCallRow, roots: Option<&SessionPathRoots>) -> String {
         joined(&render_tool_lines(row, &Theme::default(), roots))
+    }
+
+    fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
+        Event::ToolCallStarted {
+            tool_call: crate::acp::state::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                kind: "other".into(),
+                args_preview: String::new(),
+                prompt: None,
+                started_at: chrono::Utc::now(),
+                parent_tool_call_id: parent.map(Into::into),
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        }
+    }
+
+    fn tool_lines(t: &AcpTranscript) -> Vec<String> {
+        transcript_lines(t, &Theme::default(), None, ToolOutputMode::Compact)
+            .iter()
+            .map(line_text)
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    /// Children indent under their parent card; orphans and unparented rows
+    /// stay at top level.
+    #[test]
+    fn child_tool_calls_nest_under_their_parent_with_orphan_fallback() {
+        let mut t = AcpTranscript::new("s-1");
+        t.server_rows = server_rows(&[
+            tool_event("p1", "Agent", None),
+            tool_event("c1", "Read", Some("p1")),
+            tool_event("c2", "Grep", Some("p1")),
+            tool_event("o1", "Orphan", Some("gone")),
+            tool_event("n1", "Plain", None),
+        ]);
+        assert_eq!(
+            tool_lines(&t),
+            [
+                "tool ▶ · Agent",
+                "  tool ▶ · Read",
+                "  tool ▶ · Grep",
+                "tool ▶ · Orphan",
+                "tool ▶ · Plain",
+            ]
+        );
+    }
+
+    /// The adapter's wire shape: the card is synthesized from the delegation
+    /// message id, so no background-agent record backs it. The child's tool
+    /// calls nest under it and the roster alone badges it.
+    #[test]
+    fn delegation_card_nests_children_and_badges_from_the_roster_alone() {
+        use crate::acp::state::SubagentState::*;
+        let cases = [
+            (Running, None, vec!["tool ▶ · Explore repo · running"]),
+            (
+                RequiresAction,
+                None,
+                vec!["tool ▶ · Explore repo · waiting on you"],
+            ),
+            (Idle, None, vec!["✓ Explore repo · idle"]),
+            (
+                Idle,
+                Some("error"),
+                vec![
+                    "tool ✗ · Explore repo · idle",
+                    "  (tool failed; press `o` for details)",
+                ],
+            ),
+            (
+                Idle,
+                Some("cancelled"),
+                vec![
+                    "tool ◼ · Explore repo · idle",
+                    "  (stopped when the turn ended)",
+                ],
+            ),
+            (Unknown, None, vec!["tool ▶ · Explore repo · unknown"]),
+        ];
+        for (state, stop_reason, head) in cases {
+            let mut t = AcpTranscript::new("s-1");
+            t.server_rows = server_rows(&[
+                tool_event("msg-1", "Explore repo", None),
+                tool_event("c1", "Read", Some("msg-1")),
+            ]);
+            t.subagents = vec![SubagentRecord {
+                session_id: "child".into(),
+                parent_session_id: "s-1".into(),
+                parent_tool_call_id: Some("msg-1".into()),
+                title: Some("Explore repo".into()),
+                description: None,
+                state,
+                stop_reason: stop_reason.map(Into::into),
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: false,
+            }];
+            let mut want: Vec<String> = head.into_iter().map(Into::into).collect();
+            want.push("  tool ▶ · Read".into());
+            assert_eq!(tool_lines(&t), want);
+            assert_eq!(
+                t.stoppable_subagent().map(|r| r.session_id.as_str()),
+                matches!(state, Running | RequiresAction).then_some("child")
+            );
+        }
+    }
+
+    /// A background child outlives the turn whose end stopped its launch call.
+    #[test]
+    fn turn_end_stop_does_not_close_a_card_whose_child_is_active() {
+        use crate::acp::state::SubagentState::*;
+        let cases = [
+            (Running, "tool ▶ · Explore repo · running"),
+            (RequiresAction, "tool ▶ · Explore repo · waiting on you"),
+            (Idle, "✓ Explore repo · idle"),
+            (Unknown, "tool ◼ · Explore repo · unknown"),
+        ];
+        for (state, head) in cases {
+            let mut t = AcpTranscript::new("s-1");
+            let mut events = vec![tool_event("msg-1", "Explore repo", None)];
+            events.push(Event::Stopped {
+                reason: "end_turn".into(),
+            });
+            t.server_rows = server_rows(&events);
+            t.subagents = vec![SubagentRecord {
+                session_id: "child".into(),
+                parent_session_id: "s-1".into(),
+                parent_tool_call_id: Some("msg-1".into()),
+                title: Some("Explore repo".into()),
+                description: None,
+                state,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: false,
+            }];
+            let lines = tool_lines(&t);
+            assert_eq!(lines[0], head);
+            assert!(
+                lines.iter().all(|l| !l.contains("stopped when the turn")) || state == Unknown,
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -2685,6 +3466,33 @@ mod tests {
         assert!(render_dump(&state, 100, 24).contains("/compact"));
     }
 
+    #[test]
+    fn status_line_shows_toggle_state() {
+        use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
+        let toggle = |id: &str, name: &str, current: &str| ConfigOptionDescriptor {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            category: ConfigOptionCategory::Other("model_config".into()),
+            current_value: current.into(),
+            options: ["on", "off"]
+                .map(|v| ConfigOptionChoice {
+                    value: v.into(),
+                    name: v.into(),
+                    description: None,
+                })
+                .to_vec(),
+        };
+        let mut state = test_state();
+        state.transcript.config_options = vec![
+            toggle("fast", "Fast mode", "on"),
+            toggle("ultracode", "Ultracode", "off"),
+        ];
+        let dump = render_dump(&state, 120, 24);
+        assert!(dump.contains("Fast mode on"), "{dump}");
+        assert!(dump.contains("Ultracode off"), "{dump}");
+    }
+
     /// #4001: the banner lights up for a background sub-agent even while the
     /// main turn is idle.
     #[test]
@@ -2723,6 +3531,7 @@ mod tests {
         });
         state.transcript.server_rows = server_rows(&[
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: "Hello.".into(),
                 attachments: Vec::new(),
@@ -2731,6 +3540,7 @@ mod tests {
             },
             Event::AgentMessageChunk {
                 text: "What should we build?".into(),
+                message_id: None,
             },
         ]);
 
@@ -2760,6 +3570,7 @@ mod tests {
 
         // A plugin-sent message names its sender; a typed one does not.
         state.transcript.server_rows = server_rows(&[Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "PR merged".into(),
             attachments: Vec::new(),

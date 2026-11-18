@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
 import { listen } from "./domEvents";
 import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
@@ -7,22 +7,17 @@ import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
 import { createFrameInflater, supportsFrameDeflate, type FrameInflater } from "../lib/frameStream";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { reportTelemetrySeen } from "../lib/api";
+import type { LiveClientMessage, LivePane0, LiveServerMessage } from "../lib/generated/liveWire";
+
+export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liveWire";
+
+const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
-
-export interface LiveCursor {
-  x: number;
-  y: number;
-}
-
-export interface LivePaneRect {
-  cols: number;
-  rows: number;
-  left?: number;
-  top?: number;
-}
+// A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
+const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 
 export interface LiveStats {
   frames: number;
@@ -31,19 +26,14 @@ export interface LiveStats {
   resyncs: number;
 }
 
-export interface LiveFrame {
-  content: string;
+type FrameMessage = Extract<LiveServerMessage, { type: "frame" }>;
+
+export type LiveFrame = Omit<FrameMessage, "type" | "seq" | "pane0"> & {
   lines?: string[];
   seq?: number;
   receivedAt?: number;
-  rows: number;
-  history: number;
-  cursor: LiveCursor | null;
-  altScreen: boolean;
-  mouse: boolean;
-  mouseSgr: boolean;
-  pane0?: LivePaneRect | null;
-}
+  pane0?: LivePane0 | null;
+};
 
 export interface LiveTerminalState {
   connected: boolean;
@@ -54,7 +44,13 @@ export interface LiveTerminalState {
   reading: boolean;
   isOwner: boolean;
   ownerKnown: boolean;
+  /** Which kind of window holds control, when this socket isn't the owner and the Daemon says (#5543). */
+  ownerKind: LiveOwnerKind | null;
   transport: "grid" | "snapshot" | null;
+  /** Why the server is on the snapshot fallback, when it said. */
+  transportReason: "pipe_owned" | null;
+  /** The agent exited and left a dead pane; redialing cannot help until it is restarted. */
+  paneDead: boolean;
   stats: LiveStats;
 }
 
@@ -67,20 +63,39 @@ const INITIAL_STATE: LiveTerminalState = {
   reading: false,
   isOwner: false,
   ownerKnown: false,
+  ownerKind: null,
   transport: null,
+  transportReason: null,
+  paneDead: false,
   stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
 };
 
+export type LiveOwnerKind = "web" | "tui";
+
+/** `size_owner.owner` arrives with #5543; any other value reads as unknown. */
+function ownerKindOf(msg: object): LiveOwnerKind | null {
+  const owner = (msg as { owner?: unknown }).owner;
+  return owner === "web" || owner === "tui" ? owner : null;
+}
+
 export function useLiveTerminal(
   sessionId: string | null,
+  readOnly: boolean,
   wsPath: string = "live-ws",
   onClipboard?: (text: string) => void,
+  /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
+  onGridTransport?: () => void,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
+  const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const wsRef = useRef<WebSocket | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const retryCountRef = useRef(0);
+  // The live socket a user redial closed; its onclose reconnects instead of backing off.
+  const redialRef = useRef<WebSocket | null>(null);
+  // The next socket takes control outright instead of waiting for a vacant lock.
+  const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
     resize: { cols: number; rows: number } | null;
@@ -93,6 +108,14 @@ export function useLiveTerminal(
   const pendingInputRef = useRef<(Uint8Array<ArrayBuffer> | string)[]>([]);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
+  const readOnlyRef = useRef(readOnly);
+  useLayoutEffect(() => {
+    readOnlyRef.current = readOnly;
+    if (readOnly) {
+      pendingInputRef.current = [];
+      desiredRef.current.resize = null;
+    }
+  }, [readOnly]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
 
@@ -101,11 +124,18 @@ export function useLiveTerminal(
     if (ws?.readyState === WebSocket.OPEN) ws.send(data);
   }, []);
 
+  const sendMutationIfOpen = useCallback(
+    (data: string | ArrayBufferView<ArrayBuffer>) => {
+      if (!readOnlyRef.current) sendIfOpen(data);
+    },
+    [sendIfOpen],
+  );
+
   const setWindowInternal = useCallback(
     (lines: number) => {
       if (desiredRef.current.window === lines) return;
       desiredRef.current.window = lines;
-      sendIfOpen(JSON.stringify({ type: "window", lines }));
+      sendIfOpen(encodeControl({ type: "window", lines }));
     },
     [sendIfOpen],
   );
@@ -123,6 +153,7 @@ export function useLiveTerminal(
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     if (countdownRef.current) clearInterval(countdownRef.current);
     retryCountRef.current = 0;
+    redialRef.current = null;
     setState(() => INITIAL_STATE);
 
     let disposed = false;
@@ -156,7 +187,8 @@ export function useLiveTerminal(
       wsRef.current = ws;
 
       const flushPendingInput = () => {
-        if (wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN) return;
+        if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
+          return;
         const pending = pendingInputRef.current;
         pendingInputRef.current = [];
         for (const data of pending) ws.send(data);
@@ -164,7 +196,7 @@ export function useLiveTerminal(
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
-        if (!telemetrySeenRef.current) {
+        if (!readOnlyRef.current && !telemetrySeenRef.current) {
           telemetrySeenRef.current = true;
           reportTelemetrySeen("web_terminal");
         }
@@ -172,17 +204,21 @@ export function useLiveTerminal(
           ...prev,
           connected: true,
           reconnecting: false,
+          paneDead: false,
+          transport: null,
+          transportReason: null,
         }));
-        ws.send(JSON.stringify({ type: "claim_if_vacant" }));
         const desired = desiredRef.current;
-        if (desired.resize) {
-          ws.send(JSON.stringify({ type: "resize", ...desired.resize }));
+        if (!readOnlyRef.current) {
+          ws.send(encodeControl({ type: claimOnOpenRef.current ? "claim" : "claim_if_vacant" }));
+          claimOnOpenRef.current = false;
+          if (desired.resize) ws.send(encodeControl({ type: "resize", ...desired.resize }));
         }
         if (desired.window != null) {
-          ws.send(JSON.stringify({ type: "window", lines: desired.window }));
+          ws.send(encodeControl({ type: "window", lines: desired.window }));
         }
-        ws.send(JSON.stringify({ type: "cadence", fast: desired.fast }));
-        ws.send(JSON.stringify({ type: "caps", deflate: supportsFrameDeflate(), patch: true }));
+        ws.send(encodeControl({ type: "cadence", fast: desired.fast }));
+        ws.send(encodeControl({ type: "caps", deflate: supportsFrameDeflate(), patch: true }));
       };
 
       let hasReceivedData = false;
@@ -190,45 +226,37 @@ export function useLiveTerminal(
       let resyncPending = false;
       const handleMessageText = (text: string) => {
         if (wsRef.current !== ws) return;
-        let msg: {
-          type?: string;
-          grid?: boolean;
-          content?: string;
-          seq?: number;
-          base?: number;
-          shift?: number;
-          lines?: [number, string][];
-          text?: string;
-          rows?: number;
-          history?: number;
-          cursor?: LiveCursor | null;
-          is_owner?: boolean;
-          altScreen?: boolean;
-          mouse?: boolean;
-          mouseSgr?: boolean;
-          pane0?: LivePaneRect | null;
-        };
+        let msg: LiveServerMessage;
         try {
-          msg = JSON.parse(text) as typeof msg;
+          msg = JSON.parse(text) as LiveServerMessage;
         } catch {
           return;
         }
         if (msg.type === "size_owner") {
-          const owner = msg.is_owner ?? true;
+          const owner = msg.is_owner;
+          const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
           setState((prev) =>
-            prev.isOwner === owner && prev.ownerKnown ? prev : { ...prev, isOwner: owner, ownerKnown: true },
+            prev.isOwner === owner && prev.ownerKnown && prev.ownerKind === ownerKind
+              ? prev
+              : { ...prev, isOwner: owner, ownerKnown: true, ownerKind },
           );
           if (owner) flushPendingInput();
           return;
         }
         if (msg.type === "transport") {
           const transport = msg.grid ? "grid" : "snapshot";
-          setState((prev) => (prev.transport === transport ? prev : { ...prev, transport }));
+          const transportReason = msg.grid ? null : (msg.reason ?? null);
+          setState((prev) =>
+            prev.transport === transport && prev.transportReason === transportReason
+              ? prev
+              : { ...prev, transport, transportReason },
+          );
+          if (msg.grid) handleGridTransport();
           return;
         }
         if (msg.type === "clipboard") {
-          if (typeof msg.text !== "string" || msg.text.length === 0) return;
+          if (msg.text.length === 0) return;
           handleClipboard(msg.text);
           return;
         }
@@ -245,32 +273,32 @@ export function useLiveTerminal(
             if (!resyncPending) {
               resyncPending = true;
               stats.resyncs += 1;
-              ws.send(JSON.stringify({ type: "resync" }));
+              ws.send(encodeControl({ type: "resync" }));
             }
             return;
           }
-          lines = applyPatch(prev.lines, msg.shift ?? 0, msg.lines ?? []);
+          lines = applyPatch(prev.lines, msg.shift, msg.lines);
           content = lines.join("\n") + "\n";
           stats.patches += 1;
         } else {
-          content = msg.content ?? "";
+          content = msg.content;
           lines = frameLines(content);
           resyncPending = false;
           stats.frames += 1;
         }
-        lastSeq = msg.seq ?? null;
+        lastSeq = msg.seq;
         const incoming: LiveFrame = {
           content,
           lines,
           seq: msg.seq,
           receivedAt: performance.now(),
-          rows: msg.rows ?? 0,
-          history: msg.history ?? 0,
-          cursor: msg.cursor ?? null,
-          altScreen: msg.altScreen ?? false,
-          mouse: msg.mouse ?? false,
-          mouseSgr: msg.mouseSgr ?? false,
-          pane0: msg.pane0 ?? null,
+          rows: msg.rows,
+          history: msg.history,
+          cursor: msg.cursor,
+          altScreen: msg.altScreen,
+          mouse: msg.mouse,
+          mouseSgr: msg.mouseSgr,
+          pane0: msg.pane0,
         };
         // Keep the capture window covering the full history while reading, or old lines fall out.
         if (readingRef.current) {
@@ -302,9 +330,23 @@ export function useLiveTerminal(
         if (disposed || wsRef.current !== ws) return;
         disposeInflater();
         ownerKnownRef.current = false;
-        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false }));
-        if (event.code === CLOSE_CODE_PTY_DEAD) {
+        const paneDead = event.code === CLOSE_CODE_PTY_DEAD;
+        const redial = redialRef.current === ws;
+        redialRef.current = null;
+        if (redial && retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        setState((prev) => ({
+          ...prev,
+          connected: false,
+          isOwner: false,
+          ownerKnown: false,
+          ownerKind: null,
+          paneDead,
+        }));
+        if (paneDead) {
           retryCountRef.current = MAX_RETRIES;
+        } else if (redial) {
+          connect();
+          return;
         }
         if (retryCountRef.current < MAX_RETRIES) {
           retryCountRef.current += 1;
@@ -341,6 +383,8 @@ export function useLiveTerminal(
     connect();
 
     const tryAutoReconnect = () => {
+      // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
+      if (redialRef.current) return;
       const readyState = wsRef.current?.readyState;
       if (readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING) return;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -376,6 +420,7 @@ export function useLiveTerminal(
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(
     (message: Uint8Array<ArrayBuffer> | string): boolean => {
+      if (readOnlyRef.current) return false;
       const ws = wsRef.current;
       const isOwner = read().isOwner;
       if (ownerKnownRef.current && isOwner && ws?.readyState === WebSocket.OPEN) {
@@ -399,29 +444,58 @@ export function useLiveTerminal(
 
   /** tmux pastes `text` (bracketed only if the pane asked for it), then presses Enter when `submit`. */
   const sendPaste = useCallback(
-    (text: string, submit: boolean) => sendInput(JSON.stringify({ type: "paste", text, submit })),
+    (text: string, submit: boolean) => sendInput(encodeControl({ type: "paste", text, submit })),
     [sendInput],
   );
 
-  const claim = useCallback(() => sendIfOpen(JSON.stringify({ type: "claim" })), [sendIfOpen]);
+  // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
+  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Set while a claim waits for that report; sendResize runs it.
+  const pendingClaimRef = useRef<(() => void) | null>(null);
+  const claim = useCallback(() => {
+    if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+    claimAfterResizeRef.current = null;
+    pendingClaimRef.current = null;
+    sendMutationIfOpen(encodeControl({ type: "claim" }));
+  }, [sendMutationIfOpen]);
+  /** Claims once the view's next grid report goes out, so the claim resizes the pane to that grid only; a view
+   *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
+  const claimAfterResize = useCallback(
+    (deadlineMs: number) => {
+      if (readOnlyRef.current) return;
+      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+      claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
+      pendingClaimRef.current = claim;
+    },
+    [claim],
+  );
+  useEffect(
+    () => () => {
+      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+    },
+    [],
+  );
 
   const forwardWheel = useCallback(
-    (up: boolean, sgr: boolean, col: number, row: number) => sendIfOpen(wheelMouseBytes(up, sgr, col, row)),
-    [sendIfOpen],
+    (up: boolean, sgr: boolean, col: number, row: number) => sendMutationIfOpen(wheelMouseBytes(up, sgr, col, row)),
+    [sendMutationIfOpen],
   );
 
   const forwardButton = useCallback(
     (baseButton: number, release: boolean, motion: boolean, sgr: boolean, col: number, row: number) =>
-      sendIfOpen(buttonMouseBytes(baseButton, release, motion, sgr, col, row)),
-    [sendIfOpen],
+      sendMutationIfOpen(buttonMouseBytes(baseButton, release, motion, sgr, col, row)),
+    [sendMutationIfOpen],
   );
 
   const sendResize = useCallback(
     (cols: number, rows: number) => {
+      if (readOnlyRef.current) return;
       const prev = desiredRef.current.resize;
-      if (prev && prev.cols === cols && prev.rows === rows) return;
-      desiredRef.current.resize = { cols, rows };
-      sendIfOpen(JSON.stringify({ type: "resize", cols, rows }));
+      if (!prev || prev.cols !== cols || prev.rows !== rows) {
+        desiredRef.current.resize = { cols, rows };
+        sendIfOpen(encodeControl({ type: "resize", cols, rows }));
+      }
+      pendingClaimRef.current?.();
     },
     [sendIfOpen],
   );
@@ -432,7 +506,7 @@ export function useLiveTerminal(
     (fast: boolean) => {
       if (desiredRef.current.fast === fast) return;
       desiredRef.current.fast = fast;
-      sendIfOpen(JSON.stringify({ type: "cadence", fast }));
+      sendIfOpen(encodeControl({ type: "cadence", fast }));
     },
     [sendIfOpen],
   );
@@ -460,9 +534,24 @@ export function useLiveTerminal(
   );
 
   const manualReconnect = useCallback(() => {
+    const ws = wsRef.current;
+    if (ws && redialRef.current === ws) return;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     if (countdownRef.current) clearInterval(countdownRef.current);
     retryCountRef.current = 0;
+    // Wait for onclose so the server releases this socket's size claim before the redial asks for it.
+    if (ws?.readyState === WebSocket.OPEN) {
+      redialRef.current = ws;
+      setState((prev) => ({ ...prev, retryCount: 0, retryCountdown: 0 }));
+      retryTimerRef.current = setTimeout(() => {
+        if (redialRef.current !== ws) return;
+        redialRef.current = null;
+        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false, ownerKind: null }));
+        connectRef.current?.();
+      }, REDIAL_CLOSE_TIMEOUT_MS);
+      ws.close();
+      return;
+    }
     setState((prev) => ({
       ...prev,
       connected: false,
@@ -470,13 +559,19 @@ export function useLiveTerminal(
       retryCount: 0,
       retryCountdown: 0,
     }));
-    const ws = wsRef.current;
     if (!ws || ws.readyState === WebSocket.CLOSED) {
       connectRef.current?.();
     } else {
       ws.close();
     }
   }, [setState]);
+
+  /** Redials and takes control on the new socket: a vacant-lock claim could lose to another visible tab. */
+  const reconnectAndClaim = useCallback(() => {
+    if (readOnlyRef.current) return;
+    claimOnOpenRef.current = true;
+    manualReconnect();
+  }, [manualReconnect]);
 
   return {
     state,
@@ -490,7 +585,9 @@ export function useLiveTerminal(
     enterReading,
     returnToLive,
     manualReconnect,
+    reconnectAndClaim,
     claim,
+    claimAfterResize,
     maxRetries: MAX_RETRIES,
   };
 }

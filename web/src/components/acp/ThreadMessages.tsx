@@ -1,24 +1,45 @@
-import { useMemo } from "react";
+import { createContext, useContext, useMemo } from "react";
 
-import { MessagePrimitive, useAuiState } from "@assistant-ui/react";
+import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 
-import { isElicitationAnswersPayload, type ActivityRow, type ToolCall } from "../../lib/acpTypes";
+import { isElicitationAnswersPayload, type ActivityRow, type ToolCall, type ToolOutputBlock } from "../../lib/acpTypes";
 import { parseJsonObject } from "../../lib/acpArgs";
+import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
+import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
+import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
+import { MessageCopyMenu } from "./MessageCopyMenu";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
+
+// True while the parts render inside one shared bubble, so text drops its own.
+const SharedBubbleContext = createContext(false);
 
 export function UserMessage() {
   const originPlugin = useAuiState(
     (s) => (s.message.metadata?.custom as { originPlugin?: unknown } | undefined)?.originPlugin,
   );
+  // Cards (diff comments, elicitation answers) bring their own chrome.
+  const shareBubble = useAuiState((s) => {
+    const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
+    return (
+      !custom?.diffComments &&
+      !custom?.elicitationAnswers &&
+      s.message.content.some((part) => part.type === "image" || part.type === "file")
+    );
+  });
+  // The text parts only: an attachment has nothing to copy as markdown.
+  const promptText = useAuiState((s) =>
+    s.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n"),
+  );
+  const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
       {typeof originPlugin === "string" && (
@@ -26,7 +47,23 @@ export function UserMessage() {
           Sent by plugin {originPlugin}
         </div>
       )}
-      <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage }} />
+      {shareBubble ? (
+        <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
+          <div
+            data-testid="user-message-bubble"
+            className="flex min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+          >
+            <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
+          </div>
+          {promptText.trim() && (
+            <div className="acp-copy-reveal">
+              <CopyMarkdownButton compact source={promptText} label="Copy prompt" />
+            </div>
+          )}
+        </div>
+      ) : (
+        parts
+      )}
     </MessagePrimitive.Root>
   );
 }
@@ -35,10 +72,26 @@ export function UserMessage() {
 // (e.g. the passphrase device-binding header), so route it through the same
 // authenticated-fetch-to-blob-URL path artifacts already use.
 function UserImage({ image }: { image: string }) {
-  return <ArtifactImage url={image} alt="attachment" />;
+  return <ArtifactImage url={image} alt="attachment" expandable />;
+}
+
+// Documents are not rendered; they open in a new tab through the authenticated fetch.
+function UserFile({ data, filename, mimeType }: { data: string; filename?: string; mimeType: string }) {
+  return (
+    <button
+      type="button"
+      title={`Open ${mimeType}`}
+      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs text-text-secondary hover:text-text-primary"
+      onClick={() => void openInNewTab(data, filename)}
+    >
+      <span aria-hidden>📎</span>
+      <span className="min-w-0 truncate">{filename ?? "attachment"}</span>
+    </button>
+  );
 }
 
 function UserText({ text }: { text: string }) {
+  const inSharedBubble = useContext(SharedBubbleContext);
   const typedPayload = useAuiState(
     (s) => (s.message.metadata?.custom as { diffComments?: unknown } | undefined)?.diffComments,
   );
@@ -57,19 +110,34 @@ function UserText({ text }: { text: string }) {
     return <DiffCommentsUserCard payload={payload} />;
   }
   // `breaks`: the composer is a plain textarea, so a single newline must stay visible.
+  if (inSharedBubble) {
+    return (
+      <div className="min-w-0 px-1.5 py-0.5">
+        <Markdown text={text} smooth={false} breaks />
+      </div>
+    );
+  }
   return (
-    <div className="max-w-[80%] min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
-      <Markdown text={text} smooth={false} breaks />
+    <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
+      <div className="min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+        <Markdown text={text} smooth={false} breaks />
+      </div>
+      <div className="acp-copy-reveal">
+        <CopyMarkdownButton compact source={text} label="Copy prompt" />
+      </div>
     </div>
   );
 }
 
 export function AssistantMessage() {
   return (
-    <MessagePrimitive.Root className="group mt-4 mr-auto w-full">
+    <MessagePrimitive.Root className="acp-copy-host group mt-4 mr-auto w-full">
       <div className="text-sm text-text-primary leading-relaxed">
-        <MessagePrimitive.Parts components={{ Text: AssistantText, tools: { Override: AssistantToolCall } }} />
+        <MessagePrimitive.Parts
+          components={{ Text: AssistantText, Reasoning: AssistantReasoning, tools: { Override: AssistantToolCall } }}
+        />
       </div>
+      <MessageCopyMenu />
     </MessagePrimitive.Root>
   );
 }
@@ -80,6 +148,10 @@ function AssistantText({ text }: { text: string }) {
   const compactionSummary = useAuiState(
     (s) => (s.message.metadata?.custom as { compactionSummary?: unknown } | undefined)?.compactionSummary === true,
   );
+  // A lone part is the whole message, and the last part's button lives in the message footer.
+  const query = useAui().part.query as { index?: number } | null;
+  const partIndex = query?.index ?? -1;
+  const ownsFooter = useAuiState((s) => partIndex >= 0 && partIndex < s.message.content.length - 1);
   if (!text) return null;
   if (compactionSummary) {
     return (
@@ -93,7 +165,29 @@ function AssistantText({ text }: { text: string }) {
       </details>
     );
   }
-  return <Markdown text={text} smooth={isRunning} />;
+  return (
+    <div className="acp-copy-host">
+      <Markdown text={text} smooth={isRunning} />
+      {ownsFooter && (
+        <div className="acp-copy-reveal flex justify-end">
+          <CopyMarkdownButton source={text} label="Copy text as markdown" compact />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Summarized model thinking, collapsed so it never crowds the reply. */
+function AssistantReasoning({ text }: { text: string }) {
+  if (!text.trim()) return null;
+  return (
+    <details className="my-1 rounded border border-surface-800 bg-surface-900/40">
+      <summary className="cursor-pointer select-none px-3 py-1 text-text-dim hover:text-text-secondary">
+        Thinking
+      </summary>
+      <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-3 pb-2 text-text-dim italic">{text}</div>
+    </details>
+  );
 }
 
 /** assistant-ui tool-call part; AcpRuntime puts `{ content, endedAt?, stopped? }` in `result`. */
@@ -125,6 +219,13 @@ function pickStartedAt(args: Record<string, unknown> | undefined, argsText: stri
   return null;
 }
 
+function pickPrompt(args: Record<string, unknown> | undefined, argsText: string | undefined): string | undefined {
+  for (const o of [args, argsText ? parseJsonObject(argsText) : null]) {
+    if (typeof o?._aoe_prompt === "string") return o._aoe_prompt;
+  }
+  return undefined;
+}
+
 function prettifyToolName(kind: string, args?: Record<string, unknown>): string {
   for (const key of ["_aoe_title", "path", "file_path", "filePath", "command", "cmd", "query", "url"]) {
     const v = args?.[key];
@@ -145,7 +246,10 @@ function safeStringify(v: unknown): string {
  *  over stopped; stopped wins over complete. */
 function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kind: string } {
   const fallbackAt = toolCallTimestamp(part.toolCallId);
-  const res = part.result as { content?: unknown; endedAt?: unknown; stopped?: unknown } | null | undefined;
+  const res = part.result as
+    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[] }
+    | null
+    | undefined;
   const tool: ToolCall = {
     id: part.toolCallId,
     name: prettifyToolName(part.toolName, part.args),
@@ -153,6 +257,8 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,
     memory_recall: pickMemoryRecall(part.args, part.argsText),
+    diffs: pickDiffs(part.args, part.argsText),
+    prompt: pickPrompt(part.args, part.argsText),
   };
   const result =
     part.result !== undefined
@@ -166,6 +272,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
           text: res && typeof res === "object" && "content" in res ? String(res.content ?? "") : "",
           toolCallId: part.toolCallId,
           at: typeof res?.endedAt === "string" ? res.endedAt : fallbackAt,
+          output: res?.output,
         }
       : undefined;
   return { tool, result, kind: part.toolName };
@@ -175,7 +282,7 @@ interface GroupChild {
   toolCallId: string;
   toolName: string;
   argsText: string;
-  result?: { content: string; endedAt?: string; stopped?: boolean };
+  result?: { content: string; endedAt?: string; stopped?: boolean; output?: ToolOutputBlock[] };
   isError?: boolean;
 }
 

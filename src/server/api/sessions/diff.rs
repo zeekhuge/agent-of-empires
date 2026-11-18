@@ -24,7 +24,12 @@ pub struct RepoBase {
     /// None for single-repo sessions; Some for each workspace member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_name: Option<String>,
-    pub base_branch: String,
+    /// Absent when `outside_repository`, since there is nothing to diff against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// The Working directory is not a Repository (#4574).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_repository: bool,
     /// Worktree path this entry's diff was computed in. The web base picker
     /// queries it so a workspace member's typeahead lists its own branches
     /// rather than the launch repo's (#3329).
@@ -269,6 +274,16 @@ pub async fn session_diff_files(
 
         for repo in &ctx.repos {
             let path = std::path::Path::new(&repo.path);
+            if crate::git::is_outside_repository(path) {
+                per_repo_bases.push(RepoBase {
+                    repo_name: repo.name.clone(),
+                    base_branch: None,
+                    outside_repository: true,
+                    repo_path: repo.path.clone(),
+                    base_override: repo.base_override.clone(),
+                });
+                continue;
+            }
             let base_branch = resolve_diff_base(
                 repo.base_override.as_deref(),
                 repo.recorded_base.as_deref(),
@@ -292,7 +307,8 @@ pub async fn session_diff_files(
             }
             per_repo_bases.push(RepoBase {
                 repo_name: repo.name.clone(),
-                base_branch: base_branch.clone(),
+                base_branch: Some(base_branch.clone()),
+                outside_repository: false,
                 repo_path: repo.path.clone(),
                 base_override: repo.base_override.clone(),
             });
@@ -584,9 +600,12 @@ async fn open_file(
     .await;
 
     match result {
-        Ok(Ok((mime, bytes))) => {
-            super::artifacts::raw_file_response(&mime, !renders_inline(&mime), "no-store", bytes)
-        }
+        Ok(Ok((mime, bytes))) => super::artifacts::raw_file_response(
+            &mime,
+            !super::artifacts::renders_inline(&mime),
+            "no-store",
+            bytes,
+        ),
         Ok(Err((status, msg))) => (
             status,
             Json(serde_json::json!({"error": "file_read", "message": msg})),
@@ -619,18 +638,6 @@ fn open_file_mime(path: &std::path::Path, bytes: &[u8]) -> mime_guess::Mime {
     } else {
         guessed
     }
-}
-
-/// Types a browser renders in a tab. Anything else is sent as an attachment,
-/// which the dashboard saves under the file's own name.
-fn renders_inline(ty: &mime_guess::Mime) -> bool {
-    use mime_guess::mime;
-    let top = ty.type_();
-    top == mime::IMAGE
-        || top == mime::AUDIO
-        || top == mime::VIDEO
-        || ty.essence_str() == "text/plain"
-        || *ty == mime::APPLICATION_PDF
 }
 
 #[derive(Deserialize)]

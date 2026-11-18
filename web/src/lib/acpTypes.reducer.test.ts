@@ -6,8 +6,10 @@ import {
   applyReducedState,
   webRendersServerRow,
   emptyAcpState,
+  isVisiblyBusy,
   mergeServerRows,
   patchServerRow,
+  MAX_FINISHED_BACKGROUND_SHELLS,
   summarizeAnswers,
   transcriptRowToActivity,
   type AcpEvent,
@@ -17,6 +19,7 @@ import {
   type TranscriptRow,
   type ToolCall,
 } from "./acpTypes";
+import { workflowRunning } from "../components/acp/backgroundAgentsContext";
 
 const ev = (state: AcpState, seq: number, event: AcpEvent) => applyEvent(state, { session_id: "s-1", seq, event });
 
@@ -124,6 +127,19 @@ describe("applyReducedState (Tier 1.2)", () => {
 
     const cleared = applyReducedState(seeded, reducedState());
     expect(cleared.availableCommands).toHaveLength(0);
+  });
+
+  it("adopts the daemon's open background tasks, so one older than the replay window still reads busy", () => {
+    // The replay window folds only the latest events, so the start of a
+    // long-running task may never reach the reducer.
+    const cold = applyReducedState(emptyAcpState(), reducedState({ background_tasks: ["t-1"] }));
+    expect(cold.backgroundTasks).toEqual(["t-1"]);
+    expect(isVisiblyBusy(cold)).toBe(true);
+
+    // The daemon omits the field when nothing is open, which must clear it.
+    const cleared = applyReducedState(cold, reducedState());
+    expect(cleared.backgroundTasks).toEqual([]);
+    expect(isVisiblyBusy(cleared)).toBe(false);
   });
 
   it("leaves lastSeq alone so the raw-frame dedupe still governs replay", () => {
@@ -295,6 +311,299 @@ describe("applyEvent / background agents", () => {
     // own abort timeout), so the endedAt guard, not the status list, has to stop it.
     const late = agent(launched, stalledTerminal, lateProgress)[0];
     expect(late).toMatchObject({ status: "stalled", toolCount: 0, endedAt: "2026-06-27T00:00:10Z" });
+  });
+});
+
+describe("applyEvent / subagent roster", () => {
+  const launched: AcpEvent = {
+    BackgroundAgentLaunched: {
+      agent_id: "a1",
+      tool_call_id: "task-1",
+      description: "map backend",
+      prompt: "do it",
+      model: "m",
+      started_at: "2026-06-27T00:00:00Z",
+    },
+  };
+  const update = (state: string, at: string, over = {}): AcpEvent => ({
+    SubagentUpdated: {
+      at,
+      subagent: {
+        session_id: "child-1",
+        parent_session_id: "root",
+        parent_tool_call_id: "task-1",
+        state,
+        cancel_capable: true,
+        ...over,
+      },
+    } as Extract<AcpEvent, { SubagentUpdated: unknown }>["SubagentUpdated"],
+  });
+  const run = (...events: AcpEvent[]) => events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+
+  it("upserts the roster by child session id", () => {
+    const state = run(update("running", "t1"), update("idle", "t2", { stop_reason: "end_turn" }), {
+      SubagentUpdated: {
+        at: "t3",
+        subagent: { ...update("running", "t3").SubagentUpdated.subagent, session_id: "c2" },
+      },
+    });
+    expect(state.subagents.map((s) => [s.session_id, s.state])).toEqual([
+      ["child-1", "idle"],
+      ["c2", "running"],
+    ]);
+  });
+
+  it("maps the state onto the matching background agent, including idle then running again", () => {
+    const agentAfter = (...events: AcpEvent[]) => run(launched, ...events).backgroundAgents[0];
+    expect(agentAfter(update("requires_action", "t1"))).toMatchObject({ status: "requires_action", endedAt: null });
+    expect(agentAfter(update("unknown", "t1"))).toMatchObject({ status: "unknown", endedAt: null });
+    expect(agentAfter(update("idle", "t1", { stop_reason: "end_turn" }))).toMatchObject({
+      status: "completed",
+      endedAt: "t1",
+    });
+    expect(agentAfter(update("idle", "t1", { stop_reason: "error", error: "Authentication required" }))).toMatchObject({
+      status: "error",
+      endedAt: "t1",
+      error: "Authentication required",
+      warning: null,
+    });
+    // A later idle keeps the first end time; running again reopens the agent.
+    const twice = agentAfter(update("idle", "t1"), update("idle", "t2"));
+    expect(twice.endedAt).toBe("t1");
+    expect(agentAfter(update("idle", "t1"), update("running", "t2"))).toMatchObject({
+      status: "running",
+      endedAt: null,
+    });
+  });
+
+  it("reconciles a child snapshot that arrived before the launch", () => {
+    const agentAfter = (u: AcpEvent) => run(u, launched).backgroundAgents[0];
+    expect(agentAfter(update("idle", "t1", { stop_reason: "end_turn" }))).toMatchObject({
+      status: "completed",
+      endedAt: "2026-06-27T00:00:00Z",
+    });
+    expect(agentAfter(update("idle", "t1", { stop_reason: "error" }))).toMatchObject({ status: "error" });
+    expect(agentAfter(update("requires_action", "t1"))).toMatchObject({ status: "requires_action", endedAt: null });
+  });
+
+  it("keeps requires_action and unknown agents active", () => {
+    for (const state of ["requires_action", "unknown"]) {
+      expect(isVisiblyBusy(run(launched, update(state, "t1")))).toBe(true);
+    }
+  });
+
+  it("counts a running or waiting child without a legacy record as background work, not the main turn", () => {
+    const child = (state: string) =>
+      run(update(state, "t1", { parent_tool_call_id: "msg-1" }), { Stopped: { reason: "end_turn" } });
+    for (const [state, busy] of [
+      ["running", true],
+      ["requires_action", true],
+      ["idle", false],
+      ["unknown", false],
+    ] as const) {
+      const s = child(state);
+      expect(s.turnActive, state).toBe(false);
+      expect(isVisiblyBusy(s), state).toBe(busy);
+    }
+  });
+
+  it("only updates the roster when no agent matches or the parent call is absent", () => {
+    const state = run(launched, update("idle", "t1", { parent_tool_call_id: null }));
+    expect(state.backgroundAgents[0]).toMatchObject({ status: "running", endedAt: null });
+    expect(state.subagents).toHaveLength(1);
+  });
+});
+
+describe("applyEvent / background shells", () => {
+  it("keeps a shell's command after it ends and caps the finished ones", () => {
+    const start = (id: string, workflow?: { run_id: string; name: string }) =>
+      ({
+        BackgroundTaskStarted: { task_id: id, description: `cmd ${id}`, workflow, started_at: "2026-11-06T10:00:00Z" },
+      }) as AcpEvent;
+    const end = (id: string) =>
+      ({ BackgroundTaskFinished: { task_id: id, ended_at: "2026-11-06T10:01:00Z" } }) as AcpEvent;
+    let seq = 0;
+    let state = [start("a"), start("wf", { run_id: "wf_1", name: "drafts" })].reduce(
+      (s, e) => ev(s, ++seq, e),
+      emptyAcpState(),
+    );
+    expect(state.backgroundShells).toEqual([
+      { taskId: "a", command: "cmd a", startedAt: "2026-11-06T10:00:00Z", endedAt: null, finished: false },
+    ]);
+    state = ev(state, ++seq, end("a"));
+    expect(state.backgroundTasks).toEqual(["wf"]);
+    expect(state.backgroundShells[0]).toMatchObject({ finished: true, endedAt: "2026-11-06T10:01:00Z" });
+
+    for (let i = 0; i < MAX_FINISHED_BACKGROUND_SHELLS + 3; i++) {
+      state = ev(state, ++seq, start(`t${i}`));
+      state = ev(state, ++seq, end(`t${i}`));
+    }
+    expect(state.backgroundShells).toHaveLength(MAX_FINISHED_BACKGROUND_SHELLS);
+    expect(state.backgroundShells[0]!.taskId).toBe("t3");
+  });
+
+  it("keeps a finish a stale snapshot would reopen, but lets a reused task id restart", () => {
+    const run = (startedAt: string, finished: boolean) =>
+      reducedState({
+        background_shells: [{ task_id: "a", command: "cmd", started_at: startedAt, finished }],
+      });
+    let state = ev(emptyAcpState(), 1, {
+      BackgroundTaskStarted: { task_id: "a", description: "cmd", started_at: "2026-11-06T10:00:00Z" },
+    } as AcpEvent);
+    state = ev(state, 2, {
+      BackgroundTaskFinished: { task_id: "a", ended_at: "2026-11-06T10:01:00Z" },
+    } as AcpEvent);
+
+    const stale = applyReducedState(state, run("2026-11-06T10:00:00Z", false));
+    expect(stale.backgroundShells[0]).toMatchObject({ finished: true, endedAt: "2026-11-06T10:01:00Z" });
+
+    const reused = applyReducedState(state, run("2026-11-06T11:00:00Z", false));
+    expect(reused.backgroundShells[0]).toMatchObject({ finished: false, startedAt: "2026-11-06T11:00:00Z" });
+  });
+});
+
+describe("applyEvent / workflow runs", () => {
+  it("records a workflow run by its tool call and tags its agents", () => {
+    const events: AcpEvent[] = [
+      {
+        BackgroundTaskStarted: {
+          task_id: "wfx",
+          tool_call_id: "toolu_wf",
+          description: "drafts",
+          workflow: { run_id: "wf_1", name: "drafts", summary: "Draft five issues" },
+        },
+      },
+      {
+        BackgroundAgentLaunched: {
+          agent_id: "a1",
+          tool_call_id: "toolu_wf",
+          description: "draft:one",
+          prompt: "",
+          model: "",
+          workflow: { run_id: "wf_1", name: "drafts", phase: "Draft" },
+          started_at: "2026-10-29T19:42:10Z",
+        },
+      },
+      { BackgroundTaskStarted: { task_id: "bash1", tool_call_id: "toolu_bash", description: "" } },
+    ];
+    const state = events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(state.workflowRuns).toEqual({ toolu_wf: { taskId: "wfx", name: "drafts", summary: "Draft five issues" } });
+    expect(state.backgroundTasks).toEqual(["wfx", "bash1"]);
+    expect(state.backgroundAgents[0]).toMatchObject({
+      toolCallId: "toolu_wf",
+      workflow: { run_id: "wf_1", name: "drafts", phase: "Draft" },
+    });
+  });
+
+  it("keeps the run's end time from its task", () => {
+    const events: AcpEvent[] = [
+      {
+        BackgroundTaskStarted: {
+          task_id: "wfx",
+          tool_call_id: "toolu_wf",
+          description: "drafts",
+          workflow: { run_id: "wf_1", name: "drafts" },
+        },
+      },
+      { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } },
+    ];
+    const state = events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(state.backgroundTasks).toEqual([]);
+    expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", endedAt: "2026-10-30T10:01:00Z" });
+  });
+
+  it("attributes a reused task id to the run still open on it", () => {
+    const run = (toolCallId: string, name: string): AcpEvent => ({
+      BackgroundTaskStarted: {
+        task_id: "wfx",
+        tool_call_id: toolCallId,
+        description: name,
+        workflow: { run_id: name, name },
+      },
+    });
+    const events: AcpEvent[] = [
+      run("toolu_a", "a"),
+      { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } },
+      run("toolu_b", "b"),
+      { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:05:00Z" } },
+      run("toolu_c", "c"),
+      { BackgroundTaskStarted: { task_id: "wfx", tool_call_id: "toolu_bash", description: "sleep" } },
+    ];
+    const state = events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(state.workflowRuns.toolu_a).toMatchObject({ finished: true, endedAt: "2026-10-30T10:01:00Z" });
+    expect(state.workflowRuns.toolu_b).toMatchObject({ finished: true, endedAt: "2026-10-30T10:05:00Z" });
+    // A command reusing the id replaces the run, which never reported an end.
+    expect(state.workflowRuns.toolu_c).toMatchObject({ finished: true, endedAt: null });
+    expect(state.backgroundTasks).toEqual(["wfx"]);
+  });
+});
+
+describe("applyReducedState / workflow runs", () => {
+  it("restores a run launched before the replay window and follows its task", () => {
+    const agent = {
+      agentId: "d1",
+      toolCallId: "toolu_wf",
+      workflow: { run_id: "wf_1", name: "drafts", phase: "Draft" },
+      description: "d1",
+      prompt: "",
+      model: "",
+      status: "completed" as const,
+      startedAt: "2026-10-30T10:00:00Z",
+      endedAt: "2026-10-30T10:00:10Z",
+      toolCount: 0,
+      tools: [],
+      lastTool: null,
+      lastText: null,
+      result: null,
+      warning: null,
+    };
+    // Only the snapshot knows the launch; its first phase is done.
+    let state = applyReducedState(
+      { ...emptyAcpState(), backgroundAgents: [agent] },
+      reducedState({
+        background_tasks: ["wfx"],
+        workflow_runs: [{ task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts" }],
+      }),
+    );
+    const live = () => workflowRunning(state.workflowRuns.toolu_wf, state.backgroundTasks, state.backgroundAgents);
+    expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", name: "drafts" });
+    expect(live()).toBe(true);
+    state = ev(state, 1, { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } });
+    expect(live()).toBe(false);
+    expect(state.workflowRuns.toolu_wf).toMatchObject({ endedAt: "2026-10-30T10:01:00Z" });
+  });
+
+  it("adopts a finish the replay missed without reopening a closed run", () => {
+    const record = { task_id: "wfx", name: "drafts", finished: true, ended_at: "2026-10-30T10:01:00Z" };
+    const replayed = ev(emptyAcpState(), 1, {
+      BackgroundTaskStarted: {
+        task_id: "wfx",
+        tool_call_id: "toolu_b",
+        description: "drafts",
+        workflow: { run_id: "b", name: "drafts" },
+      },
+    });
+    const state = applyReducedState(
+      replayed,
+      reducedState({
+        workflow_runs: [
+          { ...record, tool_call_id: "toolu_a" },
+          { ...record, tool_call_id: "toolu_b" },
+          { ...record, tool_call_id: "toolu_c", finished: false, ended_at: null },
+        ],
+      }),
+    );
+    expect(state.workflowRuns.toolu_a).toMatchObject({ finished: true, endedAt: "2026-10-30T10:01:00Z" });
+    expect(state.workflowRuns.toolu_b).toMatchObject({ finished: true, endedAt: "2026-10-30T10:01:00Z" });
+    expect(state.workflowRuns.toolu_c).toMatchObject({ taskId: "wfx" });
+    expect(state.workflowRuns.toolu_c?.finished).toBeUndefined();
+    // A snapshot behind the replay leaves its later finish alone.
+    const closed = ev(replayed, 2, { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:02:00Z" } });
+    const kept = applyReducedState(
+      closed,
+      reducedState({ workflow_runs: [{ ...record, tool_call_id: "toolu_b", finished: false, ended_at: null }] }),
+    );
+    expect(kept.workflowRuns.toolu_b).toMatchObject({ finished: true, endedAt: "2026-10-30T10:02:00Z" });
   });
 });
 

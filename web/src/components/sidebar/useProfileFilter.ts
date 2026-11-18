@@ -6,7 +6,6 @@ import {
   saveProfileFilter,
   type ProfileFilterSelection,
 } from "../../lib/sidebarProfileFilter";
-import { uniqueWorkspaces } from "./filterGroups";
 
 /** Per-sidebar profile chip selection. Hydrated from localStorage so the user's
  *  last narrow survives a reload; compact mode drops the active selection
@@ -22,7 +21,10 @@ export function useProfileFilter(groups: SidebarGroup[], compact: boolean) {
   // left untouched so leaving compact restores the chip state exactly.
   const activeSelection = useMemo(() => (compact ? new Set<string>() : selection), [compact, selection]);
 
-  const availableProfiles = useMemo(() => distinctProfiles(uniqueWorkspaces(groups)), [groups]);
+  const availableProfiles = useMemo(
+    () => distinctProfiles(groups.flatMap((g) => g.workspaces.map((v) => v.workspace))),
+    [groups],
+  );
 
   const toggle = useCallback((profile: string) => {
     setSelection((prev) => {

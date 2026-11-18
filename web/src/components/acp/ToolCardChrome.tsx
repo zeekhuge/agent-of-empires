@@ -10,7 +10,7 @@ import {
   type CSSProperties,
   type SetStateAction,
 } from "react";
-import { ArrowUpRight, ChevronDown, Copy as CopyIcon } from "lucide-react";
+import { ArrowUpRight, ChevronDown } from "lucide-react";
 
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import { parseJsonObject } from "../../lib/acpArgs";
@@ -21,6 +21,7 @@ import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { useAcpFileRef } from "./AcpFileRefContext";
 import { useToolExpansionStore, useToolId, type ExpansionOverride } from "./ToolExpansion";
 import { useToolDisplayMode } from "./ToolDisplayMode";
+import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { WrapBar, WrapLines, WrapToggle, useWrapState } from "./WrapToggle";
 
 export interface ToolCardProps {
@@ -43,7 +44,8 @@ export function isAcpBookkeepingKey(key: string): boolean {
     key === "_aoe_title" ||
     key === "_aoe_started_at" ||
     key === "_aoe_parent_tool_call_id" ||
-    key === "_aoe_raw_tool_name"
+    key === "_aoe_raw_tool_name" ||
+    key === "_aoe_diffs"
   );
 }
 
@@ -258,22 +260,6 @@ export function formatDurationSeconds(seconds: number): string {
   return pair(Math.floor(h / 24), "d", h % 24, "h");
 }
 
-function CopyButton({ text }: { text: string }) {
-  return (
-    <button
-      type="button"
-      title="Copy"
-      onClick={(e) => {
-        e.stopPropagation();
-        navigator.clipboard?.writeText(text).catch(() => {});
-      }}
-      className="rounded p-1 text-text-dim hover:bg-surface-800 hover:text-text-secondary"
-    >
-      <CopyIcon className="h-3 w-3" />
-    </button>
-  );
-}
-
 /** Labelled, copyable raw text block ("input" / "output"). */
 export function RawBlock({ label, text }: { label: "input" | "output"; text: string }) {
   const [wrapped, toggleWrap] = useWrapState();
@@ -283,7 +269,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
         <span>{label}</span>
         <span className="flex items-center">
           <WrapToggle wrapped={wrapped} onToggle={toggleWrap} />
-          <CopyButton text={text} />
+          <CopyMarkdownButton compact source={text} label={`Copy ${label}`} />
         </span>
       </div>
       <pre
@@ -327,10 +313,13 @@ export function HighlightedBlock({
   text,
   language,
   maxLines = 20,
+  unwrapFence = true,
 }: {
   text: string;
   language?: string;
   maxLines?: number;
+  /** Adapters fence their output; a file's own fences are content. */
+  unwrapFence?: boolean;
 }) {
   // Keyed by the inputs that produced it, so a superseded request resolving
   // before its effect cleanup renders nothing. Theme is left out of the key so
@@ -341,7 +330,7 @@ export function HighlightedBlock({
   const [showAll, setShowAll] = useState(false);
   const [wrapped, toggleWrap] = useWrapState();
   const shiki = useShikiTheme();
-  const unwrapped = unwrapMarkdownFence(text);
+  const unwrapped = unwrapFence ? unwrapMarkdownFence(text) : { text, lang: null };
   const effectiveLang = unwrapped.lang ?? language;
   const lines = unwrapped.text.split("\n");
   const limit = showAll ? 1_000_000 : maxLines;
@@ -377,7 +366,7 @@ export function HighlightedBlock({
 
   return (
     <div className="border-t border-surface-800 bg-surface-950">
-      <WrapBar wrapped={wrapped} onToggle={toggleWrap} />
+      <WrapBar wrapped={wrapped} onToggle={toggleWrap} copyText={unwrapped.text} />
       {ansi ? (
         <AnsiBlock text={shown} wrapped={wrapped} />
       ) : html ? (

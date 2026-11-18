@@ -2,7 +2,9 @@
 
 use crate::session::Status;
 
-use super::detect::{Detection, HookObservation};
+use super::detect::{
+    CapturePolicy, Detection, Detector, HookObservation, Observation, ObservationKey,
+};
 use super::utils::strip_ansi;
 
 /// Configured rules for `(profile, tool)` outrank the built-in detector.
@@ -12,31 +14,64 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
     }
+    // A launch-only declaration hides the fallback from the agent list, but a
+    // pane running that fallback still needs its detector: without it a Running
+    // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
     crate::agents::get_agent(tool)
+        .or_else(|| crate::plugin::bundled_agents::definition(tool))
         .map(|a| (a.detect_status)(&clean))
         .unwrap_or(Status::Idle)
 }
 
-/// Shared by the status poller and `aoe session capture` so they agree.
-/// `rules_tool` keys configured rules; `agent` is the manifest identity, which
-/// follows `agent_detect_as`. `clean` must be ANSI-stripped. `None` means no
-/// manifest and no configured rule matched.
-pub fn detect_with_rules(
-    profile: &str,
-    rules_tool: &str,
-    agent: &str,
-    clean: &str,
-    osc_title: &str,
-    hook: Option<HookObservation>,
-) -> Option<Detection> {
-    if let Some(status) = super::status_rules::detect(profile, rules_tool, clean) {
-        return Some(Detection {
-            status: Some(status),
-            visible: true,
-            rule: "configured_status_rule",
-        });
+/// One policy and detector selection shared by polling and CLI captures.
+pub struct DetectionPlan<'a> {
+    profile: &'a str,
+    rules_tool: &'a str,
+    detector: Option<&'static Detector>,
+}
+
+impl<'a> DetectionPlan<'a> {
+    /// `rules_tool` keys configured rules; `agent` follows the hook identity.
+    pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
+        let detector = super::detect::detector(agent)?;
+        Some(Self {
+            profile,
+            rules_tool,
+            detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+        })
     }
-    super::detect::detect(agent, clean, osc_title, hook)
+
+    pub fn capture_policy(&self) -> CapturePolicy {
+        self.detector.map_or_else(
+            super::detect::plain_capture_policy,
+            Detector::capture_policy,
+        )
+    }
+
+    pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
+        self.detector
+            .and_then(|detector| detector.observation_key(observation))
+    }
+
+    /// `clean` is the original ANSI-stripped capture, before any surface masking.
+    pub fn detect<'capture>(
+        &self,
+        clean: &'capture str,
+        observation: &Observation<'capture>,
+    ) -> Detection<'capture> {
+        if let Some(status) = super::status_rules::detect(self.profile, self.rules_tool, clean) {
+            return Detection {
+                status: Some(status),
+                visible: true,
+                rule: "configured_status_rule",
+                diagnostic: None,
+            };
+        }
+        self.detector
+            .map_or_else(Detection::idle_by_default, |detector| {
+                detector.detect(clean, observation)
+            })
+    }
 }
 
 /// Run an agent's manifest over one capture, Idle when no rule matches.
@@ -46,9 +81,13 @@ pub fn detect_via_manifest(
     osc_title: &str,
     hook: Option<HookObservation>,
 ) -> Status {
-    super::detect::detect(agent, &strip_ansi(raw_content), osc_title, hook)
-        .and_then(|d| d.status)
-        .unwrap_or(Status::Idle)
+    super::detect::detect(
+        agent,
+        &strip_ansi(raw_content),
+        &Observation::new(osc_title, hook, true),
+    )
+    .and_then(|d| d.status)
+    .unwrap_or(Status::Idle)
 }
 
 macro_rules! manifest_detectors {
@@ -91,8 +130,8 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn detect_with_rules_puts_configured_rules_and_the_title_in_reach() {
-        const PROFILE: &str = "detect-with-rules-test";
+    fn detection_plan_puts_configured_rules_and_the_title_in_reach() {
+        const PROFILE: &str = "detection-plan-test";
         let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
         let mut config = crate::session::Config::default();
         config
@@ -112,21 +151,17 @@ mod tests {
             Status::Running,
             "fixture invariant: the manifest alone reads this screen as Running"
         );
-        let detection = detect_with_rules(PROFILE, "claude", "claude", running, "", None)
-            .expect("claude has a manifest");
+        let detection = DetectionPlan::for_manifest(PROFILE, "claude", "claude")
+            .expect("claude has a manifest")
+            .detect(running, &Observation::new("", None, true));
         assert_eq!(detection.status, Some(Status::Waiting));
         assert_eq!(detection.rule, "configured_status_rule");
 
         let idle_screen = "turn over\n";
-        let titled = detect_with_rules(
-            "no-rules-profile-for-title-test",
-            "claude",
-            "claude",
-            idle_screen,
-            "\u{2807}",
-            None,
-        )
-        .expect("claude has a manifest");
+        let titled =
+            DetectionPlan::for_manifest("no-rules-profile-for-title-test", "claude", "claude")
+                .expect("claude has a manifest")
+                .detect(idle_screen, &Observation::new("\u{2807}", None, true));
         assert_eq!(titled.status, Some(Status::Running));
         assert_eq!(titled.rule, "osc_title_working");
         assert_eq!(
@@ -149,9 +184,13 @@ mod tests {
     }
 
     fn claude_rule(content: &str) -> &'static str {
-        super::super::detect::detect("claude", &strip_ansi(content), "", None)
-            .expect("claude has a manifest")
-            .rule
+        super::super::detect::detect(
+            "claude",
+            &strip_ansi(content),
+            &Observation::new("", None, true),
+        )
+        .expect("claude has a manifest")
+        .rule
     }
 
     fn claude_fresh_bound() -> std::time::Duration {
@@ -601,7 +640,7 @@ enter to select · esc to cancel"],
             &[
                 "allow this action? [y/n]",
                 "continue? (y/n)",
-                "approve changes",
+                "△ Permission required\n  Allow once   Allow always   Reject",
                 "task complete.\n>",
                 "ready for input\n> ",
                 "done! what else can i help with?\n>",
@@ -613,7 +652,13 @@ enter to select · esc to cancel"],
         assert_all(
             detect_opencode_status,
             Status::Idle,
-            &["some random output", "file saved successfully"],
+            &[
+                "some random output",
+                "file saved successfully",
+                "The approved plan remains:",
+                "the config will allow overrides",
+                "No permission required to run the tests.",
+            ],
         );
         assert_all(
             detect_vibe_status,
@@ -1331,6 +1376,12 @@ path: /workspace/secrets.env
     #[test]
     fn claude_hook_reconciliation_table() {
         let parked_over_completion = "\
+✻ Sautéed for 39s\n\
+──────────────────────────────\n\
+❯ stop the monitor\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage";
+        let monitor_over_completion = "\
 ✻ Sautéed for 39s · 1 monitor still running\n\
 ──────────────────────────────\n\
 ❯ stop the monitor\n\
@@ -1375,7 +1426,7 @@ path: /workspace/secrets.env
             &["✻ Worked for 1m 52s\n❯\n  ? for shortcuts", "  \n \n"],
         );
         // A stale running hook yields to parked evidence under a typed prompt,
-        // never to a blank pane or to prose still streaming.
+        // never to a blank pane, prose still streaming, or a running monitor.
         assert_hook_all(
             "claude",
             running_stale,
@@ -1386,7 +1437,12 @@ path: /workspace/secrets.env
             "claude",
             running_stale,
             Status::Running,
-            &["   \n\n  ", streaming_over_prompt, streaming_over_chrome],
+            &[
+                "   \n\n  ",
+                streaming_over_prompt,
+                streaming_over_chrome,
+                monitor_over_completion,
+            ],
         );
         // The freshness bound is exclusive.
         assert_hook_all(
@@ -1937,6 +1993,296 @@ report the issue.
    esc to interrupt
 ";
 
+    /// Codex 0.167.0 opening a fresh git repository, 72 columns.
+    const CODEX_FOLDER_TRUST_PROMPT: &str = "\
+  Folder access
+  /tmp/scratch/proj
+
+  Trust this folder? Codex can read, edit, and run files here, subject
+  to your permission settings. Folder settings can run code
+  automatically, even without a model request. Continue only if you
+  trust these files. Your trust decision will be saved.
+
+\u{203a} 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue \u{b7} esc back
+";
+
+    /// The same Codex at its first prompt, where the welcome list says "allowed".
+    const CODEX_WELCOME: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} /tmp/scratch/proj
+  \u{2190} for agents \u{b7} ? for shortcuts               \u{26a0} 1 warning \u{b7} f2 to view
+";
+
+    /// Codex 0.167.0 asking to run a command outside its sandbox, 72 columns.
+    const CODEX_APPROVAL_PROMPT: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+\u{203a} make a probe file
+
+\u{2022} Running touch approval-probe.txt
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Create the probe file outside the sandbox
+
+  $ touch approval-probe.txt
+
+\u{203a} 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch
+     approval-probe.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+";
+
+    /// Gemini CLI 0.67.0 opening an untrusted folder, 72 columns.
+    const GEMINI_FOLDER_TRUST_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure
+  that the project root is trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Do you trust the files in this folder?                             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local              \u{2502}
+ \u{2502} configurations, including custom commands, hooks, MCP servers,     \u{2502}
+ \u{2502} agent skills, and settings. These configurations could execute     \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                           \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                 \u{2502}
+ \u{2502}   3. Don't trust                                                   \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// The same Gemini, 100 columns, restarted into its composer under the answered dialog.
+    const GEMINI_AFTER_TRUST: &str = "\
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+                                                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ Shift+Tab to accept edits
+
+ >   Type your message or @path/to/file
+
+ workspace (/directory)                                 sandbox                              /model
+ /tmp/scratch/proj                                  no sandbox                      gemini-2.5-pro
+";
+
+    /// Gemini CLI 0.67.0 confirming a shell command, 72 columns.
+    const GEMINI_APPROVAL_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                    \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                         \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                          \u{2502}
+\u{2502}                                                                      \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                      \u{2502}
+\u{2502}   2. Allow for this session                                          \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                       \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// A shell confirmation right after trusting, banner and tips hidden, 100 columns.
+    const GEMINI_APPROVAL_AFTER_TRUST: &str = "\
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure that the project root is
+  trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                                                \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                                                     \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                                                      \u{2502}
+\u{2502}                                                                                                  \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                                                  \u{2502}
+\u{2502}   2. Allow for this session                                                                      \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                                                   \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    #[test]
+    fn codex_and_gemini_first_run_screens() {
+        let detected = |agent: &str, content: &str| {
+            let content = strip_ansi(content);
+            let observation = Observation::new("", None, true);
+            let d = super::super::detect::detect(agent, &content, &observation)
+                .expect("agent has a manifest");
+            (d.rule, d.status.unwrap_or(Status::Idle))
+        };
+        let codex_quoting = "\
+\u{2022} The dialog reads: Trust this folder? Codex can read, edit, and run files
+  here, subject to your permission settings.
+  \u{203a} 1. Trust and continue
+    2. Back to Agent Command Center
+
+\u{2500} Worked for 12s \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} ~/proj
+";
+        let codex_quoting_bare =
+            codex_quoting.replace("\u{203a} Ask Codex to do anything", "\u{203a}");
+        let gemini_quoting = "\
+\u{2726} The first-run dialog asks: Do you trust the files in this folder? It
+  offers 1. Trust folder (proj), 2. Trust parent folder, 3. Don't trust.
+
+                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ >   Type your message or @path/to/file
+";
+        // (agent, screen, deciding rule, status)
+        let cases = [
+            (
+                "codex",
+                CODEX_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "codex",
+                CODEX_APPROVAL_PROMPT,
+                "numbered_choice_prompt",
+                Status::Waiting,
+            ),
+            ("codex", CODEX_WELCOME, "no_rule", Status::Idle),
+            (
+                "codex",
+                codex_quoting,
+                "completed_turn_prompt",
+                Status::Idle,
+            ),
+            (
+                "codex",
+                codex_quoting_bare.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                GEMINI_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_PROMPT,
+                "approval_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_AFTER_TRUST,
+                "approval_prompt",
+                Status::Waiting,
+            ),
+            ("gemini", GEMINI_AFTER_TRUST, "no_rule", Status::Idle),
+            ("gemini", gemini_quoting, "no_rule", Status::Idle),
+        ];
+        for (agent, screen, rule, status) in cases {
+            assert_eq!(detected(agent, screen), (rule, status), "{agent}: {screen}");
+        }
+        // Codex's approval dialog is decided by its menu, but its approval rule still holds.
+        assert!(super::super::detect::rule_matches(
+            "codex",
+            "approval_prompt",
+            &strip_ansi(CODEX_APPROVAL_PROMPT),
+            "",
+            None
+        ));
+    }
+
     #[test]
     fn claude_prose_carrying_a_numbered_list_is_not_waiting() {
         let cases = [
@@ -2113,6 +2459,7 @@ enter to select · esc to cancel";
             detect_status_from_content_in("", stale, "claude"),
             Status::Idle
         );
+        assert_eq!(detect_claude_status(stale), Status::Idle);
         assert_eq!(
             detect_via_manifest("claude", stale, "", hook(Status::Running, secs(300))),
             Status::Idle
@@ -2239,6 +2586,37 @@ enter to select · esc to cancel";
 
         let quoted = format!("{mcp}Do you want to proceed?\n❯ 1. Yes\n  2. No\n");
         assert!(!claude_rule_matches("background_mcp_task", &quoted));
+
+        let boxed = |status: &str| {
+            format!(
+                "{status}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage"
+            )
+        };
+        // The `Stop` hook writes idle whatever is still running.
+        let idle_hook = || hook(Status::Idle, None);
+        for status in [
+            "✻ Sautéed for 39s · 1 monitor still running",
+            "✻ Worked for 2m 3s · 2 monitors still running",
+        ] {
+            let pane = boxed(status);
+            assert!(claude_rule_matches("background_monitor", &pane), "{pane}");
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", idle_hook()),
+                Status::Running,
+                "{pane}"
+            );
+        }
+        let stale =
+            boxed("✻ Sautéed for 39s · 1 monitor still running\n  monitor fired\n✻ Worked for 12s");
+        assert!(!claude_rule_matches("background_monitor", &stale));
+        assert_eq!(
+            detect_via_manifest("claude", &stale, "", idle_hook()),
+            Status::Idle
+        );
     }
 
     #[test]
@@ -2406,6 +2784,62 @@ Do you want to proceed?\n\
         assert_eq!(detect_vibe_status("Loading..."), Status::Running);
     }
 
+    #[test]
+    fn vibe_captured_screens_separate_parked_from_working() {
+        const LOGO_3: &str = " ⢠⢢    ⡠⡀⡠⡀   Mistral Vibe v3.1.0\n \
+                              ⢸⢸⣀⡔⢉⢑⠇⠨⡠⢇   mock[off]\n \
+                              ⠈⠒⠒⠣⠤⠵⠭⠭⠯⠇   Type /help for more information\n";
+        const LOGO_2: &str = "  ⡠⣒⠄  ⡔⢄⠔⡄\n \
+                              ⢸⠸⣀⡔⢉⠱⣃⡢⣂⡣\n  \
+                              ⠉⠒⠣⠤⠵⠤⠬⠮⠆\n\
+                              Mistral Vibe v2.26.1 · mock[off] · unified harness\n";
+        const TURN: &str = "> run the tests\n──────────\n  Reading and writing finished.\n";
+        const INPUT: &str = "─── mock[off] · accept edits ─\n>\n──────────\n\
+                             …/data-processing ⧉       ctx ▁ 0%\n";
+        const DRAFT: &str = "──────────\n> keep reading\n──────────\n\
+                             …/proj ⧉       ctx ▁ 0%\n";
+        const APPROVAL: &str = "■ Running sleep 12\n\
+                                ⠤⡄ Running command… (0s Esc/Ctrl+C to interrupt)\n\
+                                ┌──────────┐\n\
+                                │ Permission for the file_system.bash tool\n\
+                                │   1. Allow once\n\
+                                │   4. Deny\n\
+                                │ ↑↓/jk navigate  Enter select  Esc reject\n\
+                                └──────────┘\n";
+
+        let cases = [
+            (format!("{LOGO_3}{INPUT}"), Status::Idle),
+            (format!("{LOGO_2}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{TURN}{INPUT}"), Status::Idle),
+            (format!("{TURN}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{DRAFT}"), Status::Idle),
+            (
+                "  Reading it.\n──────────\n! ls\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                "  Reading it.\n──────────\n/ hel\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                format!("{LOGO_3}⠒⠂ Generating… (3s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_3}⠋  Generating… (4s Esc/Ctrl+C to i\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_2}{TURN} ⣠ Generating… (4s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (format!("{LOGO_3}{APPROVAL}"), Status::Waiting),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_vibe_status(&pane), expected, "{pane}");
+        }
+    }
+
     const PI_RUNNING_PANE: &str = "\
 Twelve is a dozen.\n\
 ⠏ Working...\n\
@@ -2561,10 +2995,169 @@ Final prose line.\n";
             assert_eq!(detect_omp_status(pane), Status::Idle, "case: {name}");
         }
 
-        let detection = crate::tmux::detect::detect("omp", MINIMAL_COMPOSER_BOX, "", None)
-            .expect("omp manifest");
+        let detection = crate::tmux::detect::detect(
+            "omp",
+            MINIMAL_COMPOSER_BOX,
+            &Observation::new("", None, true),
+        )
+        .expect("omp manifest");
         assert_eq!(detection.status, Some(Status::Idle));
         assert!(!detection.visible);
+    }
+
+    const OMP_HISTORY_SEARCH: &str = "\
+╭─ History ───────────────────────────╮
+│                                    │
+│ >                                  │
+│                                    │
+│ ❯ history probe beta           now │
+│   history probe alpha          now │
+│                                    │
+│ ↑/↓ navigate · ⏎ select · ⎋ cancel │
+│                                    │
+╰────────────────────────────────────╯";
+
+    #[test]
+    fn omp_prompt_history_preserves_state_without_creating_a_request() {
+        let empty = OMP_HISTORY_SEARCH.replace(
+            "│ ❯ history probe beta           now │\n│   history probe alpha          now │",
+            "│   ⓘ No history yet                 │",
+        );
+        let filtered = OMP_HISTORY_SEARCH
+            .replace("│ > ", "│ > beta ")
+            .replace("│   history probe alpha          now │\n", "");
+        let no_matches = empty
+            .replace("│ > ", "│ > missing ")
+            .replace("No history yet", "No matching history");
+        let wrapped = OMP_HISTORY_SEARCH.replace("⎋ cancel │", "⎋ │\n│ cancel │");
+        let remapped = OMP_HISTORY_SEARCH.replace(
+            "↑/↓ navigate · ⏎ select · ⎋ cancel",
+            "Ctrl+K/Ctrl+J navigate · Enter select · Ctrl+C cancel",
+        );
+        for history in [
+            OMP_HISTORY_SEARCH,
+            &empty,
+            &filtered,
+            &no_matches,
+            &wrapped,
+            &remapped,
+        ] {
+            for preset in ["unicode", "ascii", "nerd"] {
+                let pane = match preset {
+                    "ascii" => history
+                        .replace(['╭', '╮', '╰', '╯'], "+")
+                        .replace('─', "-")
+                        .replace('│', "|")
+                        .replace('❯', ">")
+                        .replace('ⓘ', "[i]")
+                        .replace('·', "-")
+                        .replace("↑/↓", "Up/Down")
+                        .replace('⏎', "Enter")
+                        .replace('⎋', "Esc"),
+                    "nerd" => history
+                        .replace('❯', "\u{f054}")
+                        .replace('ⓘ', "\u{f129}")
+                        .replace('⏎', "\u{f0311}")
+                        .replace('⎋', "\u{f12b7}"),
+                    _ => history.to_owned(),
+                };
+                for owned in [true, false] {
+                    let detection = crate::tmux::detect::detect(
+                        "omp",
+                        &pane,
+                        &Observation::new("", None, owned),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        detection.status,
+                        if owned { None } else { Some(Status::Idle) },
+                        "{preset}, owned={owned}: {pane}"
+                    );
+                }
+            }
+        }
+        for keys in [
+            "\u{f0636} ↑/↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "\u{f0636} ↑/\u{f0636} ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "\u{f0636} │\n│ ↑/\u{f0636} │\n│ ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "Ctrl+\u{f0636} ↑/Ctrl+\u{f0636} ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "Ctrl+\u{f0636} │\n│ ↑/Ctrl+\u{f0636} │\n│ ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+        ] {
+            let pane = OMP_HISTORY_SEARCH
+                .replace("↑/↓ navigate · ⏎ select · ⎋ cancel", keys)
+                .replace('❯', "\u{f054}");
+            for owned in [true, false] {
+                assert_eq!(
+                    crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, owned))
+                        .unwrap()
+                        .status,
+                    if owned { None } else { Some(Status::Idle) },
+                    "{keys}, owned={owned}"
+                );
+            }
+        }
+
+        let old_ask = "╭─ Ask ─────────╮\n│ ❯ Yes │\n│   No │\n│ Enter select · n note · Esc cancel │\n╰───────────────╯";
+        let clipped_ask =
+            "│   Yes │\n│ ❯ No │\n│ Enter select · n note · Esc cancel │\n╰───────────────╯";
+        for (prefix, title, expected) in [
+            ("", "", None),
+            (old_ask, "", None),
+            (clipped_ask, "", None),
+            ("\n  Esc Waiting\n", "", None),
+            ("", "π ⠋ Task", Some(Status::Running)),
+            (
+                "Ask hidden: Continue? · Enter show · Esc cancel",
+                "",
+                Some(Status::Waiting),
+            ),
+            ("Retrying 1/3 now:", "", Some(Status::Running)),
+            ("\n  Esc Busy\n", "", Some(Status::Running)),
+        ] {
+            let pane = format!("{prefix}\n{empty}");
+            let detection =
+                crate::tmux::detect::detect("omp", &pane, &Observation::new(title, None, true))
+                    .unwrap();
+            assert_eq!(detection.status, expected, "{prefix}: {title}");
+        }
+        for prior in [old_ask, clipped_ask] {
+            let covered = format!("{prior}\n{empty}");
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &covered, &Observation::new("", None, false))
+                    .unwrap()
+                    .status,
+                Some(Status::Idle),
+                "{prior}"
+            );
+        }
+
+        for pane in [
+            OMP_HISTORY_SEARCH.replace("History", "Saved prompts"),
+            format!("{OMP_HISTORY_SEARCH}\n{}", "PLUGIN\n".repeat(12)),
+        ] {
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, true),)
+                    .unwrap()
+                    .status,
+                None,
+                "{pane}"
+            );
+        }
+        for (pane, expected) in [
+            (OMP_HISTORY_SEARCH.replace("navigate", "submit"), Status::Waiting),
+            (OMP_HISTORY_SEARCH.replace(
+                "│ >                                  │\n│                                    │\n",
+                "",
+            ), Status::Waiting),
+            (format!("{OMP_HISTORY_SEARCH}\n{MINIMAL_COMPOSER_BOX}"), Status::Idle),
+        ] {
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap().status,
+                Some(expected),
+                "{pane}"
+            );
+        }
     }
 
     #[test]
@@ -3079,12 +3672,6 @@ Final prose line.\n";
                 format!("Yes or No?\n{composer}"),
                 Status::Idle,
             ),
-            (
-                "incomplete selector",
-                "╭─ Confirm operation ─╮\n│ ❯ Yes │\n│ ↑/↓ navigate  ⏎ select  ⎋ cancel │\n╰─────╯"
-                    .to_string(),
-                Status::Idle,
-            ),
         ];
         for (name, pane, expected) in cases {
             assert_eq!(detect_omp_status(&pane), expected, "case: {name}");
@@ -3249,11 +3836,6 @@ Final prose line.\n";
                 "output painted over the composer body",
                 active.replace("│ draft │", "Completed response."),
                 Status::Running,
-            ),
-            (
-                "interrupt outside capture window",
-                active.replace("│ draft │\n", &"│ draft │\n".repeat(28)),
-                Status::Idle,
             ),
             (
                 "lower terminal error",
@@ -3533,5 +4115,591 @@ Final prose line.\n";
         for (name, pane) in cases {
             assert_eq!(detect_omp_status(pane), Status::Waiting, "case: {name}");
         }
+    }
+
+    #[test]
+    fn omp_activity_survives_rendering_tunables_and_plugin_footers() {
+        let cases = [
+            ("band", " ⠋ 1s > model\n╰─"),
+            ("box", "\n╭── ⠋ 1s > model ──╮\n╰────────────────────╯"),
+            (
+                "ascii box",
+                "\n+-- / 1s > model --+\n+- Shift+Tab to change thinking effort -+",
+            ),
+            (
+                "claude",
+                "\n────────────────────\n❯\n────────────────────\n ⠋ 1s > model",
+            ),
+            (
+                "pi",
+                "\n────────────────────\nAsk anything\n────────────────────\n ⠋ 1s > model",
+            ),
+            ("rule", "\n────────────────────\n❯\n ⠋ 1s > model"),
+            ("borderless", "\n❯ Ask anything\n ⠋ 1s > model"),
+            ("field", "\n▐ Ask anything ▌\n ⠋ 1s > model"),
+            ("rail", "\n▎ Ask anything\n ⠋ 1s > model"),
+            ("empty segments", "\n╰─"),
+            ("right-hand pi", " host > model > ⠋ 1s\n╰─"),
+        ];
+        for (name, composer) in cases {
+            let pane = format!(
+                "Previous output\n\n  ⎋ Une activité quelconque\n{composer}\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C"
+            );
+            assert_eq!(detect_omp_status(&pane), Status::Running, "{name}: {pane}");
+        }
+    }
+
+    fn observed_omp(pane: &str, title: &str, owned: bool) -> Status {
+        super::super::detect::detect("omp", pane, &Observation::new(title, None, owned))
+            .and_then(|d| d.status)
+            .unwrap()
+    }
+
+    #[test]
+    fn omp_interrupt_keys_require_a_loader_margin_or_timer() {
+        for key in [
+            "Ctrl+󰘶 Q",
+            "󰘴 󰘵 Q",
+            "Option+Cmd+PgDn",
+            "Ctrl++",
+            "+",
+            "PgUp",
+            "Ins",
+            "⌫",
+            "q",
+            "I",
+        ] {
+            for (margin, slot, message, expected) in [
+                ("  ", "", "Any activity label", Status::Running),
+                (
+                    " ",
+                    "\n ⠋ 1s > model",
+                    "Any activity label",
+                    Status::Running,
+                ),
+                (" ", "", "Any activity label", Status::Idle),
+                ("   ", "", "Any activity label", Status::Idle),
+                ("  \t", "", "Any activity label", Status::Idle),
+                ("  ", "", "to retry", Status::Idle),
+            ] {
+                let pane = format!(
+                    "Output\n\n{margin}{key} {message}\n{slot}\n╰─\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                assert_eq!(observed_omp(&pane, "", true), expected, "{pane}");
+            }
+        }
+        assert_eq!(
+            observed_omp("Output\n\n  q Any activity label\n\n╰─\nCAVEMAN", "", false),
+            Status::Idle
+        );
+    }
+
+    #[test]
+    fn omp_error_diagnostics_keep_source_rows_and_respect_banner_boundaries() {
+        for (body, expected) in [
+            ("--------------------\n ✘ Provider denied request", Some("Provider denied request")),
+            ("continued provider failure", Some("continued provider failure")),
+            (
+                "--------------------\n [!!] Provider denied request\n  first detail\n\n  second detail\n  final detail",
+                Some("Provider denied request\n  first detail\n\n  second detail\n  final detail"),
+            ),
+            ("--------------------", None),
+            ("--------------------\n ✘", None),
+            (
+                "╭── pi > model ──╮\n│ unrelated draft │\n╰────────────────╯\n provider fragment",
+                None,
+            ),
+            ("unrelated transcript\n\nprovider fragment", None),
+            (
+                "old failure\n Dismissed when you send your next message.\n--------------------",
+                None,
+            ),
+        ] {
+            let pane = format!(
+                "{body}\n Dismissed when you\n send your next\n message.\n--------------------\n\n\
+                 pi > model\n╰─\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            let detection =
+                super::super::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap();
+            assert_eq!(detection.status, Some(Status::Error), "{body}");
+            assert_eq!(detection.diagnostic, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn omp_retained_banner_diagnostic_does_not_follow_another_winner() {
+        let banner = "--------------------\n Provider request denied\n\
+                      Dismissed when you send your next message.\n--------------------";
+        for (current, expected) in [
+            (" pi > model\n╰─", Status::Error),
+            (
+                " ⠋ Auto server compaction…\n pi > model\n╰─",
+                Status::Running,
+            ),
+            (OMP_LIVE_APPROVAL_PANEL, Status::Waiting),
+            (
+                " pi > model\n╰─\nError: Retry budget exhausted after 10 retries",
+                Status::Error,
+            ),
+        ] {
+            let pane = format!("{banner}\n\n{current}\nPLUGIN");
+            let detection =
+                super::super::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap();
+            assert_eq!(detection.status, Some(expected), "{current}");
+            assert_eq!(
+                detection.diagnostic,
+                (current == " pi > model\n╰─").then_some("Provider request denied"),
+                "{current}"
+            );
+        }
+        let pane = format!("{banner}\n\n pi > model\n╰─\n{}", "PLUGIN\n".repeat(12));
+        let unowned =
+            super::super::detect::detect("omp", &pane, &Observation::new("", None, false)).unwrap();
+        assert_eq!(unowned.status, Some(Status::Idle));
+        assert_eq!(unowned.diagnostic, None);
+
+        let legacy = super::super::detect::detect(
+            "omp",
+            "Unknown editor\nDismissed when you send your next message.",
+            &Observation::new("", None, false),
+        )
+        .unwrap();
+        assert_eq!(legacy.status, Some(Status::Error));
+        assert_eq!(legacy.diagnostic, None);
+    }
+
+    #[test]
+    fn omp_native_maintenance_outlives_the_turn_meter_and_retained_error() {
+        let error = "--------------------\n AOE failure\n Dismissed when you send your next message.\n--------------------";
+        for widget in [
+            " ⠋ Retrying (1/2) in 1m… (⎋ to cancel)",
+            " ⠋ Compacting context... (q to cancel)",
+            " 󰔟 Any maintenance label (Ctrl+󰘶 Q to cancel)",
+            " ⠋ Any maintenance label ( to cancel)",
+            " ⠋ Any maintenance label\n (Ctrl+⇧Q to\n cancel)",
+            " ⠋ Retrying (1/2) in 1.5s…",
+            " ⠋ Retrying (1/2) in 2h30m…",
+            " ⠋ Auto server compaction…",
+        ] {
+            for slot in ["", " π > model"] {
+                let pane = format!("{error}\n\n{widget}\n{slot}\n╰─\n{}", "PLUGIN\n".repeat(12));
+                assert_eq!(
+                    observed_omp(&pane, "", true),
+                    Status::Running,
+                    "{widget}: {slot}"
+                );
+                assert_eq!(
+                    observed_omp(&pane, "", false),
+                    Status::Idle,
+                    "{widget}: unowned"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omp_native_error_caption_survives_wrapping_clipping_and_footer_rows() {
+        for composer in [
+            " pi > model\n╰─",
+            "╭── pi > model ──╮\n╰────────────────╯",
+            "+-- pi > model --+\n+----------------+",
+            "────────────────────\n❯\n────────────────────\n pi > model",
+            "────────────────────\nAsk anything\n────────────────────\n pi > model",
+            "────────────────────\n❯\n pi > model",
+            "❯ Ask anything\n pi > model",
+            "▐ Ask anything ▌\n pi > model",
+            "▎ Ask anything\n pi > model",
+        ] {
+            for opener in ["--------------------\n AOE failure", "continued failure"] {
+                let pane = format!(
+                    "{opener}\n Dismissed when you\n send your next\n message.\n--------------------\n\n{composer}\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                assert_eq!(
+                    observed_omp(&pane, "π > Task", true),
+                    Status::Error,
+                    "{composer}"
+                );
+                assert_eq!(
+                    observed_omp(&pane, "π > Task", false),
+                    Status::Idle,
+                    "{composer}: unowned"
+                );
+            }
+        }
+        assert_eq!(
+            observed_omp(
+                "Unknown editor\nDismissed when you send your next message.",
+                "",
+                false
+            ),
+            Status::Error
+        );
+    }
+
+    #[test]
+    fn omp_empty_working_messages_keep_the_widget_boundary() {
+        for working in ["  ⎋", "  󱊷", "  Esc", "  Ctrl+X", "  q"] {
+            let pane = format!("Output\n\n{working}\n\n╰─\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C");
+            assert_eq!(observed_omp(&pane, "", true), Status::Running, "{working}");
+        }
+        for widget in ["Unknown widget", "CUSTOM WIDGET"] {
+            let pane = format!("Output\n\n  Esc Earlier activity\n\n{widget}\n\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{widget}");
+        }
+    }
+
+    #[test]
+    fn omp_passive_widget_keys_do_not_supply_working_controls() {
+        for widget in [
+            "I am done.",
+            "- Everything is done.",
+            "Enter the meeting notes",
+        ] {
+            for margin in ["", " "] {
+                let pane =
+                    format!("Output\n\n  Esc Earlier work\n\n{margin}{widget}\n\n╰─\nCAVEMAN");
+                assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{pane}");
+            }
+        }
+    }
+
+    #[test]
+    fn omp_right_aligned_idle_title_hud_is_not_activity() {
+        for name in ["Daily notes", "I am done.", "Enter the meeting notes"] {
+            for width in [80, 120] {
+                let pane = format!(
+                    "\n{name:>width$}\n ⬢ Local ▶──────7%────────32K─\n╰─\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                for title in ["", &format!("π: {name}")] {
+                    assert_eq!(
+                        observed_omp(&pane, title, true),
+                        Status::Idle,
+                        "{pane}: {title}"
+                    );
+                }
+                assert_eq!(
+                    observed_omp(&pane, "π ⠋ Task", true),
+                    Status::Running,
+                    "{pane}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omp_box_drafts_cannot_supply_modal_controls() {
+        for composer in [
+            "╭────────────────────╮\n│ Normal draft       │\n│ Enter submit · Esc cancel │\n╰─ Other draft      ─╯",
+            "╭────────────────────╮\n│ Normal draft       │\n│ Enter submit · Esc cancel │\n╰─                  ─╯",
+            "╭────────────────────╮\n│ Enter submit · Esc cancel │\n│ IME draft\n╰────────────────────╯",
+            "╭────────────────────╮\n│ Enter submit · Esc cancel │\n│ \n╰────────────────────╯",
+        ] {
+            for (title, expected) in [("", Status::Idle), ("π ⠋ Task", Status::Running)] {
+                assert_eq!(
+                    observed_omp(&format!("{composer}\nCAVEMAN"), title, true),
+                    expected,
+                    "{composer}: {title}"
+                );
+            }
+        }
+        let dialog = "╭────────────────────╮\n│ >                  │\n│ ⏎ submit  ⎋ cancel │\n│                    │\n╰────────────────────╯\nCAVEMAN";
+        assert_eq!(observed_omp(dialog, "", true), Status::Waiting);
+    }
+
+    #[test]
+    fn omp_title_supplements_missing_screen_evidence_without_inventing_attention() {
+        for (title, expected) in [
+            ("π ⠋ Task", Status::Running),
+            ("π ● Task", Status::Running),
+            ("π / Task", Status::Running),
+            ("π : Task", Status::Running),
+            ("π ⠋", Status::Running),
+            ("π: Task", Status::Idle),
+            ("π ! Task", Status::Idle),
+            ("π > Task", Status::Idle),
+            ("π ⠋not-a-frame", Status::Idle),
+            ("Other application", Status::Idle),
+        ] {
+            assert_eq!(
+                observed_omp("Custom editor\nPLUGIN", title, true),
+                expected,
+                "{title}"
+            );
+        }
+        assert_eq!(
+            observed_omp("Custom editor", "π ⠋ Task", false),
+            Status::Idle
+        );
+        let pane = format!(
+            "Output\n\n  Esc Busy\n ⠋ 1s > model\n╰─\n{}",
+            "PLUGIN\n".repeat(12)
+        );
+        assert_eq!(observed_omp(&pane, "π ⠋ Task", false), Status::Idle);
+    }
+
+    #[test]
+    fn omp_stock_dialogs_outrank_working_titles_even_when_clipped() {
+        for controls in [
+            "⏎ submit  ⎋ cancel",
+            "󰌑 submit  󱊷 cancel",
+            "Enter submit  Esc cancel",
+            "Ctrl+Q/Ctrl+Enter submit  Esc cancel  Ctrl+G external editor",
+            "Up/Down navigate  Enter select  Esc cancel",
+            "Enter select · n note · Up/Down move · Esc cancel · Alt+H hide",
+            "Esc to paste inline",
+        ] {
+            let pane = format!(
+                "Output\n\n  Esc Busy\n╭─ Question ─────╮\n│ > Proceed     │\n│   Stop        │\n│ {controls} │\n╰───────────────╯\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            assert_eq!(
+                observed_omp(&pane, "π ⠋ Task", true),
+                Status::Waiting,
+                "{controls}"
+            );
+        }
+        let clipped = format!("│ continued input │\n│ Ctrl+Q/Ctrl+Enter submit  Esc cancel │\n│                 │\n╰─────────────────╯\n{}", "PLUGIN\n".repeat(12));
+        assert_eq!(observed_omp(&clipped, "π ⠋ Task", true), Status::Waiting);
+    }
+
+    #[test]
+    fn omp_checkbox_questions_preserve_waiting_without_scroll_hints() {
+        for (ascii, cursor, controls) in [
+            (true, ">", "Space toggle · Enter next · Up/Down move · Tab/Left/Right question · Esc cancel · Alt+H hide"),
+            (false, "❯", "␣ toggle · ⏎ next · ↑/↓ move · ⇥/←/→ question · ⎋ cancel · Alt+H hide"),
+            (false, "\u{f054}", "\u{f1050} toggle · \u{f0311} next · ↑/↓ move · \u{f0312}/←/→ question · \u{f12b7} cancel"),
+        ] {
+            let (top, side, bottom) = if ascii {
+                ("+- Ask ------------------+", "|", "+------------------------+")
+            } else {
+                ("╭─ Ask ──────────────────╮", "│", "╰────────────────────────╯")
+            };
+            let pane = format!(
+                "{top}\n{side} first · second · Submit {side}\n{side} {cursor} [ ] Alpha {side}\n{side}   [ ] Beta {side}\n{side} {controls} {side}\n{bottom}\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            for title in ["", "π ⠋ Task"] {
+                assert_eq!(observed_omp(&pane, title, true), Status::Waiting, "{pane}: {title}");
+            }
+        }
+
+        for pane in [
+            "╭─ Ask ──────────────────╮\n│ [ ] Alpha │\n│ Space toggle · Enter next · Esc cancel │\n╰────────────────────────╯",
+            "╭────────────────────────╮\n│ > [ ] Alpha │\n│ Space toggle · Enter next · Esc cancel │\n╰─ Draft text ────────────╯",
+        ] {
+            for (title, expected) in [("", Status::Idle), ("π ⠋ Task", Status::Running)] {
+                assert_eq!(observed_omp(pane, title, true), expected, "{pane}: {title}");
+            }
+        }
+    }
+
+    #[test]
+    fn omp_paged_questions_wait_without_a_visible_selection() {
+        for (top, side, separator, bottom, controls) in [
+            (
+                "+- Ask --------+",
+                "|",
+                "+--------------+",
+                "+--------------+",
+                "Enter select · n note · Up/Down · Esc cancel · PgUp/PgDn ↕",
+            ),
+            (
+                "+- Ask --------+",
+                "|",
+                "+--------------+",
+                "+--------------+",
+                "Space toggle · Enter next · Tab/Left/Right question · Esc cancel",
+            ),
+            (
+                "╭─ Ask ────────╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "⏎ select · n note · ↑/↓ · ⎋ cancel",
+            ),
+            (
+                "╭─ Ask (9s) ───╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "\u{f1050} toggle · \u{f0311} next · \u{f0312}/←/→ question · \u{f12b7} cancel",
+            ),
+            (
+                "╭─ Ask ────────╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "Ctrl+T toggle · Ctrl+J next · k/j question · Ctrl+C cancel",
+            ),
+        ] {
+            for clipped in [false, true] {
+                let header = if clipped {
+                    String::new()
+                } else {
+                    format!("{top}\n")
+                };
+                let pane = format!("{header}{side} preview line 20 {side}\n{side} preview line 21 {side}\n{separator}\n{side} {controls} {side}\n{bottom}\n{}", "PLUGIN\n".repeat(12));
+                for title in ["", "π ⠋ Task"] {
+                    assert_eq!(
+                        observed_omp(&pane, title, true),
+                        Status::Waiting,
+                        "{pane}: {title}"
+                    );
+                }
+            }
+        }
+        for pane in [
+            "╭─ Ask ────────╮\n│ preview │\n├──────────────┤\n│ Enter select │\n╰──────────────╯",
+            "╭──────────────╮\n│ preview │\n│ ├──────────┤ │\n│ Enter select · Esc cancel │\n╰──────────────╯",
+        ] {
+            assert_eq!(observed_omp(pane, "", true), Status::Idle, "{pane}");
+        }
+    }
+
+    #[test]
+    fn omp_session_picker_accepts_bracketed_controls() {
+        for controls in [
+            "Delete/Backspace delete · Enter select · Tab all projects · Esc cancel",
+            "⏎ select · ⇥ current folder · ⎋ cancel",
+            "\u{f0311} select · \u{f0312} all projects · \u{f12b7} cancel",
+            "Ctrl+[ select · Ctrl+C cancel",
+        ] {
+            let pane = format!("╭─ Resume Session ───╮\n│ > Saved task │\n│ just now · 1kB │\n│ [{controls}] │\n╰────────────────────╯\n{}", "PLUGIN\n".repeat(12));
+            for title in ["", "π ⠋ Task"] {
+                assert_eq!(
+                    observed_omp(&pane, title, true),
+                    Status::Waiting,
+                    "{pane}: {title}"
+                );
+            }
+        }
+        for controls in [
+            "[Delete/Backspace delete · Enter select · Esc cancel",
+            "[[Delete/Backspace delete · Enter select · Esc cancel]]",
+        ] {
+            let pane = format!(
+                "╭─ Resume Session ───╮\n│ > Saved task │\n│ {controls} │\n╰────────────────────╯"
+            );
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{pane}");
+        }
+    }
+
+    #[test]
+    fn omp_hidden_ask_stays_pending_until_independent_work_resumes() {
+        for hidden in [
+            "Ask hidden: Continue? · Alt+H/Enter show · Esc cancel",
+            "Ask (60s) hidden: ……",
+            "Ask hidden: Continue? · Finish or clear the current prompt to answer · Alt+J show · Esc cancel",
+        ] {
+            for draft in ["", "\n ⠋ 1s > model\n╰─ Draft"] {
+                let pane = format!("Output\n\n  Esc Busy\n{hidden}{draft}\nPLUGIN");
+                assert_eq!(observed_omp(&pane, "π ⠋ Task", true), Status::Waiting, "{pane}");
+                assert_eq!(observed_omp(&pane, "π: Task", true), Status::Waiting, "{pane}");
+            }
+            let resumed = format!("{hidden}\n\n  Esc New work\n ⠋ 2s > model\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&resumed, "", true), Status::Running);
+            let footer = format!(" pi > model\n╰─\n{hidden}");
+            assert_eq!(observed_omp(&footer, "", true), Status::Idle);
+            let draft = format!(" pi > model\n╰─ {hidden}\nPLUGIN");
+            assert_eq!(observed_omp(&draft, "", true), Status::Idle);
+        }
+    }
+
+    #[test]
+    fn omp_draft_data_and_passive_retry_hints_do_not_report_activity_or_errors() {
+        for draft in [
+            " pi > model\n╰─ Error: Retry budget exhausted after 10 retries\n   Esc Working...\n   F5 to retry",
+            "╭── pi > model ──╮\n│ Error: Retry budget exhausted after 10 retries │\n│ Esc Working... │\n╰─ F5 to retry ─╯",
+            "────────────────────\n❯ Error: Retry budget exhausted after 10 retries\n  Esc Working...\n────────────────────\n pi > model",
+            "────────────────────\n Error: Retry budget exhausted after 10 retries\n Esc Working...\n────────────────────\n pi > model",
+            "❯ Error: Retry budget exhausted after 10 retries\n  Esc Working...\n pi > model",
+            "▐ Error: Retry budget exhausted after 10 retries ▌\n▐ Esc Working... ▌\n pi > model",
+            "▎ Error: Retry budget exhausted after 10 retries\n▎ Esc Working...\n pi > model",
+            "❯ Draft\n  Error: Retry budget exhausted after 10 retries\n  Dismissed when you send your next message.\n  ⠋ 1s Working… [esc]",
+        ] {
+            assert_eq!(observed_omp(&format!("{draft}\nPLUGIN"), "", true), Status::Idle, "{draft}");
+        }
+        for hint in [
+            "F5 to retry",
+            "Ctrl+R to retry",
+            "q to retry",
+            "F5\n to retry",
+        ] {
+            let pane = format!("Output\n\n  {hint}\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{hint}");
+        }
+    }
+
+    #[test]
+    fn omp_attachment_cards_do_not_hide_activity_or_turn_preview_data_into_state() {
+        let card = "╭── 📄 #1 ───╮\n│  Esc Worki…│\n│⠋ 1s > not …│\n│Error: Retr…│\n│PASTE 000 x…│\n╰ +143 lines ╯";
+        for (prefix, expected) in [
+            ("Output\n\n  ⎋ Any label\n", Status::Running),
+            ("", Status::Idle),
+        ] {
+            let pane = format!("{prefix}{card}\n╰─ 📄 #1\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C");
+            assert_eq!(observed_omp(&pane, "", true), expected, "{pane}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn omp_configured_rules_keep_original_draft_input_and_authoritative_nonmatches() {
+        const PROFILE: &str = "omp-configured-observation-test";
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_owned())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("DEPLOY".to_owned()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        for (draft, expected) in [
+            ("DEPLOY", Status::Waiting),
+            ("different draft", Status::Idle),
+        ] {
+            let pane = format!("Output\n\n  Esc Busy\n ⠋ 1s > model\n╰─ {draft}\nPLUGIN");
+            let detection = DetectionPlan::for_manifest(PROFILE, "omp", "omp")
+                .expect("omp has a manifest")
+                .detect(&pane, &Observation::new("π ⠋ Task", None, true));
+            assert_eq!(detection.status, Some(expected));
+        }
+    }
+
+    #[test]
+    fn hook_only_registry_ignores_unrelated_live_spinner() {
+        for agent in ["kiro", "settl", "kimi"] {
+            let Some(definition) = crate::agents::get_agent(agent) else {
+                continue;
+            };
+            assert_eq!(
+                (definition.detect_status)("✶ Working… (4s · ↓ 88 tokens)"),
+                Status::Idle,
+                "{agent}",
+            );
+        }
+    }
+
+    #[test]
+    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
+        for (profile, tool, pane, expected) in [
+            ("unknown-tool-without-rules", "unknown_tool", "Processing ⠋", Status::Idle),
+            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m", Status::Running),
+            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;255;255;255m⠋\x1b[0m generating", Status::Running),
+        ] {
+            assert_eq!(detect_status_from_content_in(profile, pane, tool), expected);
+        }
+        let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
+        assert_eq!(detect_claude_status(pane), Status::Running);
     }
 }

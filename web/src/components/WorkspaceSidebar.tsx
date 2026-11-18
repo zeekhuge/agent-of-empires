@@ -2,8 +2,10 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
+import type { RuntimeCursor, SessionMutation } from "../lib/api";
+import type { TrashRecoveryTarget } from "../lib/trashActions";
 import { SidebarSystemHealth } from "./SystemHealthStrip";
-import type { SidebarAxis } from "../lib/sidebarAxis";
+import { axisDrawsRepoHeaders, type SidebarAxis } from "../lib/sidebarAxis";
 import {
   archivableWorkspaces,
   type NestedSidebarGroup,
@@ -18,10 +20,12 @@ import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { useServerDown } from "../lib/connectionState";
 import type { SidebarSortMode } from "../lib/sidebarSort";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
+import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
 import { usePersistedFlag } from "./usePersistedFlag";
-import { useSuppressClickAfterDrag } from "./sidebar/dnd";
+import { NAV_ITEM, ROWS, onSidebarArrowKey } from "./sidebar/keyboardNav";
+import { newDragClickGuard, useSuppressClickAfterDrag, type DragClickGuard } from "./sidebar/dnd";
 import {
   filterFlat,
   filterNested,
@@ -29,7 +33,8 @@ import {
   makeRowFilter,
   renderedOrder,
   sunkViews,
-  uniqueWorkspaces,
+  visibleOrgRepos,
+  visibleSubgroups,
 } from "./sidebar/filterGroups";
 import { FlatGroupList, NestedGroupList, OrgGroupList, type ListContext } from "./sidebar/GroupLists";
 import { SessionRow } from "./sidebar/SessionRow";
@@ -41,7 +46,14 @@ import { useProfileFilter } from "./sidebar/useProfileFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
 import { useSidebarWidth } from "./sidebar/useSidebarWidth";
 
+/** Rows of the "Snoozed & archived" section. Outside `rowsId`'s "sidebar-rows-" namespace, so no Group,
+ *  whatever its name, can share it. */
+const SUNK_ROWS = "sidebar-sunk-rows";
+
 interface Props {
+  observedById: Record<string, RuntimeCursor>;
+  runtimeEpoch: string | null;
+  onSessionMutation: (mutation: SessionMutation) => void;
   groups: SidebarGroup[];
   /** Used only when `axis === "repo+group"`. */
   nestedGroups: NestedSidebarGroup[];
@@ -49,18 +61,24 @@ interface Props {
   orgGroups: OrgNestedGroup[];
   /** Workspaces whose every session is trashed, computed by the parent from the unsliced list. */
   trashedWorkspaces?: Workspace[];
+  /** Trashed sessions the daemon holds; the rows load on demand, so this keeps the Trash control visible before then. */
+  trashedCount?: number;
+  trashLoaded?: boolean;
+  onLoadTrash?: () => void;
   onToggleSubgroup: (repoId: string, groupPath: string) => void;
   onToggleOrg: (orgId: string) => void;
   onToggleOrgRepo: (orgId: string, repoId: string) => void;
   onReorderWorkspaces: (newOrder: string[]) => void;
   onReorderGroups: (orderedGroupIds: string[]) => void;
   activeId: string | null;
+  /** The session the URL currently points at; lets an expanded sibling row tell it apart from the rest of its group. */
+  activeSessionId: string | null;
   open: boolean;
   onToggle: () => void;
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onUpdateRepoAppearance: (repoId: string, update: RepoAppearanceUpdate) => void;
-  onNew: () => void;
+  onNew: (prefill?: { group?: string }) => void;
   onCreateSession: (repoPath: string) => void;
   onPinProject?: (repoPath: string) => void;
   onUnpinProject?: (group: SidebarGroup) => void;
@@ -75,9 +93,11 @@ interface Props {
   onDeleteSession?: (sessionIds: string[]) => void;
   /** Receives every session id of the trashed workspace. */
   onRestoreSession?: (sessionIds: string[]) => void;
-  onEmptyTrash?: () => void;
+  onEmptyTrash?: (workspaces: Workspace[]) => void;
+  onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onStopSession?: (sessionId: string) => void;
   onStartSession?: (sessionId: string) => void;
+  onRestartForUpdate?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, which hides project management. */
@@ -91,7 +111,17 @@ interface Props {
 }
 
 export function WorkspaceSidebar(props: Props) {
-  const { groups, nestedGroups, orgGroups, trashedWorkspaces = [], activeId, open, readOnly, axis } = props;
+  const {
+    groups,
+    nestedGroups,
+    orgGroups,
+    trashedWorkspaces = [],
+    activeId,
+    activeSessionId,
+    open,
+    readOnly,
+    axis,
+  } = props;
   const { settings: webSettings, update: updateWebSettings } = useWebSettings();
   const rightSide = webSettings.sidebarSide === "right";
   const compact = webSettings.sidebarCompact;
@@ -116,8 +146,8 @@ export function WorkspaceSidebar(props: Props) {
     facets.activeFacets.length > 0 ||
     profileFilter.active ||
     groups.some((g) => !g.capabilities.reorder);
-  const dragSuppressRef = useRef<number>(0);
-  useSuppressClickAfterDrag(dragSuppressRef);
+  const dragClickGuard = useRef<DragClickGuard>(newDragClickGuard());
+  useSuppressClickAfterDrag(dragClickGuard);
 
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
@@ -143,18 +173,55 @@ export function WorkspaceSidebar(props: Props) {
   const isNested = axis === "repo+group";
   const isOrgAxis = axis === "org";
 
-  const allWorkspaces = useMemo(() => uniqueWorkspaces(groups), [groups]);
-  const triage = useSidebarTriage(allWorkspaces);
-  const orderedIds = useMemo(
-    () => renderedOrder(filteredGroups, hasFilter, sunkExpanded),
-    [filteredGroups, hasFilter, sunkExpanded],
-  );
+  // An expanded sibling keeps its own optimistic override, which has to reconcile against its one session,
+  // also after its siblings are gone. The status axis repeats a workspace per bucket, so the records come
+  // from every slice of every axis plus their session children.
+  const triageWorkspaces = useMemo(() => {
+    const slices = [groups, ...nestedGroups.map((n) => n.subgroups), ...orgGroups.map((o) => o.repos)]
+      .flat()
+      .flatMap((g) => g.workspaces.map((v) => v.workspace));
+    return [...slices, ...sessionWorkspaces(slices)];
+  }, [groups, nestedGroups, orgGroups]);
+  const triage = useSidebarTriage(triageWorkspaces);
+  // Rows, not workspaces: the status axis renders a workspace once per bucket, and each row's
+  // actions belong to its own session. Filtering keeps the selection, so ranges use `filtered`.
+  const [orderedIds, rows] = useMemo(() => {
+    const filteredAll = isNested
+      ? filteredNested.flatMap((ng) => ng.subgroups)
+      : isOrgAxis
+        ? filteredOrgGroups.flatMap((og) => og.repos)
+        : filteredGroups;
+    // A collapsed repo or org hides its children, so a range must skip the rows it hides.
+    const rendered = isNested
+      ? visibleSubgroups(filteredNested, hasFilter)
+      : isOrgAxis
+        ? visibleOrgRepos(filteredOrgGroups, hasFilter)
+        : filteredGroups;
+    const every = isNested
+      ? nestedGroups.flatMap((ng) => ng.subgroups)
+      : isOrgAxis
+        ? orgGroups.flatMap((og) => og.repos)
+        : groups;
+    return [renderedOrder(rendered, hasFilter, sunkExpanded, filteredAll), every.flatMap((g) => g.workspaces)] as const;
+  }, [
+    isNested,
+    isOrgAxis,
+    groups,
+    nestedGroups,
+    orgGroups,
+    filteredGroups,
+    filteredNested,
+    filteredOrgGroups,
+    hasFilter,
+    sunkExpanded,
+  ]);
   const selection = useSidebarSelection({
-    allWorkspaces,
+    rows,
     orderedIds,
     triage,
     readOnly,
     activeId,
+    activeSessionId,
     onSelect: props.onSelect,
   });
   const { onBulkArchive } = selection;
@@ -176,6 +243,7 @@ export function WorkspaceSidebar(props: Props) {
     readOnly,
     offline,
     displayedActiveId: selection.displayedActiveId,
+    displayedActiveSessionId: selection.displayedActiveSessionId,
     onNew: props.onNew,
     onCreateSession: props.onCreateSession,
     onUpdateAppearance: props.onUpdateRepoAppearance,
@@ -184,16 +252,28 @@ export function WorkspaceSidebar(props: Props) {
     onEditProjectSettings: props.onEditProjectSettings,
     onArchiveGroup,
     rowProps: (v: SidebarWorkspaceView) => ({
+      rowKey: v.key,
       workspace: v.workspace,
-      isActive: v.workspace.id === selection.displayedActiveId,
-      isSelected: selection.isSelected(v.workspace.id),
+      observedById: props.observedById,
+      runtimeEpoch: props.runtimeEpoch,
+      onSessionMutation: props.onSessionMutation,
+      isActive:
+        v.workspace.id === selection.displayedActiveId &&
+        (selection.displayedActiveSessionId == null ||
+          v.workspace.sessions.some((s) => s.id === selection.displayedActiveSessionId)),
+      isSelected: selection.isSelected(v.key),
       onActivate: selection.handleRowActivate,
+      ...(v.workspace.sessions.length > 1 && {
+        activeSessionId: props.activeSessionId,
+        optimisticFor: triage.optimisticFor,
+      }),
       onDelete: props.onDeleteSession,
       onStop: props.onStopSession,
       onStart: props.onStartSession,
+      onRestartForUpdate: props.onRestartForUpdate,
       onSwitchView: props.onSwitchView,
       readOnly,
-      optimistic: triage.optimisticFor(v.workspace.id),
+      optimistic: triage.optimisticFor(v.workspace),
       onPinToggle: triage.pinToggle,
       onArchiveToggle: triage.archiveToggle,
       onSnooze: triage.snooze,
@@ -264,7 +344,7 @@ export function WorkspaceSidebar(props: Props) {
           filterActive={profileFilter.active}
           onToggleFilter={toggleFilter}
           offline={offline}
-          onNew={props.onNew}
+          onNew={() => props.onNew()}
           onToggleCompact={() => updateWebSettings({ sidebarCompact: !compact })}
           onClose={props.onToggle}
         />
@@ -327,7 +407,7 @@ export function WorkspaceSidebar(props: Props) {
               onToggleGroup={props.onToggleGroup}
               onReorderGroups={props.onReorderGroups}
               onReorderWorkspaces={props.onReorderWorkspaces}
-              dragSuppressRef={dragSuppressRef}
+              dragClickGuard={dragClickGuard}
             />
           )}
 
@@ -335,9 +415,13 @@ export function WorkspaceSidebar(props: Props) {
             <div data-testid="sidebar-sunk-section">
               <button
                 onClick={toggleSunkExpanded}
+                onKeyDown={onSidebarArrowKey}
                 data-testid="sidebar-sunk-toggle"
                 aria-expanded={sunkExpanded}
-                className={`w-full flex items-center gap-2 py-1.5 text-[11px] font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors border-t border-surface-800/60 ${
+                // A header for the arrow keys like a Group's, so Left on one of its rows comes back here.
+                aria-controls={SUNK_ROWS}
+                {...{ [NAV_ITEM]: "" }}
+                className={`w-full flex items-center gap-2 py-1.5 text-[11px] font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
                   compact ? "px-2" : "px-3 tracking-widest"
                 }`}
               >
@@ -347,13 +431,16 @@ export function WorkspaceSidebar(props: Props) {
                 {/* The count and wide tracking do not fit the compact rail. */}
                 <span className="truncate">Snoozed &amp; archived{compact ? "" : ` (${sunk.length})`}</span>
               </button>
-              {sunkExpanded && sunk.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
+              <div id={SUNK_ROWS} {...{ [ROWS]: "" }}>
+                {sunkExpanded && sunk.map((v) => <SessionRow key={v.key} {...ctx.rowProps(v)} indented />)}
+              </div>
             </div>
           )}
 
           {(props.canManageProjects ?? true) && (
             <ProjectsSection
               projects={props.savedProjects}
+              drawsRepoHeaders={axisDrawsRepoHeaders(axis)}
               query={q}
               readOnly={readOnly}
               offline={offline}
@@ -375,7 +462,7 @@ export function WorkspaceSidebar(props: Props) {
               <p className="text-sm font-medium text-text-secondary">No sessions yet</p>
               <p className="mt-1 text-[13px] text-text-muted">Create a session to start working in a repo.</p>
               <button
-                onClick={props.onNew}
+                onClick={() => props.onNew()}
                 disabled={offline}
                 className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-brand-500 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
               >
@@ -389,14 +476,19 @@ export function WorkspaceSidebar(props: Props) {
         <SidebarSystemHealth />
 
         <div className="border-t border-surface-700/20 p-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-1">
-          {trashedWorkspaces.length > 0 && (
+          {(trashedWorkspaces.length > 0 || (props.trashedCount ?? 0) > 0) && (
             <TrashMenu
               trashedWorkspaces={trashedWorkspaces}
+              trashedCount={props.trashedCount ?? 0}
+              loaded={props.trashLoaded ?? true}
+              onLoad={() => props.onLoadTrash?.()}
               readOnly={readOnly}
+              runtimeEpoch={props.runtimeEpoch}
+              onRetryTrash={props.onRetryTrash}
               onOpen={selection.handleRowActivate}
               onRestore={(ids) => props.onRestoreSession?.(ids)}
               onDelete={(ids) => props.onDeleteSession?.(ids)}
-              onEmptyTrash={() => props.onEmptyTrash?.()}
+              onEmptyTrash={(workspaces) => props.onEmptyTrash?.(workspaces)}
             />
           )}
           <button

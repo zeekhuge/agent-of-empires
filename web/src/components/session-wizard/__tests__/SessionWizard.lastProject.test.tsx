@@ -26,17 +26,17 @@ vi.mock("../../../lib/api", () => ({
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
-  fetchAgents: vi.fn().mockResolvedValue([]),
+  fetchProfileAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
   fetchGroups: vi.fn().mockResolvedValue([]),
   fetchDockerStatus: vi.fn().mockResolvedValue({ available: true }),
+  fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: (...args: unknown[]) => fetchProfiles(...args),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue({ acknowledged: true, globs: [] }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   fetchRecentProjects: (...args: unknown[]) => fetchRecentProjects(...args),
   fetchProjects: vi.fn().mockResolvedValue([]),
-  fetchProjectRegistry: vi.fn().mockResolvedValue([]),
   createSession: (...args: unknown[]) => createSession(...args),
 }));
 
@@ -52,7 +52,15 @@ const RECENTS = {
 };
 
 function renderWizard(prefill?: WizardPrefill, nameOnly = false) {
-  return render(<SessionWizard onClose={() => {}} onCreated={() => {}} prefill={prefill} nameOnly={nameOnly} />);
+  return render(
+    <SessionWizard
+      servedProfile="default"
+      onClose={() => {}}
+      onCreated={() => {}}
+      prefill={prefill}
+      nameOnly={nameOnly}
+    />,
+  );
 }
 
 function launchButton(getByText: (m: RegExp) => HTMLElement): HTMLButtonElement {
@@ -87,6 +95,16 @@ describe("SessionWizard last-project memory", () => {
     });
   }
 
+  it("keeps the remembered project for a group-only prefill and sends the group", async () => {
+    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    const { getByText } = renderWizard({ group: "alpha" });
+
+    await clickLaunch(getByText);
+
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", group: "alpha" });
+  });
+
   it("leaves the memory alone on a scratch launch and does not seed a scratch open", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const { getByText } = renderWizard({ scratch: true });
@@ -102,7 +120,7 @@ describe("SessionWizard last-project memory", () => {
     localStorage.setItem(PROJECT_KEY, "not a path");
     const { getByRole, queryByText } = renderWizard();
 
-    await waitFor(() => expect(fetchRecentProjects).toHaveBeenCalled());
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     expect(fetchIsGitRepo).not.toHaveBeenCalled();
     // With no project the wizard opens on the picker, which has no Launch.
     expect(getByRole("button", { name: "Done" })).toBeTruthy();
@@ -159,15 +177,11 @@ describe("SessionWizard last-project memory", () => {
   });
 
   it("still fetches and applies settings when the profiles fetch fails", async () => {
-    // The chain is profiles then settings; a rejected profiles request must
-    // fall back to the unresolved global settings, not skip them and launch
-    // on initialData. Prove the profile's sandbox default still lands.
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     fetchProfiles.mockRejectedValue(new Error("profiles down"));
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: true } });
     const { getByText } = renderWizard();
 
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith(undefined));
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));

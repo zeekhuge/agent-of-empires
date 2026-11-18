@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::Held;
+use crate::session::capture::CodexRolloutScanLimit;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationProvenance {
@@ -192,6 +195,47 @@ pub(crate) fn attest_observed_default_store(
     true
 }
 
+/// A Claude `--store` must be the config root holding the transcript. When it
+/// does not, a `projects` directory (or `projects/<encoded cwd>`) is the likely
+/// mistake, so the error names the root to use instead.
+fn ensure_claude_store_root(
+    store: &std::path::Path,
+    cwd: &std::path::Path,
+    sid: &str,
+) -> Result<()> {
+    let store = crate::session::capture::canonicalize_or_raw(store);
+    let store = store.as_path();
+    if !crate::session::capture::claude_host_transcript_confirmed_absent(
+        &cwd.to_string_lossy(),
+        sid,
+        &[],
+        Some(store),
+    ) {
+        return Ok(());
+    }
+    let named_projects = |p: Option<&std::path::Path>| {
+        p.and_then(std::path::Path::file_name)
+            .is_some_and(|n| n == "projects")
+    };
+    let root = if named_projects(Some(store)) {
+        store.parent()
+    } else if named_projects(store.parent()) {
+        store.parent().and_then(std::path::Path::parent)
+    } else {
+        None
+    };
+    match root {
+        Some(root) => anyhow::bail!(
+            "--store must be the Claude config root (the directory containing projects/), not a projects subdirectory; use {}",
+            root.display()
+        ),
+        None => anyhow::bail!(
+            "no transcript for this conversation under {}/projects; --store must be the Claude config root (the directory containing projects/)",
+            store.display()
+        ),
+    }
+}
+
 /// Whether a reserved (`Preallocated`) Claude id has its transcript in the
 /// binding's own store, which proves it names a resumable conversation.
 ///
@@ -353,7 +397,7 @@ pub(crate) enum CaptureContext {
     PrimeStatus(crate::process::prime::PrimeRuntime),
 }
 
-use super::{Instance, ResumeIntent};
+use super::{Instance, ManagedResumeCause, ResumeIntent};
 use crate::agents::{AgentDef, AGENTS};
 use crate::session::fork::ForkParentRef;
 use anyhow::{bail, Context, Result};
@@ -361,6 +405,20 @@ use anyhow::{bail, Context, Result};
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_NEXT_NATIVE_RESOLUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// What tests see instead of the host's Codex preferences.
+    pub(super) static CODEX_MANAGED_PREFERENCES_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `cfg!` rather than `#[cfg]`, so each build still references both sources.
+fn codex_managed_preferences_present() -> bool {
+    if cfg!(test) {
+        CODEX_MANAGED_PREFERENCES_PRESENT.with(std::cell::Cell::get)
+    } else {
+        crate::process::codex_managed_preferences_present()
+    }
 }
 
 const VIBE_NAMESPACE_ENVIRONMENT: &[&str] = &[
@@ -373,8 +431,42 @@ const VIBE_NAMESPACE_ENVIRONMENT: &[&str] = &[
     "VIBE_SESSION_LOGGING__SESSION_PREFIX",
 ];
 
+pub(super) enum NativeAgent {
+    Builtin(&'static AgentDef<'static>),
+    Declared(crate::plugin::agent_integration::DeclaredAgent),
+}
+
+impl NativeAgent {
+    pub(super) fn builtin(&self) -> Option<&'static AgentDef<'static>> {
+        match self {
+            Self::Builtin(agent) => Some(*agent),
+            Self::Declared(_) => None,
+        }
+    }
+
+    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+        match self {
+            Self::Builtin(agent) => agent
+                .session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend),
+            Self::Declared(agent) => agent
+                .contribution()
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.capture.as_ref())
+                .and_then(|capture| match capture.backend {
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                        Some(crate::agents::SessionCaptureBackend::Omp)
+                    }
+                    _ => None,
+                }),
+        }
+    }
+}
+
 pub(super) struct NativeExecution {
-    pub(super) agent: &'static AgentDef,
+    pub(super) agent: NativeAgent,
     pub(super) binding: ExecutionBinding,
     pub(super) routing: Vec<(String, Option<String>)>,
     pub(super) case_insensitive_routing: &'static [&'static str],
@@ -394,27 +486,39 @@ pub(super) struct NativeExecution {
     pub(super) store_override: Option<(PathBuf, PathBuf, &'static str)>,
 }
 
+/// The native program in its resolved environment, with `routing` applied.
+fn native_host_command(
+    program: &std::path::Path,
+    cwd: &std::path::Path,
+    raw_environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    environment: &std::collections::HashMap<String, String>,
+    routing: &[(String, Option<String>)],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(raw_environment.iter().map(|(key, value)| (key, value)))
+        .envs(environment);
+    for (key, value) in routing {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
 impl NativeExecution {
     pub(super) fn host_command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.program);
-        command
-            .current_dir(&self.inputs.cwd)
-            .env_clear()
-            .envs(
-                self.inputs
-                    .raw_environment
-                    .iter()
-                    .map(|(key, value)| (key, value)),
-            )
-            .envs(&self.inputs.environment);
-        for (key, value) in &self.routing {
-            if let Some(value) = value {
-                command.env(key, value);
-            } else {
-                command.env_remove(key);
-            }
-        }
-        command
+        native_host_command(
+            &self.program,
+            &self.inputs.cwd,
+            &self.inputs.raw_environment,
+            &self.inputs.environment,
+            &self.routing,
+        )
     }
 
     pub(super) fn validate_opencode_session_target(&self, sid: &str) -> Result<()> {
@@ -523,13 +627,13 @@ impl NativeExecution {
 }
 pub(super) struct AgentLaunchContext<'a> {
     generation: std::cell::OnceCell<crate::agents::AgentGeneration>,
-    agent: Option<&'a crate::agents::AgentDef>,
+    agent: Option<&'a crate::agents::AgentDef<'a>>,
     pub(super) host_command: Option<&'a std::process::Command>,
 }
 
 impl<'a> AgentLaunchContext<'a> {
     pub(super) fn host(
-        agent: Option<&'a crate::agents::AgentDef>,
+        agent: Option<&'a crate::agents::AgentDef<'a>>,
         host_command: Option<&'a std::process::Command>,
     ) -> Self {
         Self {
@@ -641,10 +745,17 @@ impl NativeLaunchInputs {
     fn read_native_file(&self, path: &std::path::Path) -> Result<Option<Vec<u8>>> {
         let native = self.canonical_path(path)?;
         let location = self.physical_location(&native);
-        anyhow::ensure!(
-            location.filesystem == "host",
-            "native configuration requires a local filesystem projection"
-        );
+        if location.filesystem != "host" {
+            let container = self
+                .container
+                .as_ref()
+                .context("native configuration requires a local filesystem projection")?;
+            anyhow::ensure!(
+                !container.runtime.path_exists(&container.id, &native)?,
+                "native configuration exists inside the container and requires a local filesystem projection"
+            );
+            return Ok(None);
+        }
         match std::fs::symlink_metadata(&location.path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1356,7 +1467,7 @@ pub(super) fn hook_session_observation(
 impl Instance {
     pub(super) fn sandbox_launch_environment(
         &self,
-        agent: Option<&AgentDef>,
+        agent: Option<&AgentDef<'_>>,
         identity_extension: Option<&(String, String)>,
         profile: &str,
         source: Option<&str>,
@@ -1370,7 +1481,7 @@ impl Instance {
         let managed_codex_home =
             crate::session::config::container_config::managed_codex_home_from_config(
                 &self.tool,
-                Some(self.get_tool_command()),
+                Some(&self.get_tool_command()),
                 &config.session,
                 &self.id,
             )?;
@@ -1424,7 +1535,7 @@ impl Instance {
 
     fn native_launch_inputs(
         &self,
-        agent: &AgentDef,
+        agent: &AgentDef<'_>,
         config: &crate::session::config::Config,
     ) -> Result<NativeLaunchInputs> {
         let launch_id = uuid::Uuid::new_v4().to_string();
@@ -1541,6 +1652,89 @@ impl OpenCodeSessionSchema {
 #[error("OpenCode native session schema cannot be attested; explicit managed resume and fork are refused")]
 pub(super) struct UnattestedOpenCodeSchema;
 
+/// Environment that routes Codex away from its local store.
+pub(super) const CODEX_ROUTING_ENV_KEYS: [&str; 4] = [
+    "CODEX_EXEC_SERVER_URL",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+];
+
+/// A Codex context AoE cannot attest. Credentials, and a macOS preference
+/// domain with no Codex configuration values, do not change where an exact id
+/// resolves, so with a `store` or `sandbox_store` a Default resume may still
+/// prove its rollout there. Routing AoE cannot read, including set preference
+/// values, leaves both empty.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub(super) struct UnattestedCodexPolicy {
+    reason: String,
+    /// What an unpinned host launch runs, when a local rollout can prove its store.
+    store: Option<UnpinnedCodexLaunch>,
+    /// The host directory behind the resolved Codex home of a container that
+    /// runs Codex directly. A wrapper's launch need not resume what was verified.
+    sandbox_store: Option<PathBuf>,
+}
+
+impl From<CodexRolloutScanLimit> for UnattestedCodexPolicy {
+    fn from(limit: CodexRolloutScanLimit) -> Self {
+        Self {
+            reason: limit.to_string(),
+            store: None,
+            sandbox_store: None,
+        }
+    }
+}
+
+/// Codex store routing: clear the remote routing keys, then pin the home and
+/// SQLite home.
+fn codex_store_routing(
+    home: &std::path::Path,
+    sqlite: &std::path::Path,
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut routing: Vec<_> = CODEX_ROUTING_ENV_KEYS
+        .map(|key| (key.to_owned(), None))
+        .into();
+    routing.push((
+        "CODEX_HOME".into(),
+        Some(home.to_str().context("Codex home is not UTF-8")?.into()),
+    ));
+    routing.push((
+        "CODEX_SQLITE_HOME".into(),
+        Some(
+            sqlite
+                .to_str()
+                .context("Codex SQLite home is not UTF-8")?
+                .into(),
+        ),
+    ));
+    Ok(routing)
+}
+
+/// The executable and store routing an unpinned Codex resume keeps, as the
+/// pinned path would have frozen them.
+#[derive(Clone, Debug)]
+pub(super) struct UnpinnedCodexLaunch {
+    pub(super) home: PathBuf,
+    pub(super) program: PathBuf,
+    pub(super) routing: Vec<(String, Option<String>)>,
+    cwd: PathBuf,
+    raw_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    environment: std::collections::HashMap<String, String>,
+}
+
+impl UnpinnedCodexLaunch {
+    pub(super) fn host_command(&self) -> std::process::Command {
+        native_host_command(
+            &self.program,
+            &self.cwd,
+            &self.raw_environment,
+            &self.environment,
+            &self.routing,
+        )
+    }
+}
+
 fn opencode_session_row(
     connection: &rusqlite::Connection,
     sid: &str,
@@ -1583,22 +1777,23 @@ impl Instance {
                 } else {
                     self.extra_args.clone()
                 };
-                if Self::contains_active_shell_syntax(command)
+                if Self::contains_active_shell_syntax(&command)
                     || Self::contains_active_shell_syntax(&extra)
                 {
                     return None;
                 }
-                let parsed = super::launch_command::parse_launch_command(command)?;
+                let parsed = super::launch_command::parse_launch_command(&command)?;
                 let program = parsed.words.first()?;
                 let config = crate::session::config::profile_config::resolve_config_or_warn(
                     &self.effective_profile(),
                 );
                 let entries = self.resolved_host_environment_from(config.environment);
-                let (environment, raw_environment) = host_launch_environment_from(
+                let (mut environment, raw_environment) = host_launch_environment_from(
                     std::env::vars_os(),
                     &entries,
                     (agent.name == "opencode").then_some(config.session.inherit_host_environment),
                 );
+                environment.extend(parsed.assignments);
                 let path = environment
                     .get("PATH")
                     .map(std::ffi::OsStr::new)
@@ -1668,69 +1863,116 @@ impl Instance {
         }
     }
 
-    pub(super) fn execution_agent(&self) -> Result<&'static AgentDef> {
+    pub(super) fn execution_agent(&self) -> Result<&'static AgentDef<'static>> {
         let config =
             crate::session::config::profile_config::resolve_config(&self.effective_profile())?;
-        Self::execution_agent_for(&self.tool, self.get_tool_command(), &config.session)
+        Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)
     }
 
     pub(crate) fn execution_agent_for(
         tool: &str,
         command: &str,
         config: &crate::session::config::SessionConfig,
-    ) -> Result<&'static AgentDef> {
-        anyhow::ensure!(!Self::contains_active_shell_syntax(command),
-            "managed conversation requires a direct native command or an explicitly declared wrapper");
-        let words = shell_words::split(command)?;
-        let program = words.first().context("empty agent command")?;
-        let direct = AGENTS.iter().find(|agent| agent.binary == program);
+    ) -> Result<&'static AgentDef<'static>> {
+        if Self::contains_active_shell_syntax(command) {
+            return Err(anyhow::anyhow!(
+                "managed conversation requires a direct native command or an explicitly declared wrapper"
+            ).context(ManagedResumeCause::UnsupportedManagedArguments));
+        }
+        let parsed = super::launch_command::parse_launch_command(command)
+            .context(ManagedResumeCause::UnsupportedManagedArguments)?;
+        let program = parsed.words.first().context("empty agent command")?;
+        // A declaration for this tool hides the bundled fallback from listings,
+        // but a session stored with the fallback's own command still runs it, so
+        // every bundled identity stays resolvable here.
+        let retained = || {
+            AGENTS
+                .iter()
+                .chain(crate::plugin::bundled_agents::definitions())
+        };
+        let direct = retained().find(|agent| agent.binary == program);
         let declared = config
             .agent_execution_as
             .get(tool)
             .map(|name| {
-                crate::agents::get_agent(name)
+                retained()
+                    .find(|agent| agent.name == name)
                     .context("agent_execution_as names an unknown builtin")
             })
             .transpose()?;
-        let logical = crate::agents::get_agent(tool);
-        let actual = direct.or(declared).context(
-            "wrapper execution identity is unknown: set session.agent_execution_as and session.agent_config_dir; agent_detect_as is only status detection")?;
+        // A tool's own declaration is its wrapper contract: the declaration
+        // proved the command's direct invocation, so that command runs the
+        // tool's retained native identity and needs no separate namespace.
+        let own_declaration = (direct.is_none() && declared.is_none())
+            .then(|| {
+                crate::plugin::agent_integration::declared_agent(
+                    crate::plugin::registry(),
+                    tool,
+                    config
+                        .custom_agents
+                        .iter()
+                        .filter(|(_, command)| !command.trim().is_empty())
+                        .map(|(name, _)| name.as_str()),
+                )
+            })
+            .flatten()
+            .filter(|declared| declared.contribution().command.as_deref() == Some(command))
+            .and_then(|_| crate::agents::native_definition(tool));
+        // The tool's own identity outlives the declaration that hides it from
+        // listings, so a takeover cannot reattribute a stored command.
+        let logical = retained().find(|agent| agent.name == tool);
+        let actual = direct
+            .or(declared)
+            .or(own_declaration)
+            .context(
+            "wrapper execution identity is unknown: set session.agent_execution_as and session.agent_config_dir; agent_detect_as is only status detection")
+            .context(ManagedResumeCause::WrapperContractRequired)?;
         anyhow::ensure!(
             logical.is_none_or(|logical| logical.name == actual.name)
                 && declared.is_none_or(|declared| declared.name == actual.name),
             "agent command contradicts the selected native execution identity"
         );
-        if direct.is_none() {
+        if direct.is_none() && own_declaration.is_none() {
             let basename = std::path::Path::new(program)
                 .file_name()
                 .and_then(|name| name.to_str());
             anyhow::ensure!(
                 !AGENTS
                     .iter()
+                    .chain(crate::plugin::bundled_agents::definitions())
                     .any(|agent| Some(agent.binary) == basename && agent.name != actual.name),
                 "wrapper command names a different native agent"
             );
-            anyhow::ensure!(
-                config.agent_config_dir.contains_key(tool),
-                "wrapper requires an explicit session.agent_config_dir namespace"
-            );
+            if !config.agent_config_dir.contains_key(tool) {
+                return Err(anyhow::anyhow!(
+                    "wrapper requires an explicit session.agent_config_dir namespace"
+                )
+                .context(ManagedResumeCause::WrapperContractRequired));
+            }
         }
         Ok(actual)
     }
 
-    pub(super) fn managed_user_argv(&self, agent: &AgentDef) -> Result<Option<String>> {
+    pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {
             self.extra_args.clone()
         };
-        anyhow::ensure!(
-            !Self::contains_active_shell_syntax(&extra),
-            "managed conversation cannot use active shell syntax in arguments"
+        if Self::contains_active_shell_syntax(&extra) {
+            return Err(anyhow::anyhow!(
+                "managed conversation cannot use active shell syntax in arguments"
+            )
+            .context(ManagedResumeCause::UnsupportedManagedArguments));
+        }
+        let mut words = super::launch_command::parse_launch_command(&self.get_tool_command())
+            .context(ManagedResumeCause::UnsupportedManagedArguments)?
+            .words;
+        words.extend(
+            shell_words::split(&extra).context(ManagedResumeCause::UnsupportedManagedArguments)?,
         );
-        let mut words = shell_words::split(self.get_tool_command())?;
-        words.extend(shell_words::split(&extra)?);
         validate_managed_arguments(agent, &words[1..])
+            .context(ManagedResumeCause::UnsupportedManagedArguments)
     }
 
     pub(super) fn resolve_native_execution(
@@ -1743,24 +1985,70 @@ impl Instance {
         }
         let config = crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
-            std::path::Path::new(&self.project_path),
+            self.repo_config_path(),
         )?;
+        if crate::agents::get_agent(&self.tool).is_none()
+            && !config
+                .session
+                .agent_command_override
+                .get(&self.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        {
+            if let Some(declared) = crate::plugin::agent_integration::declared_agent(
+                crate::plugin::registry(),
+                &self.tool,
+                config
+                    .session
+                    .custom_agents
+                    .iter()
+                    .filter(|(_, command)| !command.trim().is_empty())
+                    .map(|(name, _)| name.as_str()),
+            )
+            .filter(|agent| {
+                self.command.is_empty()
+                    || agent.contribution().command.as_deref() == Some(self.command.as_str())
+            }) {
+                let identity = NativeAgent::Declared(declared.clone());
+                return declared
+                    .with_definition(|agent| {
+                        anyhow::ensure!(
+                            !Self::contains_active_shell_syntax(&self.get_tool_command())
+                                && self.launch_invokes_resolved_agent_directly(agent),
+                            "managed conversation requires the declared direct executable"
+                        );
+                        self.resolve_native_execution_for(target, &config, agent, identity)
+                    })
+                    .context("invalid agent declaration")?;
+            }
+        }
         let agent =
-            Self::execution_agent_for(&self.tool, self.get_tool_command(), &config.session)?;
+            Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
+        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent))
+    }
+
+    fn resolve_native_execution_for(
+        &self,
+        target: Option<(&str, Option<&ConversationBinding>, bool)>,
+        config: &crate::session::config::Config,
+        agent: &AgentDef<'_>,
+        identity: NativeAgent,
+    ) -> Result<NativeExecution> {
         let session_dir = self.managed_user_argv(agent)?;
         let direct_capture = self.launch_invokes_resolved_agent_directly(agent);
         let target_session_id = target.map(|(sid, _, _)| sid.to_owned());
         let mut resolved_target_session_id = None;
-        let mut inputs = self.native_launch_inputs(agent, &config)?;
+        let mut inputs = self.native_launch_inputs(agent, config)?;
+        let parsed = super::launch_command::parse_launch_command(&self.get_tool_command())
+            .context("native program is missing")?;
+        inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
                 container.runtime.kind != crate::session::ContainerRuntimeName::AppleContainer
             }),
             "managed conversation requires an immutable container execution identity"
         );
-        let words = shell_words::split(self.get_tool_command())?;
         let program =
-            inputs.resolve_program(words.first().context("native program is missing")?)?;
+            inputs.resolve_program(parsed.words.first().context("native program is missing")?)?;
         anyhow::ensure!(
             program.is_absolute() && program.to_str().is_some(),
             "native program must have an absolute UTF-8 path"
@@ -1810,7 +2098,14 @@ impl Instance {
         let mut pi_transcript_path = None;
         let mut namespace_arguments = Vec::new();
         let mut store_override = None;
-        let mut roots = match agent.name {
+        let omp_backend = agent
+            .session_support
+            .and_then(|support| support.capture)
+            .is_some_and(|capture| capture.backend == crate::agents::SessionCaptureBackend::Omp);
+        let mut roots = if omp_backend {
+            Vec::new()
+        } else {
+            match agent.name {
             "claude" => {
                 let recorded_execution = (inputs.container.is_none())
                     .then(|| {
@@ -1883,31 +2178,28 @@ impl Instance {
                 vec![root]
             }
             "codex" => {
-                // A host single-shot launch is deliberately left unmanaged:
-                // the refusal below only governs managed resume and fork, where
-                // an unattested preference surface could redirect the
-                // conversation this pin claims to continue.
-                anyhow::ensure!(inputs.container.is_some() || !crate::process::HAS_CODEX_MANAGED_PREFERENCES, "Codex managed preferences cannot be attested by the local file contract");
-                for key in ["CODEX_EXEC_SERVER_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"] {
-                    anyhow::ensure!(value(key).is_none(), "managed Codex does not support {key}");
-                    routing.push((key.into(), None));
+                let unverifiable = |reason: String| UnattestedCodexPolicy { reason, store: None, sandbox_store: None };
+                for key in CODEX_ROUTING_ENV_KEYS {
+                    anyhow::ensure!(value(key).is_none(), unverifiable(format!("managed Codex does not support {key}")));
                 }
                 let root = inputs.canonical_path(&absolute(declared.clone().or_else(|| value("CODEX_HOME").filter(|value| !value.is_empty()).map(PathBuf::from))
                     .unwrap_or_else(|| home.join(".codex"))))?;
                 let location = inputs.physical_location(&root);
-                anyhow::ensure!(location.filesystem == "host" && location.path.is_dir(), "managed Codex requires an existing local CODEX_HOME");
+                anyhow::ensure!(location.filesystem == "host" && location.path.is_dir(), unverifiable("managed Codex requires an existing local CODEX_HOME".into()));
                 for file in [PathBuf::from("/etc/codex/requirements.toml"), PathBuf::from("/etc/codex/managed_config.toml")] {
-                    anyhow::ensure!(inputs.read_native_file(&file)?.is_none(), "Codex managed requirements require an independently attested namespace");
+                    anyhow::ensure!(inputs.read_native_file(&file)?.is_none(), unverifiable("Codex managed requirements require an independently attested namespace".into()));
                     configuration.push(file);
                 }
                 let mut sqlite = value("CODEX_SQLITE_HOME").filter(|value| !value.trim().is_empty()).map(|value| absolute(PathBuf::from(value.trim()))).unwrap_or_else(|| root.clone());
+                // Reported after the routing checks, which it must not pre-empt.
+                let mut external_auth = false;
                 let user_config = root.join("config.toml");
                 for file in [PathBuf::from("/etc/codex/config.toml"), user_config.clone()] {
                     if let Some(bytes) = inputs.read_native_file(&file)? {
                         let settings: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
-                        anyhow::ensure!(!settings.contains_key("profile"), "managed Codex does not support a selected configuration profile");
-                        anyhow::ensure!(settings.get("cli_auth_credentials_store").is_none_or(|mode| mode.as_str() == Some("file")), "Codex keyring and external authentication do not attest a local namespace");
-                        anyhow::ensure!(settings.get("experimental_thread_store").is_none_or(|store| store.get("type").and_then(toml::Value::as_str) == Some("local")), "managed Codex requires its durable local thread store");
+                        anyhow::ensure!(!settings.contains_key("profile"), unverifiable("managed Codex does not support a selected configuration profile".into()));
+                        external_auth |= !settings.get("cli_auth_credentials_store").is_none_or(|mode| mode.as_str() == Some("file"));
+                        anyhow::ensure!(settings.get("experimental_thread_store").is_none_or(|store| store.get("type").and_then(toml::Value::as_str) == Some("local")), unverifiable("managed Codex requires its durable local thread store".into()));
                         if let Some(path) = settings.get("sqlite_home") {
                             let path = PathBuf::from(path.as_str().context("Codex sqlite_home must be a path")?);
                             sqlite = if path.is_absolute() { path } else { file.parent().unwrap().join(path) };
@@ -1920,22 +2212,49 @@ impl Instance {
                     if file == user_config { continue; }
                     if let Some(bytes) = inputs.read_native_file(&file)? {
                         let settings: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
-                        anyhow::ensure!(["sqlite_home", "experimental_thread_store", "cli_auth_credentials_store", "profile"].iter().all(|key| !settings.contains_key(*key)), "Codex project routing requires its native trust and profile resolution");
+                        anyhow::ensure!(["sqlite_home", "experimental_thread_store", "cli_auth_credentials_store", "profile"].iter().all(|key| !settings.contains_key(*key)), unverifiable("Codex project routing requires its native trust and profile resolution".into()));
                     }
                     configuration.push(file);
                 }
+                let unattested_policy = |reason: &str| UnattestedCodexPolicy {
+                    reason: reason.to_owned(),
+                    sandbox_store: (inputs.container.is_some() && direct_capture).then(|| location.path.clone()),
+                    store: (inputs.container.is_none() && declared.is_none())
+                        .then(|| {
+                            let sqlite = inputs.canonical_path(&sqlite).ok()?;
+                            Some(UnpinnedCodexLaunch {
+                                home: root.clone(),
+                                program: program.clone(),
+                                routing: codex_store_routing(&root, &sqlite).ok()?,
+                                cwd: inputs.cwd.clone(),
+                                raw_environment: inputs.raw_environment.clone(),
+                                environment: inputs.environment.clone(),
+                            })
+                        })
+                        .flatten(),
+                };
+                let managed_preferences = inputs.container.is_none() && crate::process::HAS_CODEX_MANAGED_PREFERENCES;
+                // Codex preference values may route the store; their absence only leaves policy unread.
+                anyhow::ensure!(!(managed_preferences && codex_managed_preferences_present()), unverifiable("Codex managed preferences are set and cannot be attested by the local file contract".into()));
+                anyhow::ensure!(!external_auth, unattested_policy("Codex keyring and external authentication do not attest a local namespace"));
+                // A host single-shot launch is deliberately left unmanaged: this
+                // only governs managed resume and fork.
+                if managed_preferences {
+                    bail!(unattested_policy("Codex managed preferences cannot be attested by the local file contract"));
+                }
                 let auth_file = root.join("auth.json");
                 let Some(bytes) = inputs.read_native_file(&auth_file)? else {
-                    bail!("Codex has no auth.json in its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex); sign in with an OpenAI API key and re-run");
+                    bail!(unattested_policy("Codex has no auth.json in its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex); sign in with an OpenAI API key and re-run"));
                 };
                 let auth: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
-                anyhow::ensure!(["tokens", "agent_identity", "personal_access_token"].iter().all(|key| auth.get(*key).is_none_or(serde_json::Value::is_null))
+                if !(["tokens", "agent_identity", "personal_access_token"].iter().all(|key| auth.get(*key).is_none_or(serde_json::Value::is_null))
                     && auth.get("auth_mode").is_none_or(|mode| mode.is_null() || mode.as_str() == Some("apikey"))
-                    && auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str).is_some_and(|key| !key.trim().is_empty()), "Codex is not authenticated with a local OpenAI API key; set OPENAI_API_KEY in the auth.json of its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex) and re-run");
+                    && auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str).is_some_and(|key| !key.trim().is_empty())) {
+                    bail!(unattested_policy("Codex is not authenticated with a local OpenAI API key (a ChatGPT login cannot be attested, because it may select cloud-managed requirements); replace the credentials with an OpenAI API key (OPENAI_API_KEY, no ChatGPT tokens) in the auth.json of its resolved configuration directory (session.agent_config_dir on a host launch, else CODEX_HOME, else ~/.codex) and re-run"));
+                }
                 configuration.push(auth_file);
                 let sqlite = inputs.canonical_path(&sqlite)?;
-                routing.push(("CODEX_HOME".into(), Some(root.to_str().context("Codex home is not UTF-8")?.into())));
-                routing.push(("CODEX_SQLITE_HOME".into(), Some(sqlite.to_str().context("Codex SQLite home is not UTF-8")?.into())));
+                routing.extend(codex_store_routing(&root, &sqlite)?);
                 namespace_arguments.extend(["-c".into(), format!("sqlite_home={}", toml::Value::String(sqlite.to_str().unwrap().into())), "-c".into(), "experimental_thread_store={type=\"local\"}".into(), "-c".into(), "cli_auth_credentials_store=\"file\"".into()]);
                 vec![root, sqlite]
             }
@@ -1997,30 +2316,37 @@ impl Instance {
                 })?;
                 let mut store = root.clone();
                 if let Some((sid, binding, explicit)) = target {
-                    if let Some(binding) = binding.filter(|binding| binding.session_id == sid) {
-                        if let Some(file) = &binding.transcript_path {
-                            anyhow::ensure!(binding.execution.as_ref().is_some_and(|source| source.filesystem == "host"), "Pi transcript filesystem is unsupported");
-                            let native = inputs.native_transcript_path(file, &root)?;
-                            let parent = native.parent().context("Pi transcript has no parent directory")?;
-                            anyhow::ensure!(native.starts_with(&root) && (!custom || parent == root), "Pi transcript does not belong to the configured session directory");
-                            let directory = crate::session::AnchoredDir::open(file.parent().context("Pi transcript has no parent")?)?;
-                            match directory.regular_lookup(std::path::Path::new(file.file_name().context("Pi transcript has no filename")?))? {
-                                Some(true) => {
-                                    let (header_sid, _) = crate::session::capture::extract_pi_header_fields(file).context("Pi transcript has no readable session header")?;
-                                    anyhow::ensure!(header_sid.as_deref() == Some(sid), "Pi transcript names a different conversation");
-                                    pi_transcript_path = Some(native.to_str().context("Pi transcript path is not UTF-8")?.to_owned());
-                                }
-                                None => anyhow::ensure!(!explicit && file.file_name().and_then(|name| name.to_str()).and_then(|name| name.rsplit_once('_')).and_then(|(_, tail)| tail.strip_suffix(".jsonl")) == Some(sid), "explicit Pi resume requires a materialized transcript"),
-                                Some(false) => anyhow::bail!("Pi transcript is not a regular file"),
+                    let binding = binding.filter(|binding| binding.session_id == sid);
+                    let bound = binding.and_then(|binding| binding.transcript_path.clone());
+                    let file = bound.clone().or_else(|| {
+                        (!explicit && inputs.container.is_none())
+                            .then(|| crate::session::capture::find_pi_transcript(&root, sid, !custom))
+                            .flatten()
+                    });
+                    if let Some(file) = &file {
+                        anyhow::ensure!(bound.is_none() || binding.is_some_and(|binding| binding.execution.as_ref().is_some_and(|source| source.filesystem == "host")), "Pi transcript filesystem is unsupported");
+                        let native = inputs.native_transcript_path(file, &root)?;
+                        let parent = native.parent().context("Pi transcript has no parent directory")?;
+                        anyhow::ensure!(native.starts_with(&root) && (!custom || parent == root), "Pi transcript does not belong to the configured session directory");
+                        let directory = crate::session::AnchoredDir::open(file.parent().context("Pi transcript has no parent")?)?;
+                        match directory.regular_lookup(std::path::Path::new(file.file_name().context("Pi transcript has no filename")?))? {
+                            Some(true) => {
+                                let (header_sid, _) = crate::session::capture::extract_pi_header_fields(file).context("Pi transcript has no readable session header")?;
+                                anyhow::ensure!(header_sid.as_deref() == Some(sid), "Pi transcript names a different conversation");
+                                pi_transcript_path = Some(native.to_str().context("Pi transcript path is not UTF-8")?.to_owned());
                             }
-                            store = parent.to_path_buf();
-                            if session_dir.is_none() {
-                                namespace_arguments.extend(["--session-dir".into(), store.to_str().context("Pi store path is not UTF-8")?.into()]);
-                            }
-                        } else {
-                            anyhow::ensure!(!explicit && binding.provenance == ConversationProvenance::Preallocated,
-                                "Pi resume requires its exact transcript path; rebind with aoe session set-session-id and --store pointing to the transcript");
+                            None => anyhow::ensure!(!explicit && file.file_name().and_then(|name| name.to_str()).and_then(|name| name.rsplit_once('_')).and_then(|(_, tail)| tail.strip_suffix(".jsonl")) == Some(sid), "explicit Pi resume requires a materialized transcript"),
+                            Some(false) => anyhow::bail!("Pi transcript is not a regular file"),
                         }
+                        store = parent.to_path_buf();
+                        if session_dir.is_none() {
+                            namespace_arguments.extend(["--session-dir".into(), store.to_str().context("Pi store path is not UTF-8")?.into()]);
+                        }
+                    } else if let Some(binding) = binding {
+                        (!explicit && binding.provenance == ConversationProvenance::Preallocated)
+                            .then_some(())
+                            .context("Pi resume requires its exact transcript path; rebind with aoe session set-session-id and --store pointing to the transcript")
+                            .context(ManagedResumeCause::PiTranscriptBindingRequired)?;
                     }
                 }
                 pi_root = Some(if namespace_arguments.is_empty() { root } else { store.clone() });
@@ -2121,8 +2447,9 @@ impl Instance {
                 vec![base.join(".gemini")]
             }
             _ => bail!("the effective {} conversation namespace is not attested; managed resume and fork are refused", agent.name),
+        }
         };
-        if agent.name != "omp" {
+        if !omp_backend {
             for (key, path) in [
                 ("HOME", home),
                 ("XDG_CONFIG_HOME", config_home),
@@ -2141,7 +2468,7 @@ impl Instance {
             routing.push(("XDG_STATE_HOME".into(), value("XDG_STATE_HOME")));
         }
         let path = value("PATH");
-        let omp = if agent.name == "omp" {
+        let omp = if omp_backend {
             let args = if self.command.is_empty() {
                 crate::session::config::quote_model_value_in_args(&self.extra_args)
             } else {
@@ -2184,10 +2511,16 @@ impl Instance {
             }
             context.layout.sessions = inputs.canonical_path(&context.layout.sessions)?;
             if let Some((sid, binding, _)) = target {
-                let binding = binding.context("OMP resume requires a bound transcript")?;
-                let file = binding.transcript_path.as_ref().context(
-                    "OMP resume requires its exact transcript; rebind using --store with that file",
-                )?;
+                let binding = binding
+                    .context("OMP resume requires a bound transcript")
+                    .context(ManagedResumeCause::OmpTranscriptBindingRequired)?;
+                let file = binding
+                    .transcript_path
+                    .as_ref()
+                    .context(
+                        "OMP resume requires its exact transcript; rebind using --store with that file",
+                    )
+                    .context(ManagedResumeCause::OmpTranscriptBindingRequired)?;
                 anyhow::ensure!(
                     binding
                         .execution
@@ -2353,7 +2686,7 @@ impl Instance {
             && config.session.opencode_preassign_session_id
             && direct_capture;
         let mut execution = NativeExecution {
-            agent,
+            agent: identity,
             binding: ExecutionBinding {
                 agent: agent.name.into(),
                 stores,
@@ -2365,7 +2698,20 @@ impl Instance {
             },
             routing,
             case_insensitive_routing,
-            omp: omp.filter(|_| direct_capture),
+            omp: omp.filter(|_| {
+                direct_capture
+                    && agent
+                        .session_support
+                        .and_then(|support| support.capture)
+                        .is_some_and(|capture| {
+                            let context = if self.is_sandboxed() {
+                                capture.sandbox
+                            } else {
+                                capture.host
+                            };
+                            context == crate::agents::SessionCaptureContext::PaneScoped
+                        })
+            }),
             inputs,
             program,
             capture,
@@ -2397,6 +2743,76 @@ impl Instance {
                 self.agent_session_binding.as_ref(),
                 false,
             ),
+        })
+    }
+
+    /// The store a Default Codex resume reads without a pinned execution, when
+    /// it stays on this project's conversation: an exact UUID whose rollout records this cwd.
+    pub(super) fn unpinned_codex_resume_store<'a>(
+        error: &'a anyhow::Error,
+        sid: &str,
+        binding: Option<&ConversationBinding>,
+    ) -> Result<Option<&'a UnpinnedCodexLaunch>, CodexRolloutScanLimit> {
+        let Some(UnattestedCodexPolicy {
+            store: Some(store), ..
+        }) = error.downcast_ref()
+        else {
+            return Ok(None);
+        };
+        if !Self::binding_allows_codex_store(binding, sid, &store.home) {
+            return Ok(None);
+        }
+        let verified =
+            crate::session::capture::codex_rollout_records_cwd(&store.home, sid, &store.cwd)?;
+        Ok(verified.then_some(store))
+    }
+
+    /// Whether a Default resume in this sandbox may run unpinned: its resolved
+    /// Codex home is this instance's private store, and every rollout of the
+    /// exact UUID there records the container workdir. Legacy shared stores
+    /// have no capture store, so they refuse.
+    pub(super) fn sandboxed_codex_resume_admitted(
+        &self,
+        error: &anyhow::Error,
+        sid: &str,
+        binding: Option<&ConversationBinding>,
+    ) -> Result<bool, CodexRolloutScanLimit> {
+        let Some(UnattestedCodexPolicy {
+            sandbox_store: Some(resolved),
+            ..
+        }) = error.downcast_ref()
+        else {
+            return Ok(false);
+        };
+        let Some(store) = self
+            .sandbox_capture_store_dir()
+            .filter(|store| store.canonicalize().is_ok_and(|store| store == *resolved))
+        else {
+            return Ok(false);
+        };
+        if !Self::binding_allows_codex_store(binding, sid, resolved) {
+            return Ok(false);
+        }
+        crate::session::capture::codex_rollout_records_container_cwd(
+            &store,
+            sid,
+            &self.container_workdir(),
+        )
+    }
+
+    /// Whether a recorded binding, if any, names this conversation in `store`.
+    fn binding_allows_codex_store(
+        binding: Option<&ConversationBinding>,
+        sid: &str,
+        store: &std::path::Path,
+    ) -> bool {
+        binding.is_none_or(|binding| {
+            binding.session_id == sid
+                && binding.execution.as_ref().is_none_or(|execution| {
+                    execution.agent == "codex"
+                        && execution.filesystem == "host"
+                        && execution.stores.first().map(PathBuf::as_path) == Some(store)
+                })
         })
     }
 
@@ -2487,7 +2903,7 @@ impl Instance {
     pub(crate) fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
         let native = self.resolve_native_execution(None)?;
         anyhow::ensure!(
-            native.agent.name == "claude" && native.binding.filesystem == "host",
+            native.binding.agent == "claude" && native.binding.filesystem == "host",
             "conversation carry requires a host Claude launch destination"
         );
         Ok(native.binding)
@@ -2505,10 +2921,83 @@ impl Instance {
     }
 }
 
+/// The native option contract a managed conversation follows.
+///
+/// A declaration answers to the contract its capture backend names, so a
+/// plugin's tool label never selects the policy and never selects an absent one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagedArgumentPolicy {
+    Claude,
+    Codex,
+    OpenCode,
+    Omp,
+    Prime,
+    Pi,
+    Generic,
+}
+
+fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
+    use crate::agents::SessionCaptureBackend::{
+        Claude, Codex, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi, PrimeAgent,
+    };
+    let backend = agent
+        .session_support
+        .and_then(|support| support.capture)
+        .map(|capture| capture.backend);
+    if let Some(backend) = backend {
+        return match backend {
+            Omp => ManagedArgumentPolicy::Omp,
+            Pi => ManagedArgumentPolicy::Pi,
+            PrimeAgent => ManagedArgumentPolicy::Prime,
+            Codex => ManagedArgumentPolicy::Codex,
+            OpenCode => ManagedArgumentPolicy::OpenCode,
+            Claude => ManagedArgumentPolicy::Claude,
+            Gemini | HookSidecar | Hermes | Kimi => ManagedArgumentPolicy::Generic,
+        };
+    }
+    match agent.name {
+        "omp" => ManagedArgumentPolicy::Omp,
+        "pi" => ManagedArgumentPolicy::Pi,
+        "prime-agent" => ManagedArgumentPolicy::Prime,
+        "codex" => ManagedArgumentPolicy::Codex,
+        "opencode" => ManagedArgumentPolicy::OpenCode,
+        "claude" => ManagedArgumentPolicy::Claude,
+        _ => ManagedArgumentPolicy::Generic,
+    }
+}
+
+/// The resume contract a recorded binding answers to: whether its identity
+/// declares resume, and the capture backend that identity names.
+fn resume_contract(
+    execution: &ExecutionBinding,
+    own_tool: &str,
+    declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
+) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
+    let contract = |agent: &AgentDef<'_>| {
+        (
+            agent.session_support.is_some(),
+            agent
+                .session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend),
+        )
+    };
+    if let Some(agent) = crate::agents::native_definition(&execution.agent) {
+        return contract(agent);
+    }
+    if execution.agent != own_tool {
+        return (false, None);
+    }
+    declared
+        .and_then(|declared| declared.with_definition(contract))
+        .unwrap_or((false, None))
+}
+
 pub(super) fn validate_managed_arguments(
-    agent: &AgentDef,
+    agent: &AgentDef<'_>,
     words: &[String],
 ) -> Result<Option<String>> {
+    let policy = managed_argument_policy(agent);
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
@@ -2516,8 +3005,8 @@ pub(super) fn validate_managed_arguments(
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
-        let (values, switches): (&[&str], &[&str]) = match agent.name {
-            "claude" => (
+        let (values, switches): (&[&str], &[&str]) = match policy {
+            ManagedArgumentPolicy::Claude => (
                 &[
                     "--model",
                     "--fallback-model",
@@ -2530,9 +3019,10 @@ pub(super) fn validate_managed_arguments(
                     "--dangerously-skip-permissions",
                     "--allow-dangerously-skip-permissions",
                     "--verbose",
+                    "--strict-mcp-config",
                 ],
             ),
-            "codex" => (
+            ManagedArgumentPolicy::Codex => (
                 &[
                     "--model",
                     "-m",
@@ -2549,10 +3039,11 @@ pub(super) fn validate_managed_arguments(
                     "--yolo",
                     "--search",
                     "--no-alt-screen",
+                    "--no-daemon",
                     "--verbose",
                 ],
             ),
-            "opencode" => (
+            ManagedArgumentPolicy::OpenCode => (
                 &["--model", "-m", "--agent", "--prompt"],
                 &[
                     "--auto",
@@ -2561,7 +3052,7 @@ pub(super) fn validate_managed_arguments(
                     "--verbose",
                 ],
             ),
-            "omp" => (
+            ManagedArgumentPolicy::Omp => (
                 &[
                     "--model",
                     "--thinking",
@@ -2575,7 +3066,7 @@ pub(super) fn validate_managed_arguments(
                 ],
                 &["--yolo", "--dangerously-skip-permissions", "--verbose"],
             ),
-            "prime-agent" => (
+            ManagedArgumentPolicy::Prime => (
                 super::prime_capture::PRIME_VALUE_OPTIONS,
                 &[
                     "--offline",
@@ -2592,7 +3083,25 @@ pub(super) fn validate_managed_arguments(
                     "-nc",
                 ],
             ),
-            _ => (
+            ManagedArgumentPolicy::Pi => (
+                &[
+                    "--model",
+                    "--thinking",
+                    "-m",
+                    "--system-prompt",
+                    "--append-system-prompt",
+                    "--agent",
+                    "--session-dir",
+                ],
+                &[
+                    "--yolo",
+                    "--dangerously-skip-permissions",
+                    "--allow-all-tools",
+                    "--trust-all-tools",
+                    "--verbose",
+                ],
+            ),
+            ManagedArgumentPolicy::Generic => (
                 &[
                     "--model",
                     "-m",
@@ -2610,10 +3119,26 @@ pub(super) fn validate_managed_arguments(
                 ],
             ),
         };
-        if values.contains(&key) {
+        if policy == ManagedArgumentPolicy::Claude && key == "--mcp-config" {
             anyhow::ensure!(
-                agent.name != "prime-agent" || inline.is_none(),
+                inline.is_none_or(|value| !value.is_empty() && !value.starts_with('-')),
+                "Claude MCP configuration is missing its value"
+            );
+            let mut has_value = inline.is_some();
+            while let Some(value) = words.get(index + 1).filter(|value| !value.starts_with('-')) {
+                anyhow::ensure!(!value.is_empty(), "Claude MCP configuration is empty");
+                index += 1;
+                has_value = true;
+            }
+            anyhow::ensure!(has_value, "Claude MCP configuration is missing its value");
+        } else if values.contains(&key) {
+            anyhow::ensure!(
+                policy != ManagedArgumentPolicy::Prime || inline.is_none(),
                 "Prime options require a separate value"
+            );
+            anyhow::ensure!(
+                policy != ManagedArgumentPolicy::Pi || key != "--thinking" || inline.is_none(),
+                "pi requires --thinking and its value as separate arguments"
             );
             let value = if let Some(value) = inline {
                 value
@@ -2623,7 +3148,7 @@ pub(super) fn validate_managed_arguments(
                     .get(index)
                     .context("managed command option is missing its value")?
             };
-            if agent.name == "prime-agent" {
+            if policy == ManagedArgumentPolicy::Prime {
                 let option_text = matches!(key, "--system-prompt" | "--append-system-prompt");
                 let dash_text = matches!(key, "--goal" | "--autonomous-gate");
                 anyhow::ensure!(
@@ -2643,12 +3168,17 @@ pub(super) fn validate_managed_arguments(
             }
             if key == "--session-dir" {
                 anyhow::ensure!(
-                    matches!(agent.name, "pi" | "omp" | "prime-agent"),
+                    matches!(
+                        policy,
+                        ManagedArgumentPolicy::Pi
+                            | ManagedArgumentPolicy::Omp
+                            | ManagedArgumentPolicy::Prime
+                    ),
                     "this agent does not support a managed session directory"
                 );
                 session_dir = Some(value.to_owned());
             }
-            if agent.name == "codex" && matches!(key, "--config" | "-c") {
+            if policy == ManagedArgumentPolicy::Codex && matches!(key, "--config" | "-c") {
                 let (setting, _) = value
                     .split_once('=')
                     .context("Codex config requires key=value")?;
@@ -2670,9 +3200,12 @@ pub(super) fn validate_managed_arguments(
         {
         } else if !word.starts_with('-')
             && index + 1 == words.len()
-            && matches!(agent.name, "claude" | "codex")
+            && matches!(
+                policy,
+                ManagedArgumentPolicy::Claude | ManagedArgumentPolicy::Codex
+            )
         {
-            let commands: &[&str] = if agent.name == "claude" {
+            let commands: &[&str] = if policy == ManagedArgumentPolicy::Claude {
                 &[
                     "agents",
                     "attach",
@@ -2731,19 +3264,24 @@ impl Instance {
         &self,
         command: String,
         execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
         launch_context: &AgentLaunchContext<'_>,
     ) -> Result<String> {
-        let Some(execution) = execution else {
+        let Some(program) = execution
+            .map(|execution| &execution.program)
+            .or(unpinned.map(|unpinned| &unpinned.program))
+        else {
             return Ok(command);
         };
-        let mut words = shell_words::split(&command)?;
-        *words.first_mut().context("native program is missing")? = execution
-            .program
+        let parsed = super::launch_command::parse_launch_command(&command)
+            .context("native program is missing")?;
+        let mut words = parsed.words;
+        *words.first_mut().context("native program is missing")? = program
             .to_str()
             .context("native executable path is not UTF-8")?
             .to_owned();
         // A shared service may have opened a different database.
-        if execution.agent.name == "opencode" {
+        if execution.is_some_and(|execution| execution.binding.agent == "opencode") {
             match launch_context.generation() {
                 crate::agents::AgentGeneration::Current => words.push("--standalone".into()),
                 crate::agents::AgentGeneration::Legacy => {},
@@ -2752,12 +3290,34 @@ impl Instance {
                 ),
             }
         }
-        Ok(shell_words::join(words))
+        // A literal prefix assignment for a routing key would override the
+        // attested store: the host wrapper exports the snapshot, then `env`
+        // reassigns from the prefix, so the agent would read a different store
+        // than its binding records. The frozen snapshot is authoritative; keep
+        // only prefixes it does not route.
+        let routing_keys: Vec<&str> = execution
+            .map(|execution| execution.routing.iter())
+            .or_else(|| unpinned.map(|unpinned| unpinned.routing.iter()))
+            .map(|routing| routing.map(|(key, _)| key.as_str()).collect())
+            .unwrap_or_default();
+        let assignments: Vec<(String, String)> = parsed
+            .assignments
+            .into_iter()
+            .filter(|(key, _)| !routing_keys.contains(&key.as_str()))
+            .collect();
+        Ok(super::launch_command::render_launch_command(
+            super::launch_command::ParsedLaunchCommand {
+                words,
+                assignments,
+                executable_end: parsed.executable_end,
+            },
+        ))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ConversationState {
+    pub(crate) tool: String,
     pub(crate) session_id: Option<String>,
     pub(crate) binding: Option<ConversationBinding>,
     pub(crate) intent: ResumeIntent,
@@ -2768,7 +3328,8 @@ pub(crate) struct ConversationState {
 
 impl ConversationState {
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
-        self.session_id == instance.agent_session_id
+        self.tool == instance.tool
+            && self.session_id == instance.agent_session_id
             && self.binding == instance.agent_session_binding
             && self.intent == instance.resume_intent
             && self.resume_binding == instance.resume_binding
@@ -2780,6 +3341,7 @@ impl ConversationState {
 impl Instance {
     pub(crate) fn conversation_state(&self) -> ConversationState {
         ConversationState {
+            tool: self.tool.clone(),
             session_id: self.agent_session_id.clone(),
             binding: self.agent_session_binding.clone(),
             intent: self.resume_intent.clone(),
@@ -2844,6 +3406,16 @@ impl Instance {
         self.set_agent_conversation(Some(observation.sid.clone()), binding, pi_session_path);
     }
 
+    /// Whether the binding's own identity declares resume, and the capture
+    /// backend that identity names. A declaration resolves exactly as launch
+    /// authorization does: only the tool this pane declares speaks for it.
+    fn binding_resume_contract(
+        &self,
+        execution: &ExecutionBinding,
+    ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
+        resume_contract(execution, &self.tool, self.declared_agent())
+    }
+
     pub(crate) fn asserted_resume_binding(
         &self,
         sid: &str,
@@ -2864,15 +3436,28 @@ impl Instance {
         .unwrap_or_else(|| {
             self.resolve_native_execution(None)
                 .map(|execution| execution.binding)
-                .context("aoe session set-session-id cannot resolve the native execution identity for this context")
+                .map_err(|error| {
+                    let context = if error.is::<UnattestedCodexPolicy>() {
+                        "aoe session set-session-id cannot bind a Codex conversation in this context; clear it with set-session-id <session> \"\", restart, and run /resume <native-id> in Codex"
+                    } else {
+                        "aoe session set-session-id cannot resolve the native execution identity for this context"
+                    };
+                    error.context(context)
+                })
         })?;
+        let (supports_resume, capture_backend) = self.binding_resume_contract(&execution);
         anyhow::ensure!(
-            crate::agents::get_agent(&execution.agent)
-                .is_some_and(|agent| agent.session_support.is_some()),
+            supports_resume,
             "agent does not support exact native resume"
         );
         let mut transcript_path = None;
-        if matches!(execution.agent.as_str(), "pi" | "omp") {
+        if matches!(
+            capture_backend,
+            Some(
+                crate::agents::SessionCaptureBackend::Pi
+                    | crate::agents::SessionCaptureBackend::Omp
+            )
+        ) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
                 !self.is_sandboxed() && file.is_absolute(),
@@ -2900,7 +3485,7 @@ impl Instance {
             transcript_path = Some(file);
         } else if let Some(store) = store {
             anyhow::ensure!(
-                execution.agent.as_str() == "claude",
+                capture_backend == Some(crate::agents::SessionCaptureBackend::Claude),
                 "--store routing is only supported for Claude; other agents resolve their store from configuration"
             );
             anyhow::ensure!(
@@ -2915,6 +3500,7 @@ impl Instance {
                 store.is_absolute(),
                 "--store must be an absolute native store path"
             );
+            ensure_claude_store_root(store, &execution.cwd, sid)?;
             *primary = crate::session::capture::canonicalize_or_raw(
                 store.to_str().context("store path must be UTF-8")?,
             );
@@ -2935,7 +3521,8 @@ impl Instance {
     }
 
     pub(crate) fn adopt_conversation_state(&mut self, state: ConversationState) {
-        self.settle_poller_for(state.active.as_ref());
+        self.capture_poller
+            .settle(Held::new(&self.tool, state.active.as_ref()));
         self.set_agent_conversation(state.session_id, state.binding, state.pi_session_path);
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
@@ -2949,7 +3536,8 @@ impl Instance {
     /// other launch's file. A poller for another execution is stopped here; the repair walk
     /// installs one for this pane once the relaunch that stamped it says the pane is new.
     pub(crate) fn adopt_active_execution(&mut self, src: &Self) {
-        self.settle_poller_for(src.active_execution.as_ref());
+        self.capture_poller
+            .settle(Held::new(&self.tool, src.active_execution.as_ref()));
         self.active_execution = src.active_execution.clone();
     }
 
@@ -2974,6 +3562,53 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_store_must_be_the_config_root_holding_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let encoded = crate::session::capture::encode_claude_project_path(
+            &crate::session::capture::canonicalize_or_raw(cwd.path()).to_string_lossy(),
+        );
+        let canonical = crate::session::capture::canonicalize_or_raw(root.path());
+        let projects = root.path().join("projects");
+        let project_dir = projects.join(&encoded);
+        let check = |store: &std::path::Path| ensure_claude_store_root(store, cwd.path(), sid);
+
+        let missing = check(root.path()).unwrap_err().to_string();
+        assert!(missing.contains("no transcript"), "{missing}");
+
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+        check(root.path()).unwrap();
+
+        for wrong in [&projects, &project_dir] {
+            let err = check(wrong).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("use {}", canonical.display())),
+                "{err}"
+            );
+        }
+
+        // A symlink to the projects dir is judged by where it resolves.
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&projects, &link).unwrap();
+            let err = check(&link).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("use {}", canonical.display())),
+                "{err}"
+            );
+        }
+
+        // A projects dir that really holds the transcript is a working root.
+        let nested = project_dir.join("projects").join(&encoded);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+        check(&project_dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3164,7 +3799,7 @@ mod tests {
         let store = inputs.physical_location(&native.join("opencode.db"));
         let cwd = inputs.physical_location(&inputs.cwd);
         let mut execution = NativeExecution {
-            agent: crate::agents::get_agent("opencode").unwrap(),
+            agent: NativeAgent::Builtin(crate::agents::get_agent("opencode").unwrap()),
             binding: ExecutionBinding {
                 agent: "opencode".into(),
                 stores: vec![store.path],
@@ -3220,6 +3855,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("local database projection"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_native_file_is_absent_only_when_the_container_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let transport = root.join("transport");
+        std::fs::write(&transport, "#!/bin/sh\n[ \"$1\" = exec ] && [ \"$2\" = -w ] && [ \"$3\" = / ] && [ \"$4\" = fixture-id ] || exit 2\nshift 4\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&transport, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let present = root.join("present.toml");
+        std::fs::write(&present, "x").unwrap();
+        let inputs = NativeLaunchInputs {
+            launch_id: "review".into(),
+            environment: std::collections::HashMap::new(),
+            raw_environment: Vec::new(),
+            cwd: root.clone(),
+            profile: "default".into(),
+            container: Some(crate::containers::ContainerExecutionSnapshot {
+                runtime: crate::containers::RuntimeExecutionSnapshot {
+                    kind: crate::session::ContainerRuntimeName::Docker,
+                    program: transport,
+                    cwd: root.clone(),
+                    endpoint: String::new(),
+                    local_mounts: true,
+                    routing: Vec::new(),
+                    global_arguments: Vec::new(),
+                },
+                name: "fixture".into(),
+                id: "fixture-id".into(),
+                mounts: Vec::new(),
+                shadow_mounts: Vec::new(),
+            }),
+            docker_env: None,
+            pane_env: Vec::new(),
+            identity_extension: None,
+        };
+        assert!(inputs
+            .read_native_file(&root.join("absent.toml"))
+            .unwrap()
+            .is_none());
+        let error = inputs.read_native_file(&present).unwrap_err().to_string();
+        assert!(error.contains("exists inside the container"), "{error}");
+        // Root bypasses directory permissions, so only a non-root run can lock the parent.
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("hidden.toml"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(locked.join("hidden.toml")).is_err();
+        if unreadable {
+            assert!(inputs
+                .read_native_file(&locked.join("hidden.toml"))
+                .is_err());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -3286,6 +3977,497 @@ mod tests {
             opencode_session_row(&store, "legacy-only", SessionV2).is_err(),
             "a missing active table must not select the surviving inactive one"
         );
+    }
+
+    #[test]
+    fn claude_mcp_arguments_preserve_native_selector_admission() {
+        let claude = crate::agents::get_agent("claude").unwrap();
+        for (args, accepted) in [
+            ("--mcp-config first.json", true),
+            ("--mcp-config first.json second.json --model sonnet", true),
+            ("--mcp-config=first.json second.json", true),
+            ("--mcp-config first.json --mcp-config second.json", true),
+            (
+                "--strict-mcp-config --mcp-config '{\"mcpServers\":{}}'",
+                true,
+            ),
+            ("--mcp-config", false),
+            ("--mcp-config --model sonnet", false),
+            ("--mcp-config=", false),
+            ("--mcp-config first.json --resume foreign", false),
+            ("--mcp-config first.json --session-id foreign", false),
+            ("--mcp-config first.json --settings foreign.json", false),
+            ("--mcp-config first.json -- --resume foreign", false),
+            ("--strict-mcp-config=true", false),
+        ] {
+            assert_eq!(
+                validate_managed_arguments(claude, &shell_words::split(args).unwrap()).is_ok(),
+                accepted,
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claude_mcp_resume_keeps_the_recorded_execution_namespace() {
+        use crate::session::instance::test_helpers::{seed_claude_transcript, tool_instance};
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(root.path());
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 97\n",
+        );
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let mut instance = tool_instance("claude", project.to_str().unwrap());
+        seed_claude_transcript(&mut instance, sid);
+        let original = instance.agent_session_binding.clone().unwrap();
+        instance.extra_args =
+            "--strict-mcp-config --mcp-config first.json '{\"mcpServers\":{}}'".into();
+        let execution = instance
+            .resolve_native_execution(instance.conversation_target())
+            .unwrap();
+        assert!(Instance::execution_identity_matches(
+            original.execution.as_ref().unwrap(),
+            &execution.binding,
+        ));
+        assert_eq!(execution.target_session_id.as_deref(), Some(sid));
+        assert_eq!(instance.agent_session_binding, Some(original));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn managed_launch_attests_prefix_environment_and_executable() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let store = root.path().join("store with spaces");
+        std::fs::create_dir_all(&store).unwrap();
+        let bin = root.path().join("bin");
+        let mut instance = Instance::new("prefix-attestation", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = format!(
+            "PATH={} CLAUDE_CONFIG_DIR={} 'claude'",
+            shell_words::quote(bin.to_str().unwrap()),
+            shell_words::quote(store.to_str().unwrap())
+        );
+        let execution = instance.resolve_native_execution(None).unwrap();
+        assert_eq!(
+            execution.program.canonicalize().unwrap(),
+            bin.join("claude").canonicalize().unwrap()
+        );
+        assert_eq!(execution.binding.stores, [store.canonicalize().unwrap()]);
+        let frozen = instance
+            .freeze_native_invocation(
+                instance.command.clone(),
+                Some(&execution),
+                None,
+                &AgentLaunchContext::host(execution.agent.builtin(), None),
+            )
+            .unwrap();
+        let parsed = super::super::launch_command::parse_launch_command(&frozen).unwrap();
+        assert_eq!(parsed.words[0], execution.program.to_str().unwrap());
+        assert!(
+            parsed.assignments.is_empty(),
+            "both prefix keys are routed by the attested snapshot: {frozen}"
+        );
+        // The effective environment must match the binding, not the literal prefix.
+        let routed = execution
+            .host_command()
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .map(|(_, value)| {
+                value
+                    .map(std::ffi::OsStr::to_string_lossy)
+                    .map(|v| v.into_owned())
+            });
+        assert_eq!(
+            routed,
+            Some(Some(
+                store.canonicalize().unwrap().to_string_lossy().into_owned()
+            ))
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_conflicting_prefix_store_yields_to_the_attested_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let attested = root.path().join("attested-store");
+        let conflicting = root.path().join("prefix-store");
+        std::fs::create_dir_all(&attested).unwrap();
+        std::fs::create_dir_all(&conflicting).unwrap();
+        let mut instance = Instance::new("prefix-conflict", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        // Store A is what resolution attests; store B reaches the frozen launch
+        // only as a literal prefix (a recorded conversation, or an explicit
+        // `agent_config_dir`, can disagree with the stored command's prefix).
+        instance.command = format!(
+            "CLAUDE_CONFIG_DIR={} claude",
+            shell_words::quote(attested.to_str().unwrap()),
+        );
+        let execution = instance.resolve_native_execution(None).unwrap();
+        assert_eq!(
+            execution.binding.stores,
+            [attested.canonicalize().unwrap()],
+            "the attested store governs the binding"
+        );
+        let conflicting_command = format!(
+            "CLAUDE_CONFIG_DIR={} claude",
+            shell_words::quote(conflicting.to_str().unwrap()),
+        );
+        let frozen = instance
+            .freeze_native_invocation(
+                conflicting_command,
+                Some(&execution),
+                None,
+                &AgentLaunchContext::host(execution.agent.builtin(), None),
+            )
+            .unwrap();
+        let parsed = super::super::launch_command::parse_launch_command(&frozen).unwrap();
+        assert!(
+            parsed.assignments.is_empty(),
+            "a conflicting prefix must not re-assert a routed key: {frozen}"
+        );
+        let routed = execution
+            .host_command()
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .map(|(_, value)| {
+                value
+                    .map(std::ffi::OsStr::to_string_lossy)
+                    .map(|v| v.into_owned())
+            });
+        assert_eq!(
+            routed,
+            Some(Some(
+                attested
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )),
+            "the effective environment must match the attested binding, not the prefix"
+        );
+    }
+
+    #[test]
+    fn assignments_and_quoted_executable_keep_direct_capture_identity() {
+        let mut instance = Instance::new("prefix", "/tmp");
+        instance.tool = "omp".into();
+        instance.command = "TOKEN='a b' 'omp' --verbose".into();
+        let agent = crate::agents::get_agent("omp").unwrap();
+        assert!(instance.launch_invokes_resolved_agent_directly(agent));
+        assert_eq!(
+            Instance::execution_agent_for("omp", &instance.command, &Default::default())
+                .unwrap()
+                .name,
+            "omp"
+        );
+        assert!(instance.managed_user_argv(agent).is_ok());
+        instance.command = "'TOKEN=value' omp".into();
+        assert!(!instance.launch_invokes_resolved_agent_directly(agent));
+    }
+
+    /// An OMP-backed declaration whose tool label matches no built-in agent.
+    fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.capture"
+name = "Capture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "example-helper"
+command = "TOKEN=local example-helper --verbose"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+"#,
+        )
+        .unwrap();
+        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            },
+        ]));
+        crate::plugin::agent_integration::declared_agent(
+            registry,
+            "example-helper",
+            std::iter::empty(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn declared_binding_answers_to_its_own_declaration() {
+        let binding = |agent: &str| ExecutionBinding {
+            agent: agent.into(),
+            stores: vec![std::path::PathBuf::from("/tmp/store")],
+            configuration: Vec::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        };
+        let omp = Some(crate::agents::SessionCaptureBackend::Omp);
+        let declared = declared_omp_fixture();
+        assert_eq!(
+            resume_contract(&binding("example-helper"), "example-helper", Some(declared)),
+            (true, omp)
+        );
+        // The bundled identity answers even while a declaration hides it from
+        // listings, so recovery does not depend on which plugin provides OMP.
+        assert_eq!(resume_contract(&binding("omp"), "omp", None), (true, omp));
+        // Another tool's binding never inherits this pane's declaration.
+        assert_eq!(
+            resume_contract(
+                &binding("other-helper"),
+                "example-helper",
+                Some(declared_omp_fixture())
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            resume_contract(
+                &binding("claude"),
+                "example-helper",
+                Some(declared_omp_fixture())
+            ),
+            (true, Some(crate::agents::SessionCaptureBackend::Claude))
+        );
+    }
+
+    #[test]
+    fn declared_omp_backend_follows_omp_policy_despite_its_label() {
+        let declared = declared_omp_fixture();
+        let mut instance = Instance::new("example", "/tmp");
+        instance.tool = "example-helper".into();
+        instance.command = "TOKEN=local example-helper --verbose".into();
+        declared
+            .with_definition(|agent| {
+                assert!(instance.launch_invokes_resolved_agent_directly(agent));
+                assert!(instance.managed_user_argv(agent).is_ok());
+                assert_eq!(
+                    super::super::launch_command::build_resume_flags(Some(agent), "abc123", true),
+                    "--continue abc123"
+                );
+                let capture = agent.session_support.unwrap().capture.unwrap();
+                assert_eq!(capture.backend, crate::agents::SessionCaptureBackend::Omp);
+                assert_eq!(
+                    capture.sandbox,
+                    crate::agents::SessionCaptureContext::Unsupported
+                );
+                // The capture backend names the CLI contract; the plugin's tool
+                // label selects neither the policy nor the toolkit it admits.
+                for arguments in [
+                    "--profile work",
+                    "--cwd /tmp/project",
+                    "--thinking high",
+                    "--session-dir /tmp/sessions",
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        "{arguments}"
+                    );
+                }
+                let words = shell_words::split("--settings foreign.json").unwrap();
+                assert!(validate_managed_arguments(agent, &words).is_err());
+            })
+            .unwrap();
+    }
+
+    /// Installs an OMP-backed declaration for `example-helper` in the isolated
+    /// app directory, so the global registry resolves it.
+    fn install_declared_omp_plugin() {
+        let manifest = r#"
+id = "acme.capture"
+name = "Capture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+"#;
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.capture".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        granted_at: chrono::Utc::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn declared_omp_recovery_binds_its_own_store_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "example-helper",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        install_declared_omp_plugin();
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let store = temp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let header = format!("{}\n", serde_json::json!({"type": "session", "id": sid}));
+        let transcript = store.join("transcript.jsonl");
+        std::fs::write(&transcript, &header).unwrap();
+
+        let mut instance = Instance::new("declared-recovery", project.to_str().unwrap());
+        instance.tool = "example-helper".into();
+        instance.command = "example-helper".into();
+        instance.extra_args = format!(
+            "--session-dir {}",
+            crate::session::environment::shell_escape(store.to_str().unwrap())
+        );
+
+        let binding = instance
+            .asserted_resume_binding(sid, Some(&transcript))
+            .expect("a declared OMP tool accepts a transcript in its own store");
+        assert_eq!(binding.session_id, sid);
+        assert_eq!(
+            binding.transcript_path.as_deref(),
+            Some(transcript.canonicalize().unwrap().as_path())
+        );
+
+        // Only the Pi/OMP branch compares the transcript against the store.
+        let outside = temp.path().join("outside.jsonl");
+        std::fs::write(&outside, &header).unwrap();
+        let error = instance
+            .asserted_resume_binding(sid, Some(&outside))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the configured store"),
+            "{error}"
+        );
+
+        // A sandboxed session has no host execution identity to bind a store to.
+        instance.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+            "declared-recovery",
+            None,
+        ));
+        assert!(instance
+            .asserted_resume_binding(sid, Some(&transcript))
+            .is_err());
+    }
+
+    /// Recovery resolves the declaration itself, not the fallback listing that
+    /// an approved takeover hides.
+    #[test]
+    #[serial_test::serial]
+    fn declared_omp_recovery_survives_a_hidden_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp-next",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "22222222-3333-4444-8555-666666666666";
+        let store = temp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let transcript = store.join("transcript.jsonl");
+        std::fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
+        )
+        .unwrap();
+
+        let mut instance = Instance::new("hidden-fallback", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp-next".into();
+        instance.extra_args = format!(
+            "--session-dir {}",
+            crate::session::environment::shell_escape(store.to_str().unwrap())
+        );
+
+        let binding = instance
+            .asserted_resume_binding(sid, Some(&transcript))
+            .expect("recovery still binds while the fallback is hidden");
+        assert_eq!(binding.session_id, sid);
     }
 
     #[test]
@@ -3708,6 +4890,33 @@ mod tests {
     }
 
     #[test]
+    fn hermes_yaml_aliases_and_merges_preserve_namespace_refusals() {
+        let (root, mut inputs, _database) = hermes_fixture();
+        inputs.environment.insert(
+            "HERMES_MANAGED_DIR".into(),
+            root.path().join("managed").display().to_string(),
+        );
+        for (config, accepted) in [
+            ("terminal: {backend: local, cwd: '.'}\n", true),
+            ("remote: &remote {backend: ssh}\nterminal: *remote\n", false),
+            ("remote: &remote {backend: ssh}\nterminal: {<<: *remote}\n", false),
+            ("remote: &remote {backend: ssh}\nterminal: {<<: *remote, backend: local}\n", true),
+            ("local: &local {backend: local}\nremote: &remote {backend: ssh}\nterminal: {<<: [*local, *remote]}\n", true),
+            ("local: &local {backend: local}\nremote: &remote {backend: ssh}\nterminal: {<<: [*remote, *local]}\n", false),
+            ("outside: &outside {cwd: /foreign-store}\nterminal: {<<: *outside, backend: local}\n", false),
+            ("external: &external {enabled: true}\nsecrets: {vault: *external}\n", false),
+            ("secrets: {vault: {enabled: True}}\n", false),
+            ("secrets: {vault: {enabled: 'true'}}\n", true),
+            ("secrets: {vault: {enabled: false}}\n", true),
+            ("terminal: {<<: 17}\n", false),
+            ("terminal: [", false),
+        ] {
+            std::fs::write(root.path().join("config.yaml"), config).unwrap();
+            assert_eq!(inputs.validate_hermes_namespace(root.path()).is_ok(), accepted, "{config:?}");
+        }
+    }
+
+    #[test]
     fn hermes_native_lineage_preserves_selection_and_conversation_boundaries() {
         for (name, requested, sql, expected) in [
             ("compression priority", "S", "INSERT INTO sessions(id,parent_session_id,end_reason,started_at) VALUES ('S',NULL,'compression',1),('A','S','compression',2),('B','S',NULL,4),('T','A',NULL,3),('foreign',NULL,NULL,100); INSERT INTO messages VALUES ('B',99),('T',3),('foreign',100);", Some("T")),
@@ -3852,6 +5061,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn managed_verbose_flag_is_allowed_without_namespace_effect() {
         for name in ["claude", "codex", "opencode", "omp", "prime-agent", "kimi"] {
             let agent = crate::agents::get_agent(name).unwrap();
@@ -3862,6 +5072,45 @@ mod tests {
             assert!(
                 validate_managed_arguments(agent, &[String::from("--verbose=x")]).is_err(),
                 "{name} must refuse a valued verbosity override"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_thinking_option_is_accepted_for_pi_only() {
+        for (name, arguments, allowed) in [
+            ("pi", "--model x --thinking medium", true),
+            ("pi", "--thinking=medium", false),
+            ("pi", "--thinking", false),
+            ("kimi", "--thinking medium", false),
+        ] {
+            let agent = crate::agents::get_agent(name).unwrap();
+            let words = shell_words::split(arguments).unwrap();
+            assert_eq!(
+                validate_managed_arguments(agent, &words).is_ok(),
+                allowed,
+                "{name}: {arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_codex_no_daemon_does_not_admit_context_overrides() {
+        let agent = crate::agents::get_agent("codex").unwrap();
+        for (arguments, allowed) in [
+            ("--no-daemon", true),
+            ("--no-daemon=true", false),
+            ("-- 'prompt'", false),
+            ("resume --last", false),
+            ("fork --last", false),
+            ("-C outside", false),
+            ("--remote=ws://localhost:9000", false),
+        ] {
+            let words = shell_words::split(arguments).unwrap();
+            assert_eq!(
+                validate_managed_arguments(agent, &words).is_ok(),
+                allowed,
+                "{arguments}"
             );
         }
     }
@@ -3888,7 +5137,8 @@ mod tests {
         assert!(matches!(
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
-                "child-uuid".into()
+                "child-uuid".into(),
+                false
             ),
             Ok(crate::session::ForkSeed::Terminal { .. })
         ));
@@ -3897,7 +5147,8 @@ mod tests {
         assert_eq!(
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
-                "child-uuid".into()
+                "child-uuid".into(),
+                false
             ),
             Err(crate::session::ForkDenied::UnqualifiedParent {
                 preallocated: false,
@@ -3933,7 +5184,8 @@ mod tests {
         assert_eq!(
             crate::session::fork::terminal_fork_seed(
                 instance.fork_parent_ref().unwrap(),
-                "child-uuid".into()
+                "child-uuid".into(),
+                false
             ),
             Err(crate::session::ForkDenied::UnlaunchedFork)
         );
@@ -3986,5 +5238,155 @@ mod tests {
             .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
             .map(|(_, value)| value.as_deref());
         assert_eq!(routed, Some(resolved.to_str()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pi_row_without_a_recorded_path_resumes_from_the_transcript_found_by_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _pi = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "pi",
+            "#!/bin/sh\nexit 0\n",
+        );
+        std::fs::create_dir_all(temp.path().join("pi-agent")).unwrap();
+        let agent_dir = temp.path().join("pi-agent").canonicalize().unwrap();
+        let sid = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        let store = agent_dir.join("sessions/--moved-project--");
+        std::fs::create_dir_all(&store).unwrap();
+        let transcript = store.join(format!("2026-01-01T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
+        )
+        .unwrap();
+        let profile = "pi-transcript-by-id";
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[session.agent_config_dir]\npi = {:?}\n",
+                agent_dir.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(profile);
+        let mut inst = Instance::new("pi-by-id", temp.path().to_str().unwrap());
+        inst.source_profile = profile.into();
+        inst.tool = "pi".into();
+
+        let native = inst
+            .resolve_native_execution(Some((sid, None, false)))
+            .unwrap();
+        assert_eq!(
+            native.pi_transcript_path.as_deref(),
+            transcript.to_str(),
+            "the row owns an id and no path: the transcript is found by id"
+        );
+        assert!(native
+            .namespace_arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--session-dir" && pair[1] == store.to_str().unwrap()));
+
+        let migrated = ConversationBinding::unknown(sid);
+        let native = inst
+            .resolve_native_execution(Some((sid, Some(&migrated), false)))
+            .unwrap();
+        assert_eq!(
+            native.pi_transcript_path.as_deref(),
+            transcript.to_str(),
+            "a migrated id-only binding has no execution; the discovered host transcript still resumes"
+        );
+
+        let unknown = "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb";
+        let fresh = inst
+            .resolve_native_execution(Some((unknown, None, false)))
+            .unwrap();
+        assert_eq!(fresh.pi_transcript_path, None, "no transcript, no selector");
+
+        let mut preallocated = ConversationBinding::unknown(unknown);
+        preallocated.provenance = ConversationProvenance::Preallocated;
+        assert!(inst
+            .resolve_native_execution(Some((unknown, Some(&preallocated), false)))
+            .unwrap()
+            .pi_transcript_path
+            .is_none());
+        let missing_binding = ConversationBinding::unknown(unknown);
+        let mut missing_file = ConversationBinding::unknown(unknown);
+        missing_file.execution = Some(fresh.binding.clone());
+        missing_file.provenance = ConversationProvenance::Asserted;
+        missing_file.transcript_path = Some(store.join(format!("missing_{unknown}.jsonl")));
+        let mut wrong_header = missing_file.clone();
+        wrong_header.transcript_path = Some(transcript.clone());
+        for (target, binding, explicit, expected) in [
+            (
+                unknown,
+                &missing_binding,
+                false,
+                ManagedResumeCause::PiTranscriptBindingRequired,
+            ),
+            (
+                sid,
+                &migrated,
+                true,
+                ManagedResumeCause::PiTranscriptBindingRequired,
+            ),
+            (
+                unknown,
+                &preallocated,
+                true,
+                ManagedResumeCause::PiTranscriptBindingRequired,
+            ),
+            (
+                unknown,
+                &missing_file,
+                true,
+                ManagedResumeCause::ExecutionContextUnattested,
+            ),
+            (
+                unknown,
+                &wrong_header,
+                true,
+                ManagedResumeCause::ExecutionContextUnattested,
+            ),
+        ] {
+            let error = inst
+                .resolve_native_execution(Some((target, Some(binding), explicit)))
+                .err()
+                .expect("invalid Pi target must refuse");
+            assert_eq!(
+                ManagedResumeCause::from_error(&error),
+                expected,
+                "{error:#}"
+            );
+        }
+
+        inst.agent_session_id = Some(unknown.into());
+        inst.agent_session_binding = Some(missing_binding.clone());
+        let error = inst
+            .resolve_launch_execution()
+            .err()
+            .expect("managed Pi target must refuse");
+        assert_eq!(
+            error
+                .downcast_ref::<super::super::ManagedResumeRefused>()
+                .unwrap()
+                .0,
+            ManagedResumeCause::PiTranscriptBindingRequired
+        );
+        inst.resume_intent = ResumeIntent::Use(unknown.into());
+        inst.resume_binding = Some(missing_binding);
+        let error = inst
+            .resolve_launch_execution()
+            .err()
+            .expect("explicit Pi target must refuse");
+        assert_eq!(
+            ManagedResumeCause::from_error(&error),
+            ManagedResumeCause::PiTranscriptBindingRequired
+        );
+        assert!(!error.is::<super::super::ManagedResumeRefused>());
     }
 }

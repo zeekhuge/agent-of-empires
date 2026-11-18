@@ -1,27 +1,9 @@
-import { useEffect, useState } from "react";
-import { onServerDownChange, isServerDown } from "../lib/connectionState";
+import type { ConnectionBannerState } from "../hooks/useConnectionBanner";
 import { StrokeIcon } from "./icons";
 
-/** Full-width banner shown when the backend server is unreachable. */
-export function DisconnectBanner() {
-  const [down, setDown] = useState(isServerDown);
-  const [reconnected, setReconnected] = useState(false);
-
-  useEffect(() => {
-    return onServerDownChange((isDown) => {
-      if (!isDown && down) {
-        // Server came back. Flash a "reconnected" message briefly.
-        setReconnected(true);
-        setDown(false);
-        const t = setTimeout(() => setReconnected(false), 3000);
-        return () => clearTimeout(t);
-      }
-      setDown(isDown);
-      if (isDown) setReconnected(false);
-    });
-  }, [down]);
-
-  if (reconnected) {
+/** Full-width banner shown when the Daemon is unreachable. */
+export function DisconnectBanner({ state }: { state: ConnectionBannerState }) {
+  if (state === "reconnected") {
     return (
       <div
         role="status"
@@ -35,15 +17,13 @@ export function DisconnectBanner() {
     );
   }
 
-  if (!down) return null;
-
   return (
     <div
       role="alert"
       className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex items-center justify-center gap-2 text-xs font-mono text-status-error animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse shrink-0" />
-      Server unreachable. Reconnecting automatically...
+      Daemon unreachable. Reconnecting…
     </div>
   );
 }

@@ -1,13 +1,13 @@
 //! Test fixtures shared by more than one submodule's tests.
 
-use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol::v1::schema::SessionUpdate;
 
 use crate::acp::agent_registry::AgentSpec;
 
 use super::spawn::SpawnConfig;
 
 pub(super) fn text_chunk(text: &str, id: Option<&str>) -> SessionUpdate {
-    use agent_client_protocol::schema::v1::{ContentBlock, ContentChunk, TextContent};
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
     let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
     if let Some(id) = id {
         chunk = chunk.message_id(id);
@@ -40,6 +40,7 @@ pub(super) fn compaction_chunk(id: &str, text: &str) -> SessionUpdate {
 /// Build a minimal host (non-sandboxed) `SpawnConfig` for env tests.
 pub(super) fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
     SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -50,18 +51,21 @@ pub(super) fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
             description: "test".into(),
             env_allowlist: None,
         },
+        config_path: cwd.clone(),
         cwd,
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -87,6 +91,7 @@ pub(super) fn reset_fake_spawn_config(
     cwd: &std::path::Path,
 ) -> SpawnConfig {
     SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "codex".into(),
@@ -98,17 +103,20 @@ pub(super) fn reset_fake_spawn_config(
             env_allowlist: None,
         },
         cwd: cwd.to_path_buf(),
+        config_path: cwd.to_path_buf(),
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,

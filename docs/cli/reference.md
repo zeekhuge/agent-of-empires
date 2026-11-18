@@ -22,7 +22,9 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe session restart`↴](#aoe-session-restart)
 * [`aoe session attach`↴](#aoe-session-attach)
 * [`aoe session show`↴](#aoe-session-show)
+* [`aoe session wait`↴](#aoe-session-wait)
 * [`aoe session rename`↴](#aoe-session-rename)
+* [`aoe session move`↴](#aoe-session-move)
 * [`aoe session set-worktree-name`↴](#aoe-session-set-worktree-name)
 * [`aoe session capture`↴](#aoe-session-capture)
 * [`aoe session current`↴](#aoe-session-current)
@@ -48,6 +50,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe plugin`↴](#aoe-plugin)
 * [`aoe plugin list`↴](#aoe-plugin-list)
 * [`aoe plugin info`↴](#aoe-plugin-info)
+* [`aoe plugin logs`↴](#aoe-plugin-logs)
 * [`aoe plugin enable`↴](#aoe-plugin-enable)
 * [`aoe plugin disable`↴](#aoe-plugin-disable)
 * [`aoe plugin install`↴](#aoe-plugin-install)
@@ -95,6 +98,10 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe telemetry reset-id`↴](#aoe-telemetry-reset-id)
 * [`aoe mcp`↴](#aoe-mcp)
 * [`aoe mcp list`↴](#aoe-mcp-list)
+* [`aoe mcp add`↴](#aoe-mcp-add)
+* [`aoe mcp edit`↴](#aoe-mcp-edit)
+* [`aoe mcp remove`↴](#aoe-mcp-remove)
+* [`aoe mcp config`↴](#aoe-mcp-config)
 * [`aoe skill`↴](#aoe-skill)
 * [`aoe skill list`↴](#aoe-skill-list)
 * [`aoe skill view`↴](#aoe-skill-view)
@@ -107,10 +114,16 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe hooks status`↴](#aoe-hooks-status)
 * [`aoe hooks approve`↴](#aoe-hooks-approve)
 * [`aoe serve`↴](#aoe-serve)
+* [`aoe daemon`↴](#aoe-daemon)
+* [`aoe daemon start`↴](#aoe-daemon-start)
+* [`aoe daemon stop`↴](#aoe-daemon-stop)
+* [`aoe daemon status`↴](#aoe-daemon-status)
+* [`aoe daemon restart`↴](#aoe-daemon-restart)
 * [`aoe url`↴](#aoe-url)
 * [`aoe acp`↴](#aoe-acp)
 * [`aoe acp doctor`↴](#aoe-acp-doctor)
 * [`aoe acp agents`↴](#aoe-acp-agents)
+* [`aoe acp lint-stream`↴](#aoe-acp-lint-stream)
 * [`aoe acp stop`↴](#aoe-acp-stop)
 * [`aoe acp recover`↴](#aoe-acp-recover)
 * [`aoe acp kill`↴](#aoe-acp-kill)
@@ -119,11 +132,13 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe acp history`↴](#aoe-acp-history)
 * [`aoe acp status`↴](#aoe-acp-status)
 * [`aoe acp prompt`↴](#aoe-acp-prompt)
+* [`aoe acp set-option`↴](#aoe-acp-set-option)
 * [`aoe acp approve`↴](#aoe-acp-approve)
 * [`aoe acp cancel`↴](#aoe-acp-cancel)
 * [`aoe acp tail`↴](#aoe-acp-tail)
 * [`aoe acp attach`↴](#aoe-acp-attach)
 * [`aoe acp switch-agent`↴](#aoe-acp-switch-agent)
+* [`aoe acp switch-account`↴](#aoe-acp-switch-account)
 * [`aoe acp switch-provider`↴](#aoe-acp-switch-provider)
 * [`aoe uninstall`↴](#aoe-uninstall)
 * [`aoe update`↴](#aoe-update)
@@ -168,17 +183,23 @@ Run without arguments to launch the TUI dashboard.
 * `skill` — Query and manage agent skills
 * `hooks` — Let AoE write agent hooks into each agent's own config, for every agent and every profile
 * `serve` — Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that embed it
+* `daemon` — Control the background aoe daemon; each verb is the matching `aoe serve` flag (`--daemon`, `--stop`, `--status`, `--restart`)
 * `url` — Print the URL of a running `aoe serve` daemon
 * `acp` — Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `uninstall` — Uninstall Agent of Empires
 * `update` — Update aoe to the latest release
-* `migrate` — Run pending data migrations now, showing progress. A sandboxed session moves its own agent store when it starts; use this to move every eligible store at once instead. Trashed and archived sessions are skipped; each moves when it is started, or restore or unarchive it and run this again
+* `migrate` — Run pending migrations or restore complete original lifecycle authority. Stop the daemon with `aoe serve --stop` first. By default, also move eligible sandbox stores and retry deferred ownership recovery
 * `completion` — Generate shell completions
 
 ###### **Options:**
 
-* `-p`, `--profile <PROFILE>` — Profile to use (separate workspace with its own sessions). Commands that consume or create profile state require an existing profile: an unknown name is refused, not created (make one with `aoe profile create`). Profile-independent commands such as `list --all` and `serve --stop` ignore it
-* `--daemon-url <DAEMON_URL>` — Attach to a remote agent daemon instead of using the local session list. Equivalent to setting `AOE_DAEMON_URL`; pair with `AOE_DAEMON_TOKEN` for the bearer token. The session list goes through a bearer-only client, so `AOE_DAEMON_PASSPHRASE` does not work here yet; it works for `aoe acp <verb>` against the same `AOE_DAEMON_URL`. Only meaningful at the no-subcommand `aoe` invocation (the TUI dashboard); ignored otherwise
+* `-p`, `--profile <PROFILE>` — Profile to use (separate workspace with its own sessions). Commands that consume or create profile state require an existing profile: an unknown name is refused, not created (make one with `aoe profile create`). Profile-independent commands such as `list --all` and `serve --stop` ignore it. `AGENT_OF_EMPIRES_PROFILE` names one too, and an explicit `-p` wins over it
+* `--daemon-url <DAEMON_URL>` — Select a daemon endpoint for read-only CLI commands or the TUI.
+
+   Explicit endpoints and `AOE_DAEMON_URL` never fall back to local storage or start a local daemon. Authenticate with `AOE_DAEMON_TOKEN` or `AOE_DAEMON_PASSPHRASE`. An unauthenticated daemon needs neither. See the HTTP API reference for transport and authentication rules.
+* `--no-autostart` — Fail instead of starting a local daemon when none is running
+
+   Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url` or `AOE_DAEMON_URL`, which never start a daemon.
 
 
 
@@ -194,7 +215,7 @@ Add a new session
 
 ###### **Options:**
 
-* `-t`, `--title <TITLE>` — Session title (defaults to folder name)
+* `-t`, `--title <TITLE>` — Session title (defaults to a civilization name, or the worktree branch)
 * `-i`, `--interactive` — Prompt for the session name, mirroring the TUI `n` flow. Shows the generated default; press Enter to accept it. Ignored when --title is given. Requires an interactive terminal
 * `-g`, `--group <GROUP>` — Group path (defaults to parent folder)
 * `-c`, `--cmd <COMMAND>` — Command to run (e.g., 'claude' or any other supported agent)
@@ -210,15 +231,20 @@ Add a new session
 * `-r`, `--repo <EXTRA_REPOS>` — Additional repositories for multi-repo workspace (use with --worktree)
 * `--project <PROJECTS>` — Names of registered projects to include as extra repos (use with --worktree). Resolves against the union of global + profile project registries
 * `--no-submodules` — Skip `git submodule update --init --recursive` after creating the worktree, overriding the `worktree.init_submodules` config (default true). Useful for repos with large or deeply nested submodule trees that you don't need inside the agent session
+* `--workspace` — Create the worktree inside a workspace directory (from `worktree.workspace_path_template`) even with no `--repo`/`--project`, so more projects can be attached later without moving the session (use with --worktree). Overrides `worktree.workspace_by_default`
+* `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
+* `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
+* `--skip-on-create` — Create the session without running its on_create hooks, so a failing setup script does not roll the session back. on_launch hooks still run
 * `--extra-args <EXTRA_ARGS>` — Extra arguments to append after the agent binary
 * `--cmd-override <CMD_OVERRIDE>` — Override the agent binary command
 * `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the default terminal view. `aoe add` defaults to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this (or `--agent`) to opt into the structured rendering. Ignored for tools with no ACP adapter
 * `--agent <AGENT>` — Pick a specific ACP agent for the structured view (e.g., claude-code, codex)
 * `--model <MODEL>` — Override the model used by the ACP agent (e.g., claude-opus-4-7, gpt-5, gemini-2.5-pro). Forwarded to the agent at session start
+* `--effort <EFFORT>` — Reasoning effort for the ACP agent (e.g., low, medium, high). Checked against the agent's known thought-level choices when cached. Structured view only
 * `--scratch` — Create the session in a fresh scratch directory under `<app_dir>/scratch/<id>/` instead of a project path. The directory is removed when the session is deleted (unless `aoe rm` is given `--keep-scratch`). Mutually exclusive with worktree-related flags
 
 
@@ -274,7 +300,11 @@ List all sessions
 
 Show a substrate-agnostic runtime view of in-flight sessions (tmux agent panes and ACP structured-view workers), one row each
 
-**Usage:** `aoe ps [OPTIONS]`
+**Usage:** `aoe ps [OPTIONS] [SESSION]`
+
+###### **Arguments:**
+
+* `<SESSION>` — Show one session in detail, including dead runtimes (id, id prefix, title, or path)
 
 ###### **Options:**
 
@@ -282,6 +312,10 @@ Show a substrate-agnostic runtime view of in-flight sessions (tmux agent panes a
 * `--tmux` — Show only tmux-backed sessions
 * `--acp` — Show only ACP (structured-view) workers, with their ACP-specific columns (BUILD, MODEL, CWD, SOCKET); `--json` adds `substrate`, `state`, `age_secs`, and `model` to the keys the removed `aoe acp ps` emitted, but sorts by substrate, then title, then id rather than by `started_at`. Dead and orphaned workers are hidden unless `--dead` is also passed; the worker registry is global, so with an explicit `-p` the workers of other profiles surface as orphans (also hidden without `--dead`)
 * `--dead` — Include dead sessions and orphaned substrate entries (hidden by default)
+* `--watch` — Redraw continuously until Ctrl-C; with `--json`, print one compact JSON array per line instead of clearing the screen
+* `--interval <INTERVAL>` — Seconds between `--watch` redraws
+
+  Default value: `2`
 
 
 
@@ -329,7 +363,9 @@ Remove a session
 
 ###### **Options:**
 
-* `--delete-worktree` — Delete worktree directory (default: keep worktree)
+* `--delete-worktree` — With --purge, delete the worktree directory (default: keep it).
+
+   Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless another session uses it.
 * `--delete-branch` — Delete git branch after worktree removal (default: per config)
 * `--force` — Force worktree removal even with untracked/modified files
 * `--keep-container` — Keep container instead of deleting it (default: delete per config)
@@ -360,6 +396,8 @@ Send a message to a running agent session
 ## `aoe status`
 
 Show session status summary
+
+JSON takes precedence over quiet, which takes precedence over verbose.
 
 **Usage:** `aoe status [OPTIONS]`
 
@@ -399,7 +437,9 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `restart` — Restart session (or all sessions with `--all`)
 * `attach` — Attach to session interactively
 * `show` — Show session details
+* `wait` — Block until a session's agent activity status matches one of the `--until` values. Exits 0 on a match, 124 on timeout (like `timeout(1)`), and 1 if the session stops. Tmux sessions only
 * `rename` — Rename a session
+* `move` — Move sessions to another profile. Sessions that look active when the command starts are refused; one that starts mid-batch can still move. Each keeps its title, group and worktree; the target profile's config applies from the next start
 * `set-worktree-name` — Edit a managed worktree session's workdir directory name (and, optionally, its git branch). Moves the worktree directory in place; the session must not be running. See #1723
 * `capture` — Capture tmux pane output
 * `current` — Auto-detect current session
@@ -460,6 +500,8 @@ Restart session (or all sessions with `--all`)
 * `--parallel <PARALLEL>` — Concurrency cap for `--all`. Restarting many sandboxed sessions in parallel pressures dockerd, so the default is intentionally modest. Ignored when `--all` is not set
 
   Default value: `3`
+* `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
+* `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
 
 
 
@@ -491,6 +533,28 @@ Show session details
 
 
 
+## `aoe session wait`
+
+Block until a session's agent activity status matches one of the `--until` values. Exits 0 on a match, 124 on timeout (like `timeout(1)`), and 1 if the session stops. Tmux sessions only
+
+**Usage:** `aoe session wait [OPTIONS] --until <UNTIL> <IDENTIFIER>`
+
+###### **Arguments:**
+
+* `<IDENTIFIER>` — Session ID or title
+
+###### **Options:**
+
+* `--until <UNTIL>` — Activity status to wait for; repeat to accept any of several
+
+  Possible values: `running`, `waiting`, `idle`, `error`
+
+* `--timeout <TIMEOUT>` — Give up after this many milliseconds
+
+  Default value: `300000`
+
+
+
 ## `aoe session rename`
 
 Rename a session
@@ -507,6 +571,22 @@ Rename a session
 * `-g`, `--group <GROUP>` — New group for the session (empty string to ungroup)
 * `--rename-branch` — When the session is tied (session.tie_workdir_to_name) and an aoe-managed worktree, also rename the underlying git branch to match. Off by default; ignored for untied / non-worktree sessions
 * `--branch <BRANCH>` — Rename the Git branch without moving the worktree directory
+
+
+
+## `aoe session move`
+
+Move sessions to another profile. Sessions that look active when the command starts are refused; one that starts mid-batch can still move. Each keeps its title, group and worktree; the target profile's config applies from the next start
+
+**Usage:** `aoe session move --to-profile <TO_PROFILE> <IDENTIFIERS>...`
+
+###### **Arguments:**
+
+* `<IDENTIFIERS>` — Session IDs or titles to move
+
+###### **Options:**
+
+* `--to-profile <TO_PROFILE>` — Destination profile; it must already exist
 
 
 
@@ -590,7 +670,7 @@ Set the resume target for a session; an agent whose exact native resume AoE cann
 
 ###### **Options:**
 
-* `--store <STORE>` — Assert the native store: a Claude store directory, or a Pi/OMP transcript file
+* `--store <STORE>` — Assert the native store: the Claude config root (the directory containing `projects/`), or a Pi/OMP transcript file
 
 
 
@@ -836,6 +916,7 @@ Manage plugins (list, info, enable, disable, install, update, uninstall)
 
 * `list` — List every known plugin with version, validation, and state
 * `info` — Show one plugin's manifest details
+* `logs` — Print the path of a plugin worker's most recent log
 * `enable` — Enable a plugin's contributions
 * `disable` — Disable a plugin; its settings stay on disk for re-enabling
 * `install` — Install an external plugin from a `gh:owner/repo[@ref]` slug or a local directory. With no `@ref`, installs the repo's latest release; an explicit `@ref` installs unverified, un-audited code. Community plugins run at your own risk
@@ -864,6 +945,18 @@ Show one plugin's manifest details
 ###### **Arguments:**
 
 * `<ID>` — Plugin id, e.g. `aoe.web`
+
+
+
+## `aoe plugin logs`
+
+Print the path of a plugin worker's most recent log
+
+**Usage:** `aoe plugin logs <ID>`
+
+###### **Arguments:**
+
+* `<ID>` — Plugin id
 
 
 
@@ -904,6 +997,7 @@ Install an external plugin from a `gh:owner/repo[@ref]` slug or a local director
 ###### **Options:**
 
 * `--yes` — Grant all requested capabilities without prompting
+* `--dev` — Install a local directory as a dev plugin: it may claim a reserved `aoe.*` / `agent-of-empires.*` id, is never featured, and is refused under `aoe serve --remote`
 
 
 
@@ -1103,7 +1197,7 @@ Add a project to the registry
 
   Possible values: `global`, `profile`
 
-* `--allow-override` — Allow registering this path even if it already exists in the other scope. Without this flag the command errors when the same canonical path is already registered globally (when adding to profile) or in any profile (when adding globally). When override is allowed and both scopes hold the same path, the profile entry shadows the global one
+* `--allow-override` — Allow the same canonical path in the global and selected profile scopes. The profile entry shadows the global entry in merged views
 * `--base-branch <BASE_BRANCH>` — Default base branch for new worktree branches created against this project, whether it is the launch repo or an extra repo in a multi-repo workspace. An explicit session base wins; when omitted, falls back to the global/profile `worktree.default_base_branch`, then the repo's detected default branch
 
 
@@ -1430,6 +1524,10 @@ Inspect the effective MCP server set (provenance, conflicts, drift)
 ###### **Subcommands:**
 
 * `list` — List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config
+* `add` — Add an AoE-owned MCP server to the global mcp.json
+* `edit` — Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
+* `remove` — Remove an AoE-owned MCP server
+* `config` — Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
 
 
 
@@ -1443,6 +1541,75 @@ List the merged effective MCP server set with provenance, plus any conflicts and
 
 * `--agent <AGENT>` — Agent whose effective set to resolve. Defaults to the configured default tool. MCP forwarding is per-agent because the agent-native layer differs
 * `--json` — Output machine-readable JSON instead of a table
+
+
+
+## `aoe mcp add`
+
+Add an AoE-owned MCP server to the global mcp.json
+
+**Usage:** `aoe mcp add [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name (letters, digits, '.', '_', '-')
+
+###### **Options:**
+
+* `--transport <TRANSPORT>`
+
+  Default value: `stdio`
+
+  Possible values: `stdio`, `http`, `sse`
+
+* `--command <COMMAND>` — Executable to run (stdio only)
+* `--arg <ARGS>` — Argument for the command; repeat for several (stdio only)
+* `--env <ENV>` — Environment variable as KEY=VALUE; repeatable (stdio only)
+* `--url <URL>` — Server URL (http and sse only)
+* `--header <HEADER>` — Request header as KEY=VALUE; repeatable (http and sse only)
+
+
+
+## `aoe mcp edit`
+
+Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
+
+**Usage:** `aoe mcp edit [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Name of the AoE-owned server to edit. Its transport cannot change; remove and add instead
+
+###### **Options:**
+
+* `--command <COMMAND>` — Replace the executable (stdio only)
+* `--arg <ARGS>` — Replace all arguments; repeat for several (stdio only)
+* `--clear-args` — Remove all arguments (stdio only)
+* `--env <ENV>` — Set an environment variable as KEY=VALUE; repeatable (stdio only)
+* `--unset-env <UNSET_ENV>` — Remove an environment variable by name; repeatable (stdio only)
+* `--url <URL>` — Replace the URL (http and sse only)
+* `--header <HEADER>` — Set a header as KEY=VALUE; repeatable (http and sse only)
+* `--unset-header <UNSET_HEADER>` — Remove a header by name; repeatable (http and sse only)
+
+
+
+## `aoe mcp remove`
+
+Remove an AoE-owned MCP server
+
+**Usage:** `aoe mcp remove <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Name of the AoE-owned server to remove
+
+
+
+## `aoe mcp config`
+
+Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
+
+**Usage:** `aoe mcp config`
 
 
 
@@ -1608,7 +1775,8 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 ###### **Options:**
 
-* `--port <PORT>` — Port to listen on (default: 8080; debug builds default to 8081 so a `cargo run` instance does not collide with an installed release `aoe`)
+* `--core-only` — Serve the private local API without opening TCP or a dashboard
+* `--port <PORT>` — Port to listen on. Falls back to the `AOE_SERVE_PORT` environment variable, then `[serve] port` in config.toml, then 8080 (debug builds default to 8081 so a `cargo run` instance does not collide with an installed release `aoe`)
 * `--host <HOST>` — Host/IP to bind to (use 0.0.0.0 for LAN/VPN access)
 
   Default value: `127.0.0.1`
@@ -1617,8 +1785,9 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
   Possible values: `token`, `passphrase`, `none`
 
 * `--no-auth` — Disable authentication (only allowed with localhost binding). Alias for --auth=none
-* `--behind-proxy` — Mark this server as sitting behind a reverse proxy that terminates TLS upstream. Sets cookies as `; Secure` and trusts the `X-Forwarded-For` / `cf-connecting-ip` headers from loopback peers. Does NOT auto-spawn a tunnel (unlike --remote). Required when --auth=passphrase or --auth=none is combined with a non-loopback bind
-* `--allowed-host <HOST>` — Extra `Host` header value to accept (repeatable). The DNS-rebinding gate trusts loopback, any routable IP literal (LAN/tailnet IPs can't be rebound), and a non-wildcard `--host` by default; add a HOSTNAME or mDNS name here when serving behind a reverse proxy, a custom tunnel, or by name when binding `0.0.0.0` (access by IP needs no flag). Auto-injected tunnel hosts (`--remote`) need no flag
+* `--behind-proxy` — Mark this server as sitting behind a reverse proxy that terminates TLS upstream. Sets cookies as `; Secure` and trusts the `X-Forwarded-For` header from loopback peers. Does NOT auto-spawn a tunnel (unlike --remote). Required when --auth=passphrase or --auth=none is combined with a non-loopback bind
+* `--dangerously-allow-plaintext-remote` — Accept plain HTTP from non-loopback peers. By default the server answers those with 426 before authentication: bearer tokens and passphrases would cross the network in the clear. A TLS proxy or tunnel in front of a loopback listener (`--behind-proxy`, `--remote`) needs no opt-out. This applies to this bind only, is never inferred from the address, and is logged at every start
+* `--allowed-host <HOST>` — Extra `Host` header value to accept (repeatable). The DNS-rebinding gate trusts loopback, any routable IP-literal `Host` (LAN/tailnet IPs can't be rebound), and a non-wildcard `--host` by default. A browser `Origin` is accepted without `--allowed-origin` only when it is allowlisted or has the exact same authority as `Host`; add a HOSTNAME or mDNS name here when serving behind a reverse proxy, a custom tunnel, or by name when binding `0.0.0.0` (access by IP needs no flag). Auto-injected tunnel hosts (`--remote`) need no flag
 * `--allowed-origin <ORIGIN>` — Extra browser `Origin` to accept (repeatable, full origin `scheme://host[:port]`, e.g. `https://aoe.example.com:8443`). Needed only for a reverse proxy on a nonstandard port; standard 80/443 origins for `--allowed-host` entries are derived automatically
 * `--read-only` — Read-only mode: view terminals but cannot send keystrokes
 * `--cityhall` — CityHall client mode: a locked-down, composer-first dashboard for non-technical users (structured view only; no terminal/diff/project management). Equivalent to `AOE_CITYHALL_MODE=1`; the flag is what the daemon replays to its restart child so the mode survives `aoe update` and `aoe serve --restart`. See #7
@@ -1628,12 +1797,60 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 * `--tunnel-url <TUNNEL_URL>` — Hostname for a named tunnel (e.g., aoe.example.com)
 * `--daemon` — Run as a background daemon (detach from terminal)
 * `--stop` — Stop a running daemon
-* `--status` — Print the running daemon's PID, mode, URLs, and log path. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
+* `--status` — Print the local daemon's PID, mode, URLs, and log path. With `AOE_DAEMON_URL` set, report the remote daemon's reachability and token state instead. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
 
    `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--remote`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
 * `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
 * `--open` — Open the dashboard URL in the default browser once the server is ready. Ignored in a build with no dashboard bundle, under --daemon or --remote, and whenever no browser the user could see is reachable (see `tui::open_url`): over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides the check on platforms whose launcher reads it, which excludes macOS
-* `--restart` — Restart a running `aoe serve` daemon, replaying the host, port, mode, and auth it was launched with (read from `serve.launch`). The passphrase is recalled from `serve.passphrase` or `AOE_SERVE_PASSPHRASE` before the old daemon is stopped, so a passphrase-protected daemon is never left down. Incompatible with the flags that would change the daemon's bind config: that config comes from the persisted launch state
+* `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
+* `--rollback` — Restore the retained managed launch, including a core replaced by the dashboard
+
+
+
+## `aoe daemon`
+
+Control the background aoe daemon; each verb is the matching `aoe serve` flag (`--daemon`, `--stop`, `--status`, `--restart`)
+
+**Usage:** `aoe daemon <COMMAND>`
+
+###### **Subcommands:**
+
+* `start` — Start the daemon in the background (`aoe serve --daemon`)
+* `stop` — Stop the running daemon (`aoe serve --stop`)
+* `status` — Print the daemon's PID, mode, URLs and log path, or remote reachability with `AOE_DAEMON_URL` (`aoe serve --status`)
+* `restart` — Restart the daemon with its persisted launch config (`aoe serve --restart`)
+
+
+
+## `aoe daemon start`
+
+Start the daemon in the background (`aoe serve --daemon`)
+
+**Usage:** `aoe daemon start`
+
+
+
+## `aoe daemon stop`
+
+Stop the running daemon (`aoe serve --stop`)
+
+**Usage:** `aoe daemon stop`
+
+
+
+## `aoe daemon status`
+
+Print the daemon's PID, mode, URLs and log path, or remote reachability with `AOE_DAEMON_URL` (`aoe serve --status`)
+
+**Usage:** `aoe daemon status`
+
+
+
+## `aoe daemon restart`
+
+Restart the daemon with its persisted launch config (`aoe serve --restart`)
+
+**Usage:** `aoe daemon restart`
 
 
 
@@ -1658,8 +1875,9 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 
 ###### **Subcommands:**
 
-* `doctor` — Verify the structured view can start: Node runtime, configured agents, provider auth (claude login)
+* `doctor` — Verify the structured view can start: Node runtime, configured agents, provider auth (claude auth login)
 * `agents` — List configured agents (claude-code, aoe-agent, etc.)
+* `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
 * `kill` — SIGKILL the runner, then settle its native workers
@@ -1668,18 +1886,20 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `history` — Print the persisted transcript for an agent session
 * `status` — Print live status for an agent session: highest/lowest seq, and whether the on-disk retention window has truncated history
 * `prompt` — Send a prompt to an agent session's agent
+* `set-option` — Set a config option (model, mode, effort, ...) on a running agent session. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
 * `approve` — Resolve a pending approval (default: allow). Use --always for a session-scoped allow-list entry, --deny to refuse the request, and --option to answer a request that lists choices
 * `cancel` — Cancel the in-flight prompt for an agent session
 * `tail` — Stream the agent broadcast for a session to stdout as JSON lines (one frame per line). Press Ctrl-C to stop
 * `attach` — Open the TUI structured view directly for a known session id. Combine with `AOE_DAEMON_URL` (+ `AOE_DAEMON_TOKEN`, or `AOE_DAEMON_PASSPHRASE` against a `--auth=passphrase` daemon) to attach across machines without going through the home session list
 * `switch-agent` — Switch an agent session to a different ACP agent, keeping the transcript. Valid targets are built-in registry agents and any custom agent configured in `[session.agent_acp_cmd]`. The new agent starts fresh; use `aoe acp agents` to list built-in targets. Handy for returning to claude after a rate-limit handoff to codex
+* `switch-account` — Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt; otherwise it gets the usual restart wake message. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
 * `switch-provider` — Re-route a Claude session to a different LLM provider, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The model resets to the new provider's default, because model ids differ between providers
 
 
 
 ## `aoe acp doctor`
 
-Verify the structured view can start: Node runtime, configured agents, provider auth (claude login)
+Verify the structured view can start: Node runtime, configured agents, provider auth (claude auth login)
 
 **Usage:** `aoe acp doctor [OPTIONS]`
 
@@ -1700,6 +1920,23 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 List configured agents (claude-code, aoe-agent, etc.)
 
 **Usage:** `aoe acp agents`
+
+
+
+## `aoe acp lint-stream`
+
+Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
+
+**Usage:** `aoe acp lint-stream [OPTIONS] <PATH>`
+
+###### **Arguments:**
+
+* `<PATH>` — NDJSON file, or `-` for stdin
+
+###### **Options:**
+
+* `--json` — Emit findings as JSON instead of a human report
+* `--require-hello` — Fail a stream with no `_meta.aoe.proxy` hello
 
 
 
@@ -1824,6 +2061,20 @@ Send a prompt to an agent session's agent
 
 
 
+## `aoe acp set-option`
+
+Set a config option (model, mode, effort, ...) on a running agent session. The agent's own option id is the config id, e.g. `reasoning_effort`. A rejection by the agent is reported in the session's event stream, not here
+
+**Usage:** `aoe acp set-option <SESSION> <CONFIG_ID> <VALUE>`
+
+###### **Arguments:**
+
+* `<SESSION>` — Acp session id
+* `<CONFIG_ID>` — Config option id as advertised by the agent
+* `<VALUE>` — Value to select
+
+
+
 ## `aoe acp approve`
 
 Resolve a pending approval (default: allow). Use --always for a session-scoped allow-list entry, --deny to refuse the request, and --option to answer a request that lists choices
@@ -1902,6 +2153,19 @@ Switch an agent session to a different ACP agent, keeping the transcript. Valid 
 
 
 
+## `aoe acp switch-account`
+
+Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt; otherwise it gets the usual restart wake message. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
+
+**Usage:** `aoe acp switch-account <SESSION> <TOOL>`
+
+###### **Arguments:**
+
+* `<SESSION>` — Acp session id
+* `<TOOL>` — Tool name of the target account, as declared in `[session.agent_config_dir]` (e.g. `claude-b`)
+
+
+
 ## `aoe acp switch-provider`
 
 Re-route a Claude session to a different LLM provider, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The model resets to the new provider's default, because model ids differ between providers
@@ -1949,9 +2213,15 @@ Update aoe to the latest release
 
 ## `aoe migrate`
 
-Run pending data migrations now, showing progress. A sandboxed session moves its own agent store when it starts; use this to move every eligible store at once instead. Trashed and archived sessions are skipped; each moves when it is started, or restore or unarchive it and run this again
+Run pending migrations or restore complete original lifecycle authority. Stop the daemon with `aoe serve --stop` first. By default, also move eligible sandbox stores and retry deferred ownership recovery
 
-**Usage:** `aoe migrate`
+**Usage:** `aoe migrate [OPTIONS]`
+
+###### **Options:**
+
+* `--restore-purge-journal <FILE>` — Restore a complete original purge journal from a consistent application backup
+* `--restore-tool-journal <FILE>` — Restore complete original tool retirement receipts from a consistent application backup
+* `--confirm-complete-original-authority` — Attest that FILE contains all original authority, not a stale or partial copy
 
 
 

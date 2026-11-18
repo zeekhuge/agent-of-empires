@@ -52,17 +52,20 @@ async fn list_with_spec(
     .await
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let config = SpawnConfig {
+        launch_lease: None,
         wrapper_substitution: None,
         agent_key: agent.to_string(),
         tool: agent.to_string(),
         spec,
         cwd: tmp.path().to_path_buf(),
+        config_path: tmp.path().to_path_buf(),
         additional_dirs: Vec::new(),
         provider_env: Vec::new(),
         provider_routing: Vec::new(),
         host_environment,
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
@@ -72,6 +75,7 @@ async fn list_with_spec(
         source_profile: Some(profile.to_string()),
         mcp_servers: Vec::new(),
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         claude_store_pin: None,

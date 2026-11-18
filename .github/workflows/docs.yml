@@ -23,6 +23,11 @@ concurrency:
   group: "pages"
   cancel-in-progress: true
 
+env:
+  # .cargo/config.toml caps jobs at 4 for shared dev machines; CI runners are
+  # single-tenant, so use every vCPU.
+  CARGO_BUILD_JOBS: default
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,10 +38,12 @@ jobs:
         uses: ./.github/actions/rust-toolchain
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
+      - name: Build xtask
+        run: cargo build -p xtask
       - name: Generate CLI documentation
         run: cargo xtask gen-docs
 

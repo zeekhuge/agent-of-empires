@@ -92,11 +92,9 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
     views.push(("< >".to_string(), "Resize list panel".to_string()));
     other.extend(owned([
         ("n", "Next match (after search)"),
-        ("Ctrl+x", "Dismiss update bar (this session)"),
         ("Shift+drag", "Select text in preview"),
         ("Drag", "Select + copy preview (live mode)"),
         ("Click link", "Open underlined preview link or URL"),
-        ("Ctrl+K", "Command palette"),
         ("\u{1f4a1}", "Tips (badge, or Ctrl+K \u{2192} \"tips\")"),
     ]));
 
@@ -426,7 +424,15 @@ mod tests {
         // Format: (desc substring, non-strict key, strict key).
         let cases = [
             ("Diff view", "D", "Ctrl+D"),
-            ("Serve", "R", "Ctrl+R"),
+            (
+                if cfg!(feature = "web") {
+                    "Web dashboard"
+                } else {
+                    "Connections: API server"
+                },
+                "R",
+                "Ctrl+R",
+            ),
             ("Attach to terminal", "T", "Ctrl+T"),
             ("New from selection", "N", "Ctrl+N"),
             ("Projects", "p", "P"),

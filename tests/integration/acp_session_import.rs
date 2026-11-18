@@ -13,6 +13,7 @@ use crate::common::{shim_node, shim_path, shim_ready};
 
 fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
     SpawnConfig {
+        launch_lease: None,
         wrapper_substitution: None,
         agent_key: "pi".into(),
         tool: "pi".into(),
@@ -26,11 +27,13 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
             env_allowlist: None,
         },
         cwd: std::env::temp_dir(),
+        config_path: std::env::temp_dir(),
         additional_dirs: vec![],
         provider_env: env,
         provider_routing: vec![],
         host_environment: vec![],
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_effort: None,
         default_mode: None,
         default_model: None,
@@ -38,6 +41,7 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -103,7 +107,7 @@ async fn listed_session_imports_in_its_listed_cwd_and_replays_history() {
             .await
             .expect("history replay before deadline")
             .expect("event stream open");
-        if matches!(&event, Event::AgentMessageChunk { text } if text == "from history") {
+        if matches!(&event, Event::AgentMessageChunk { text, .. } if text == "from history") {
             break;
         }
     }

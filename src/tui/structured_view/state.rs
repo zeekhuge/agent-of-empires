@@ -13,9 +13,10 @@ use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
 use super::slash;
-use crate::acp::client::{DaemonEndpoint, HttpClient, PluginCommandView, WsHandle};
+use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
+use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptEntry;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
@@ -140,6 +141,9 @@ pub struct ChoicePicker {
 pub enum ChoicePurpose {
     /// Accepting POSTs `session/set_mode` with the chosen mode id.
     Mode,
+    /// Accepting POSTs `session/set_config_option` with the row's
+    /// `<config_id>=<value>`, flipping a Fast mode / Ultracode toggle.
+    Toggle,
     /// A numbered plugin-link picker: the option `value` is the URL to open.
     /// Shown when an `open-ui-link` chord resolves to more than one link.
     OpenLink,
@@ -636,7 +640,7 @@ impl StructuredViewState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::client::Source;
+    use crate::daemon::Source;
 
     fn test_state(ws: Option<WsHandle>) -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -730,6 +734,7 @@ mod tests {
             name: name.to_string(),
             description: String::new(),
             accepts_input: false,
+            input_hint: None,
         }
     }
 

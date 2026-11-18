@@ -12,10 +12,9 @@ use std::time::Instant;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
-use super::DialogResult;
+use super::{cycle_focus, DialogResult};
 use crate::containers;
 use crate::session::config::profile_config::resolve_config_or_warn;
-use crate::session::config::repo_config::HookProgress;
 use crate::session::config::{load_config, update_app_state, DefaultTerminalMode, SandboxConfig};
 #[cfg(test)]
 use crate::session::Config;
@@ -38,8 +37,10 @@ const WT_NAME_FIELD: usize = 0;
 const WT_NEW_BRANCH_FIELD: usize = 1;
 const WT_BASE_BRANCH_FIELD: usize = 2;
 const WT_EXTRA_REPOS_FIELD: usize = 3;
+const WT_WORKSPACE_FIELD: usize = 4;
 const SANDBOX_IMAGE_FIELD: usize = 0;
 const SANDBOX_ENV_FIELD: usize = 1;
+const SANDBOX_HOOK_ENV_FIELD: usize = 2;
 
 pub(super) const FIELD_HELP: &[FieldHelp] = &[
     FieldHelp {
@@ -75,7 +76,7 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
     FieldHelp {
         name: "Worktree",
         description:
-            "Create a git worktree (Ctrl+P to configure name, branch mode, and extra repos)",
+            "Create a git worktree (Ctrl+P to configure name, branch mode, extra repos, and workspace)",
     },
     FieldHelp {
         name: "Sandbox",
@@ -90,12 +91,17 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Env vars: bare KEY passes host value, KEY=VALUE sets explicitly",
     },
     FieldHelp {
+        name: "Host hook env",
+        description: "Env for the host before_start hook only; never enters the container",
+    },
+    FieldHelp {
         name: "Group",
         description: "Optional grouping for organization (Ctrl+P to browse existing groups)",
     },
 ];
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct NewSessionData {
     pub profile: String,
     pub title: String,
@@ -109,11 +115,15 @@ pub struct NewSessionData {
     /// `None` falls back to the repository's default branch.
     pub base_branch: Option<String>,
     pub extra_repo_paths: Vec<String>,
+    /// Create the worktree inside a workspace directory even with no extra repos.
+    pub workspace: bool,
     pub sandbox: bool,
     pub sandbox_image: String,
     pub yolo_mode: bool,
     /// Container env: `KEY` passes through from the host, `KEY=VALUE` sets.
     pub extra_env: Vec<String>,
+    /// Env for the host `before_start` hook only; never enters the container.
+    pub hook_env: Vec<String>,
     pub extra_args: String,
     pub command_override: String,
     /// Provision a fresh `<app_dir>/scratch/<id>/` directory. Mutually
@@ -148,14 +158,20 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
             sandbox_image: data.sandbox_image,
             yolo_mode: data.yolo_mode,
             extra_env: data.extra_env,
+            before_start_hook_env: data.hook_env,
             extra_args: data.extra_args,
             command_override: data.command_override,
             extra_repo_paths: data.extra_repo_paths,
+            workspace: data.workspace,
             // The dialog collects one base for the whole session; per-repo
             // bases are a CLI and web-wizard input.
             repo_base_branches: Vec::new(),
             scratch: data.scratch,
             fork_seed: data.fork_seed,
+            generated_name: false,
+            no_submodules: false,
+            tie_workdir_to_name: false,
+            worktree_path_id: None,
         }
     }
 }
@@ -195,7 +211,7 @@ pub struct NewSessionDialog {
     pub(super) yolo_mode: bool,
     pub(super) yolo_mode_default: bool,
     pub(super) structured_enabled: bool,
-    /// Configured opening state (`acp.default_new_session_view`), re-applied
+    /// Configured opening state (`acp.structured_view`), re-applied
     /// when a tool change makes the structured view available again.
     pub(super) structured_default: bool,
     /// The user's own toggle choice, restored instead of the configured
@@ -205,7 +221,15 @@ pub struct NewSessionDialog {
     /// every tool or profile change. Gates the Structured field's visibility
     /// like `has_yolo` / `has_sandbox`.
     pub(super) structured_capable: bool,
+    /// The profile's custom-agent maps, which decide whether a custom tool always
+    /// runs in Yolo mode in the chosen view.
+    pub(super) agent_acp_cmd: std::collections::HashMap<String, String>,
+    pub(super) agent_detect_as: std::collections::HashMap<String, String>,
+    pub(super) custom_agents: std::collections::HashMap<String, String>,
+    pub(super) agent_command_override: std::collections::HashMap<String, String>,
     pub(super) workspace_repos: Vec<String>,
+    /// Workspace toggle in the worktree overlay; extra repos force a workspace regardless.
+    pub(super) workspace: bool,
     pub(super) workspace_repos_expanded: bool,
     pub(super) workspace_repo_selected_index: usize,
     pub(super) workspace_repo_editing_input: Option<Input>,
@@ -213,7 +237,7 @@ pub struct NewSessionDialog {
     pub(super) workspace_repo_ghost: Option<path_input::PathGhostCompletion>,
     pub(super) workspace_repo_dir_picker_active: bool,
     pub(super) worktree_config_mode: bool,
-    /// Focused field within the worktree config overlay (0=name, 1=new_branch, 2=extra_repos)
+    /// Focused field within the worktree config overlay, one of the `WT_*` consts.
     pub(super) worktree_config_focused_field: usize,
     /// Session env: `KEY` passes through, `KEY=VALUE` sets.
     pub(super) extra_env: Vec<String>,
@@ -224,6 +248,7 @@ pub struct NewSessionDialog {
     pub(super) env_selected_index: usize,
     pub(super) env_editing_input: Option<Input>,
     pub(super) env_adding_new: bool,
+    pub(super) hook_env: HookEnvList,
     pub(super) inherited_settings: Vec<(String, String)>,
     pub(super) sandbox_config_mode: bool,
     pub(super) sandbox_focused_field: usize,
@@ -243,10 +268,6 @@ pub struct NewSessionDialog {
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
     pub(super) show_help: bool,
-    pub(super) loading: bool,
-    pub(super) has_hooks: bool,
-    pub(super) current_hook: Option<String>,
-    pub(super) hook_output: Vec<String>,
     pub(super) path_invalid_flash_until: Option<Instant>,
     /// Ghost text completion for the path field (fish-shell style).
     path_ghost: Option<PathGhostCompletion>,
@@ -279,6 +300,16 @@ pub struct NewSessionDialog {
     /// Rows the pointer can highlight on the visible panel, rebuilt per frame.
     pub(super) hover_rects: Vec<ratatui::layout::Rect>,
     pub(super) hover: HoverState,
+}
+
+/// Editor state for the host-hook-only env list.
+#[derive(Default)]
+pub(super) struct HookEnvList {
+    pub(super) entries: Vec<String>,
+    pub(super) expanded: bool,
+    pub(super) selected_index: usize,
+    pub(super) editing_input: Option<Input>,
+    pub(super) adding_new: bool,
 }
 
 /// Key handling shared by the editable lists.
@@ -378,7 +409,7 @@ fn project_overrides(
 
 /// Key identifying a typed path the way the registry lookup does.
 fn path_key(path: &str) -> String {
-    crate::session::projects::canonical_key(&path_input::expand_tilde(path.trim()))
+    crate::session::projects::canonical_key(path_input::expand_tilde(path.trim()))
 }
 
 /// What the registry says about the form's project.
@@ -393,8 +424,8 @@ const OVERRIDES_UNRESOLVED_ERROR: &str = "Could not load this project's settings
 /// Whether `tool` can back a structured-view (ACP) session, judged against
 /// the resolved config.
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
-    // Opt-in setting, shared with `session_switch_view_target`.
-    config.acp.offer_structured_in_new_session
+    // Shared with `session_switch_view_target`.
+    config.acp.structured_view.is_offered()
         && crate::session::builder::structured::tool_acp_capable(tool, config)
 }
 
@@ -447,6 +478,25 @@ pub(super) struct FieldIndices {
 impl FieldIndices {
     /// Stands in for a field the current layout hides.
     pub const ABSENT: usize = usize::MAX;
+
+    /// Where the row at `index` in the `before` layout sits now, or `None` if it is hidden.
+    fn follow(&self, before: &FieldIndices, index: usize) -> Option<usize> {
+        [
+            (before.profile, self.profile),
+            (before.path, self.path),
+            (before.title, self.title),
+            (before.tool, self.tool),
+            (before.structured, self.structured),
+            (before.yolo, self.yolo),
+            (before.worktree, self.worktree),
+            (before.sandbox, self.sandbox),
+            (before.group, self.group),
+        ]
+        .into_iter()
+        .find(|(old, _)| *old == index)
+        .map(|(_, new)| new)
+        .filter(|new| *new != Self::ABSENT)
+    }
 }
 
 impl NewSessionDialog {
@@ -514,8 +564,7 @@ impl NewSessionDialog {
             .unwrap_or_default();
         let command_override_value = config.session.resolve_tool_command(selected_tool);
         let structured_capable = compute_structured_capable(selected_tool, &config);
-        let structured_default = config.acp.default_new_session_view
-            == crate::session::config::NewSessionView::Structured;
+        let structured_default = config.acp.structured_view.starts_structured();
 
         let (extra_env, inherited_settings) = if sandbox_enabled {
             let inherited = build_inherited_settings(&config.sandbox);
@@ -558,6 +607,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled,
+            workspace: config.worktree.workspace_by_default,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved,
@@ -583,12 +633,17 @@ impl NewSessionDialog {
             structured_default,
             structured_choice: None,
             structured_capable,
+            agent_acp_cmd: config.session.agent_acp_cmd.clone(),
+            agent_detect_as: config.session.agent_detect_as.clone(),
+            custom_agents: config.session.custom_agents.clone(),
+            agent_command_override: config.session.agent_command_override.clone(),
             extra_env,
             extra_env_overridden: false,
             env_list_expanded: false,
             env_selected_index: 0,
             env_editing_input: None,
             env_adding_new: false,
+            hook_env: HookEnvList::default(),
             inherited_settings,
             sandbox_config_mode: false,
             sandbox_focused_field: 0,
@@ -598,10 +653,6 @@ impl NewSessionDialog {
             command_override: Input::new(command_override_value),
             error_message: None,
             show_help: false,
-            loading: false,
-            has_hooks: false,
-            current_hook: None,
-            hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
             group_ghost: None,
@@ -624,6 +675,9 @@ impl NewSessionDialog {
         self.path = Input::new(path);
         if !self.extra_env_overridden {
             self.reload_config_defaults();
+        } else {
+            let config = self.resolve_config_for_path(self.selected_profile());
+            self.refresh_path_agent_config(&config);
         }
     }
 
@@ -667,17 +721,30 @@ impl NewSessionDialog {
             return;
         }
         self.tool_index = index;
-        if self.selected_tool_always_yolo() {
-            self.yolo_mode = true;
-        } else {
-            self.yolo_mode = self.yolo_mode_default;
-        }
         if self.selected_tool_host_only() {
             self.sandbox_enabled = false;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
         self.reload_tool_config();
+        self.reset_yolo();
+    }
+
+    fn reset_yolo(&mut self) {
+        self.yolo_mode = self.yolo_mode_default
+            || (self.selected_tool_always_yolo()
+                && (self.structured_enabled || self.selected_declared_agent().is_none()));
+    }
+
+    /// The Yolo choice resets only when the view moves the session onto or off an
+    /// always-Yolo agent.
+    fn set_structured(&mut self, enabled: bool) {
+        let was_locked = self.selected_tool_always_yolo();
+        self.structured_enabled = enabled;
+        self.structured_choice = Some(enabled);
+        if self.selected_tool_always_yolo() != was_locked {
+            self.reset_yolo();
+        }
     }
 
     /// Carry a session's agent, view and sandbox, each only as far as this form allows.
@@ -692,8 +759,7 @@ impl NewSessionDialog {
 
     fn inherit_modes(&mut self, structured: bool, sandboxed: bool) {
         if self.structured_capable {
-            self.structured_enabled = structured;
-            self.structured_choice = Some(structured);
+            self.set_structured(structured);
         }
         if sandboxed && self.docker_available && !self.selected_tool_host_only() {
             self.set_sandbox_enabled(true);
@@ -714,6 +780,7 @@ impl NewSessionDialog {
             self.extra_env_overridden = false;
             self.env_list_expanded = false;
             self.env_editing_input = None;
+            self.hook_env = HookEnvList::default();
             self.inherited_settings.clear();
             self.sandbox_config_mode = false;
         }
@@ -728,6 +795,20 @@ impl NewSessionDialog {
     #[cfg(test)]
     pub fn path_value(&self) -> &str {
         self.path.value()
+    }
+
+    #[cfg(test)]
+    pub fn focus_group(&mut self) {
+        self.focused_field = self.field_indices().group;
+    }
+
+    #[cfg(test)]
+    pub fn group_picker_items(&self) -> Vec<String> {
+        self.group_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]
@@ -771,38 +852,10 @@ impl NewSessionDialog {
             .unwrap_or("")
     }
 
-    pub fn push_hook_progress(&mut self, progress: HookProgress) {
-        match progress {
-            HookProgress::Started(cmd) => {
-                self.current_hook = Some(cmd);
-            }
-            HookProgress::Output(line) => {
-                self.hook_output.push(line);
-            }
-        }
-    }
-
-    pub fn set_loading(&mut self, loading: bool) {
-        self.loading = loading;
-        if loading {
-            self.error_message = None;
-        }
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.loading
-    }
-
     /// Advance dialog timers (spinner and transient highlights).
     /// Returns true when visual state changed and the UI should redraw.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
-
-        if self.loading {
-            // rattles computes the frame from elapsed time; just redraw.
-            changed = true;
-        }
-
         if let Some(until) = self.path_invalid_flash_until {
             if Instant::now() >= until {
                 self.path_invalid_flash_until = None;
@@ -836,12 +889,13 @@ impl NewSessionDialog {
             return;
         }
         let profile = self.selected_profile().to_string();
+        let config = self.resolve_config_for_path(&profile);
+        self.refresh_path_agent_config(&config);
         // Unknown overrides leave the toggles alone: a guess could disable a sandbox the project asks for.
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
         let host_only = self.selected_tool_host_only();
-        let config = self.resolve_config_for_path(&profile);
         if !self.worktree_dirty {
             let on = overrides
                 .as_ref()
@@ -921,6 +975,33 @@ impl NewSessionDialog {
         }
     }
 
+    /// A path's repo config changes the agent only through `agent_detect_as`. When it does,
+    /// re-read whether the agent can run structured and re-check the Yolo lock.
+    fn refresh_path_agent_config(&mut self, config: &crate::session::Config) {
+        if config.session.agent_detect_as == self.agent_detect_as
+            && config.session.custom_agents == self.custom_agents
+            && config.session.agent_command_override == self.agent_command_override
+        {
+            return;
+        }
+        let was_locked = self.selected_tool_always_yolo();
+        let before = self.field_indices();
+        self.agent_detect_as = config.session.agent_detect_as.clone();
+        self.custom_agents = config.session.custom_agents.clone();
+        self.agent_command_override = config.session.agent_command_override.clone();
+        self.structured_capable = !self.terminal_fork()
+            && compute_structured_capable(&self.available_tools[self.tool_index], config);
+        self.apply_structured_default();
+        if self.selected_tool_always_yolo() != was_locked {
+            self.reset_yolo();
+        }
+        // Rows above focus can appear or vanish, so keep focus on its row, or its slot if hidden.
+        let after = self.field_indices();
+        self.focused_field = after
+            .follow(&before, self.focused_field)
+            .unwrap_or(self.focused_field.min(after.count - 1));
+    }
+
     fn refresh_inherited_sandbox_settings(&mut self) {
         if !self.sandbox_enabled || self.extra_env_overridden {
             return;
@@ -931,15 +1012,63 @@ impl NewSessionDialog {
     }
 
     fn selected_tool_always_yolo(&self) -> bool {
-        let tool_name = &self.available_tools[self.tool_index];
-        crate::agents::get_agent(tool_name)
-            .and_then(|a| a.yolo.as_ref())
-            .is_some_and(|y| matches!(y, crate::agents::YoloMode::AlwaysYolo))
+        let view = if self.structured_enabled {
+            crate::session::View::Structured
+        } else {
+            crate::session::View::Terminal
+        };
+        if view == crate::session::View::Terminal {
+            if let Some(agent) = self.selected_declared_agent() {
+                return agent
+                    .contribution()
+                    .launch
+                    .as_ref()
+                    .and_then(|launch| launch.yolo.as_ref())
+                    .is_some_and(|mode| {
+                        matches!(
+                            mode,
+                            aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always
+                        )
+                    });
+            }
+        }
+        crate::acp::runs_always_yolo(
+            &self.available_tools[self.tool_index],
+            view,
+            &self.agent_acp_cmd,
+            &self.agent_detect_as,
+        )
     }
 
     fn selected_tool_host_only(&self) -> bool {
         let tool_name = &self.available_tools[self.tool_index];
         crate::agents::get_agent(tool_name).is_some_and(|a| a.host_only)
+            || self.selected_declared_agent().is_some_and(|agent| {
+                agent
+                    .contribution()
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.host_only)
+            })
+    }
+
+    fn selected_declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        let tool = &self.available_tools[self.tool_index];
+        if self
+            .agent_command_override
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return None;
+        }
+        crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            tool,
+            self.custom_agents
+                .iter()
+                .filter(|(_, command)| !command.trim().is_empty())
+                .map(|(name, _)| name.as_str()),
+        )
     }
 
     /// Index of the path field, which precedes title. Shifts by one when the
@@ -1000,8 +1129,7 @@ impl NewSessionDialog {
 
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
-        self.structured_default = config.acp.default_new_session_view
-            == crate::session::config::NewSessionView::Structured;
+        self.structured_default = config.acp.structured_view.starts_structured();
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
         // scratch session belongs to no project, so a retained path's overrides do not apply.
         self.overrides_resolved_for = None;
@@ -1019,6 +1147,7 @@ impl NewSessionDialog {
             .and_then(|o| o.worktree_enabled)
             .unwrap_or(config.worktree.enabled)
             && !self.selected_tool_host_only();
+        self.workspace = config.worktree.workspace_by_default;
         self.worktree_dirty = false;
         self.sandbox_dirty = false;
 
@@ -1050,12 +1179,17 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(selected_tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(selected_tool, &config);
+        self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
+        self.agent_detect_as = config.session.agent_detect_as.clone();
+        self.custom_agents = config.session.custom_agents.clone();
+        self.agent_command_override = config.session.agent_command_override.clone();
         self.apply_structured_default();
         self.tool_config_mode = false;
         self.tool_config_focused_field = 0;
 
         self.env_list_expanded = false;
         self.env_editing_input = None;
+        self.hook_env = HookEnvList::default();
         self.sandbox_config_mode = false;
         self.sandbox_focused_field = 0;
         self.worktree_config_mode = false;
@@ -1089,6 +1223,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled: config.worktree.enabled,
+            workspace: config.worktree.workspace_by_default,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved: false,
@@ -1114,12 +1249,17 @@ impl NewSessionDialog {
             structured_default: false,
             structured_choice: None,
             structured_capable: false,
+            agent_acp_cmd: config.session.agent_acp_cmd.clone(),
+            agent_detect_as: config.session.agent_detect_as.clone(),
+            custom_agents: config.session.custom_agents.clone(),
+            agent_command_override: config.session.agent_command_override.clone(),
             extra_env: Vec::new(),
             extra_env_overridden: false,
             env_list_expanded: false,
             env_selected_index: 0,
             env_editing_input: None,
             env_adding_new: false,
+            hook_env: HookEnvList::default(),
             inherited_settings: Vec::new(),
             sandbox_config_mode: false,
             sandbox_focused_field: 0,
@@ -1129,10 +1269,6 @@ impl NewSessionDialog {
             command_override: Input::default(),
             error_message: None,
             show_help: false,
-            loading: false,
-            has_hooks: false,
-            current_hook: None,
-            hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
             group_ghost: None,
@@ -1171,6 +1307,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled: false,
+            workspace: false,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved: false,
@@ -1198,12 +1335,17 @@ impl NewSessionDialog {
             structured_default: false,
             structured_choice: None,
             structured_capable: false,
+            agent_acp_cmd: Default::default(),
+            agent_detect_as: Default::default(),
+            custom_agents: Default::default(),
+            agent_command_override: Default::default(),
             extra_env: Vec::new(),
             extra_env_overridden: false,
             env_list_expanded: false,
             env_selected_index: 0,
             env_editing_input: None,
             env_adding_new: false,
+            hook_env: HookEnvList::default(),
             inherited_settings: Vec::new(),
             sandbox_config_mode: false,
             sandbox_focused_field: 0,
@@ -1213,10 +1355,6 @@ impl NewSessionDialog {
             command_override: Input::default(),
             error_message: None,
             show_help: false,
-            loading: false,
-            has_hooks: false,
-            current_hook: None,
-            hook_output: Vec::new(),
             path_invalid_flash_until: None,
             path_ghost: None,
             group_ghost: None,
@@ -1233,10 +1371,6 @@ impl NewSessionDialog {
             hover_rects: Vec::new(),
             hover: HoverState::default(),
         }
-    }
-
-    pub fn set_error(&mut self, error: String) {
-        self.error_message = Some(error);
     }
 }
 
@@ -1306,9 +1440,15 @@ impl NewSessionDialog {
             return Some(self.handle_confirm_create_dir_key(KeyEvent::from(KeyCode::Char(key))));
         }
 
-        let hit_field = super::hit(&self.focusable_rects, col, row)?;
+        let mut hit_field = super::hit(&self.focusable_rects, col, row)?;
         if self.focused_field == self.path_field() && hit_field != self.focused_field {
+            let before = self.field_indices();
             self.seed_defaults_for_path();
+            // The refresh can show or hide rows, so act on the clicked row, not its old index.
+            let Some(moved) = self.field_indices().follow(&before, hit_field) else {
+                return Some(DialogResult::Continue);
+            };
+            hit_field = moved;
         }
         self.focused_field = hit_field;
         self.activate_focused_field();
@@ -1318,18 +1458,29 @@ impl NewSessionDialog {
     /// While an entry is being typed the list owns every key, so clicks wait
     /// for Enter or Esc rather than strand the edit.
     fn click_sandbox_config(&mut self, col: u16, row: u16) {
-        if self.env_editing_input.is_some() {
+        if self.env_editing_input.is_some() || self.hook_env.editing_input.is_some() {
             return;
         }
         if let Some(entry) = super::hit(&self.list_entry_rects, col, row) {
-            self.sandbox_focused_field = SANDBOX_ENV_FIELD;
-            self.env_selected_index = entry;
+            if self.hook_env.expanded {
+                self.sandbox_focused_field = SANDBOX_HOOK_ENV_FIELD;
+                self.hook_env.selected_index = entry;
+            } else {
+                self.sandbox_focused_field = SANDBOX_ENV_FIELD;
+                self.env_selected_index = entry;
+            }
         } else if let Some(field) = super::hit(&self.sandbox_config_rects, col, row) {
             if field != SANDBOX_ENV_FIELD {
                 self.env_list_expanded = false;
             } else if !self.env_list_expanded {
                 self.env_list_expanded = true;
                 self.env_selected_index = 0;
+            }
+            if field != SANDBOX_HOOK_ENV_FIELD {
+                self.hook_env.expanded = false;
+            } else if !self.hook_env.expanded {
+                self.hook_env.expanded = true;
+                self.hook_env.selected_index = 0;
             }
             self.sandbox_focused_field = field;
         }
@@ -1349,8 +1500,10 @@ impl NewSessionDialog {
                 self.workspace_repos_expanded = true;
                 self.workspace_repo_selected_index = 0;
             }
-            if field == WT_NEW_BRANCH_FIELD {
-                self.create_new_branch = !self.create_new_branch;
+            match field {
+                WT_NEW_BRANCH_FIELD => self.create_new_branch = !self.create_new_branch,
+                WT_WORKSPACE_FIELD => self.toggle_workspace(),
+                _ => {}
             }
             self.worktree_config_focused_field = field;
         }
@@ -1390,8 +1543,7 @@ impl NewSessionDialog {
         } else if self.focused_field == fields.tool {
             self.select_tool_index((self.tool_index + 1) % self.available_tools.len());
         } else if self.focused_field == fields.structured {
-            self.structured_enabled = !self.structured_enabled;
-            self.structured_choice = Some(self.structured_enabled);
+            self.set_structured(!self.structured_enabled);
         } else if self.focused_field == fields.yolo {
             self.yolo_mode = !self.yolo_mode;
         } else if self.focused_field == fields.worktree {
@@ -1416,14 +1568,6 @@ impl NewSessionDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
-        if self.loading {
-            if matches!(key.code, KeyCode::Esc) {
-                self.loading = false;
-                return DialogResult::Cancel;
-            }
-            return DialogResult::Continue;
-        }
-
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
@@ -1482,6 +1626,7 @@ impl NewSessionDialog {
                 self.overrides_resolved_for = None;
                 let profile = self.selected_profile().to_string();
                 let config = self.resolve_config_for_path(&profile);
+                self.refresh_path_agent_config(&config);
                 self.seed_sandbox(&config, None);
             } else {
                 self.seed_defaults_for_path();
@@ -1571,7 +1716,7 @@ impl NewSessionDialog {
                 if self.focused_field == fields.group {
                     self.clear_group_ghost();
                 }
-                self.focused_field = (self.focused_field + 1) % fields.count;
+                self.focused_field = cycle_focus(self.focused_field, fields.count, false);
                 if self.focused_field == self.path_field() {
                     self.recompute_path_ghost();
                 }
@@ -1585,14 +1730,12 @@ impl NewSessionDialog {
                     self.clear_path_ghost();
                     self.seed_defaults_for_path();
                 }
+                // The path refresh can show or hide rows, so wrap over the current layout.
+                let fields = self.field_indices();
                 if self.focused_field == fields.group {
                     self.clear_group_ghost();
                 }
-                self.focused_field = if self.focused_field == 0 {
-                    fields.count - 1
-                } else {
-                    self.focused_field - 1
-                };
+                self.focused_field = cycle_focus(self.focused_field, fields.count, true);
                 if self.focused_field == self.path_field() {
                     self.recompute_path_ghost();
                 }
@@ -1674,8 +1817,7 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.structured =>
             {
-                self.structured_enabled = !self.structured_enabled;
-                self.structured_choice = Some(self.structured_enabled);
+                self.set_structured(!self.structured_enabled);
                 DialogResult::Continue
             }
             _ => {
@@ -1704,10 +1846,13 @@ impl NewSessionDialog {
 
     fn handle_sandbox_config_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
         // Inherited settings are not focusable.
-        const SANDBOX_MAX: usize = 2;
+        const SANDBOX_MAX: usize = 3;
 
         if self.env_list_expanded && self.sandbox_focused_field == SANDBOX_ENV_FIELD {
             return self.handle_env_list_key(key);
+        }
+        if self.hook_env.expanded && self.sandbox_focused_field == SANDBOX_HOOK_ENV_FIELD {
+            return self.handle_hook_env_list_key(key);
         }
 
         match key.code {
@@ -1724,20 +1869,23 @@ impl NewSessionDialog {
                 self.env_selected_index = 0;
                 DialogResult::Continue
             }
+            KeyCode::Enter if self.sandbox_focused_field == SANDBOX_HOOK_ENV_FIELD => {
+                self.hook_env.expanded = true;
+                self.hook_env.selected_index = 0;
+                DialogResult::Continue
+            }
             KeyCode::Enter => {
                 self.sandbox_config_mode = false;
                 DialogResult::Continue
             }
             KeyCode::Tab | KeyCode::Down => {
-                self.sandbox_focused_field = (self.sandbox_focused_field + 1) % SANDBOX_MAX;
+                self.sandbox_focused_field =
+                    cycle_focus(self.sandbox_focused_field, SANDBOX_MAX, false);
                 DialogResult::Continue
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.sandbox_focused_field = if self.sandbox_focused_field == 0 {
-                    SANDBOX_MAX - 1
-                } else {
-                    self.sandbox_focused_field - 1
-                };
+                self.sandbox_focused_field =
+                    cycle_focus(self.sandbox_focused_field, SANDBOX_MAX, true);
                 DialogResult::Continue
             }
             _ => {
@@ -1830,16 +1978,32 @@ impl NewSessionDialog {
             return;
         }
         let resolved = path_input::expand_tilde(&path_str);
-        match crate::git::diff::list_branches(std::path::Path::new(&resolved)) {
-            Ok(branches) if !branches.is_empty() => {
+        let resolved = std::path::Path::new(&resolved);
+        // Attaching targets a branch that already has a worktree, so Name lists
+        // only those; Base still lists every branch. A multi-repo workspace
+        // creates a fresh worktree per repo, so it keeps the full list.
+        let attach_name = !self.create_new_branch
+            && self.workspace_repos.is_empty()
+            && self.worktree_config_focused_field != WT_BASE_BRANCH_FIELD;
+        let (what, listed) = if attach_name {
+            let worktrees = crate::git::GitWorktree::list_branch_worktrees_at(resolved)
+                .map(|wts| wts.into_iter().filter_map(|wt| wt.branch).collect())
+                .map_err(|e| e.to_string());
+            ("worktrees", worktrees)
+        } else {
+            let branches = crate::git::diff::list_branches(resolved).map_err(|e| e.to_string());
+            ("branches", branches)
+        };
+        match listed {
+            Ok(items) if !items.is_empty() => {
                 self.error_message = None;
-                self.branch_picker.activate(branches);
+                self.branch_picker.activate(items);
             }
             Ok(_) => {
-                self.error_message = Some(format!("No branches found in {}.", path_str));
+                self.error_message = Some(format!("No {what} found in {path_str}."));
             }
             Err(e) => {
-                self.error_message = Some(format!("Cannot list branches in {}: {}", path_str, e));
+                self.error_message = Some(format!("Cannot list {what} in {path_str}: {e}"));
             }
         }
     }
@@ -1867,8 +2031,22 @@ impl NewSessionDialog {
         }
     }
 
+    pub(super) fn workspace_forced(&self) -> bool {
+        !self.workspace_repos.is_empty()
+    }
+
+    pub(super) fn workspace_effective(&self) -> bool {
+        self.workspace_forced() || (self.workspace && self.create_new_branch)
+    }
+
+    fn toggle_workspace(&mut self) {
+        if !self.workspace_forced() && self.create_new_branch {
+            self.workspace = !self.workspace;
+        }
+    }
+
     fn handle_worktree_config_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
-        const WT_MAX: usize = 4;
+        const WT_MAX: usize = 5;
 
         if self.branch_picker.is_active() {
             if let ListPickerResult::Selected(value) = self.branch_picker.handle_key(key) {
@@ -1931,21 +2109,24 @@ impl NewSessionDialog {
             }
             KeyCode::Tab | KeyCode::Down => {
                 self.worktree_config_focused_field =
-                    (self.worktree_config_focused_field + 1) % WT_MAX;
+                    cycle_focus(self.worktree_config_focused_field, WT_MAX, false);
                 DialogResult::Continue
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.worktree_config_focused_field = if self.worktree_config_focused_field == 0 {
-                    WT_MAX - 1
-                } else {
-                    self.worktree_config_focused_field - 1
-                };
+                self.worktree_config_focused_field =
+                    cycle_focus(self.worktree_config_focused_field, WT_MAX, true);
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.worktree_config_focused_field == WT_NEW_BRANCH_FIELD =>
             {
                 self.create_new_branch = !self.create_new_branch;
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.worktree_config_focused_field == WT_WORKSPACE_FIELD =>
+            {
+                self.toggle_workspace();
                 DialogResult::Continue
             }
             _ if self.worktree_config_focused_field == WT_NAME_FIELD => {
@@ -1984,6 +2165,30 @@ impl NewSessionDialog {
                 .and_then(|entry| crate::session::validate_env_entry(entry));
         }
 
+        result
+    }
+
+    fn handle_hook_env_list_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
+        let validate =
+            |value: &str, list: &[String]| !value.is_empty() && !list.contains(&value.to_string());
+        let list = &mut self.hook_env;
+        let snapshot = list.entries.clone();
+        let result = handle_editable_list_key(
+            key,
+            &mut list.entries,
+            &mut list.expanded,
+            &mut list.selected_index,
+            &mut list.editing_input,
+            &mut list.adding_new,
+            validate,
+        );
+        if list.entries != snapshot {
+            self.error_message = list
+                .entries
+                .get(list.selected_index)
+                .and_then(|entry| crate::session::validate_env_entry(entry))
+                .map(|w| w.replace("empty in the container", "skipped by the host hook"));
+        }
         result
     }
 
@@ -2120,6 +2325,10 @@ impl NewSessionDialog {
         self.command_override = Input::new(config.session.resolve_tool_command(tool));
         self.structured_capable =
             !self.terminal_fork() && compute_structured_capable(tool, &config);
+        self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
+        self.agent_detect_as = config.session.agent_detect_as.clone();
+        self.custom_agents = config.session.custom_agents.clone();
+        self.agent_command_override = config.session.agent_command_override.clone();
         self.apply_structured_default();
     }
 
@@ -2135,6 +2344,8 @@ impl NewSessionDialog {
 
     pub fn handle_paste(&mut self, text: &str) {
         let target: &mut Input = if let Some(ref mut input) = self.env_editing_input {
+            input
+        } else if let Some(ref mut input) = self.hook_env.editing_input {
             input
         } else if let Some(ref mut input) = self.workspace_repo_editing_input {
             input
@@ -2163,12 +2374,30 @@ impl NewSessionDialog {
         }
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
-        if let Err(msg) = crate::session::builder::structured::validate_structured_choice(
-            &self.available_tools[self.tool_index],
-            self.command_override.value(),
-            &config,
-        ) {
-            self.error_message = Some(msg);
+        let path = path_input::expand_tilde(self.path.value().trim());
+        let choice = crate::session::builder::structured::StructuredChoice {
+            tool: &self.available_tools[self.tool_index],
+            agent_name: None,
+            command_override: self.command_override.value(),
+            sandboxed: self.sandbox_enabled,
+            // A worktree or scratch session launches in a directory created later.
+            project_path: (!self.scratch && !self.worktree_enabled)
+                .then(|| std::path::Path::new(&path)),
+            // The dialog asks for hook trust itself, so an unapproved hook still counts here.
+            preparation_hooks: &|| {
+                crate::session::builder::structured::preparation_hooks_apply(
+                    &crate::session::config::profile_config::resolve_config_or_warn(&profile).hooks,
+                    std::path::Path::new(&path),
+                    self.scratch,
+                    None,
+                    false,
+                )
+            },
+        };
+        if let Err(e) =
+            crate::session::builder::structured::validate_structured_choice(&choice, &config)
+        {
+            self.error_message = Some(e.to_string());
             return false;
         }
         true
@@ -2212,11 +2441,19 @@ impl NewSessionDialog {
             } else {
                 Vec::new()
             },
+            workspace: !self.scratch && self.worktree_enabled && self.workspace_effective(),
             sandbox: self.sandbox_enabled,
             sandbox_image: self.sandbox_image.value().trim().to_string(),
-            yolo_mode: self.yolo_mode || self.selected_tool_always_yolo(),
+            yolo_mode: self.yolo_mode
+                || (self.selected_tool_always_yolo()
+                    && (self.structured_enabled || self.selected_declared_agent().is_none())),
             extra_env: if self.sandbox_enabled && self.extra_env_overridden {
                 self.extra_env.clone()
+            } else {
+                Vec::new()
+            },
+            hook_env: if self.sandbox_enabled {
+                self.hook_env.entries.clone()
             } else {
                 Vec::new()
             },

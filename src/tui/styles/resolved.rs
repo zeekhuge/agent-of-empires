@@ -253,17 +253,32 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
 
     // Text ramp. text-bright is the most readable; dim is the WCAG-AA
     // floor for descriptive copy (validated by the issue #1105 work).
+    // Body text sits on surface-900, -850, the modal surface-800, the code-block
+    // surface-950 and the startup error banner's tint.
+    let text_surfaces = [
+        bg,
+        elevated_1,
+        elevated_2,
+        deeper,
+        composite(theme.error, bg, 0.1),
+    ];
+    let lifted_hint = hex(lift_until(
+        theme.hint,
+        bg,
+        &text_surfaces,
+        TEXT_CONTRAST_RATIO,
+    ));
     css.insert("--color-text-primary".into(), hex(theme.text));
-    css.insert("--color-text-secondary".into(), hex(theme.hint));
-    css.insert("--color-text-muted".into(), hex(theme.hint));
+    css.insert("--color-text-secondary".into(), lifted_hint.clone());
+    css.insert("--color-text-muted".into(), lifted_hint);
     css.insert("--color-text-dim".into(), hex(theme.dimmed));
-    // Dimmed lifted to body-text AA, for small text that cannot use the raw slot.
+    // Dimmed lifted for small text that cannot use the raw slot.
     css.insert(
         "--color-text-subtle".into(),
         hex(lift_until(
             theme.dimmed,
             bg,
-            &[bg, elevated_1],
+            &text_surfaces,
             TEXT_CONTRAST_RATIO,
         )),
     );
@@ -279,13 +294,18 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     css.insert("--color-status-idle".into(), hex(theme.idle));
     css.insert("--color-status-unread".into(), hex(theme.unread));
     css.insert("--color-status-error".into(), hex(theme.error));
-    // Some theme reds are a hue, not readable text, on the surfaces below.
+    css.insert(
+        "--color-text-on-status-error".into(),
+        hex(readable_on(theme.error)),
+    );
+    // Some theme reds are a hue, not readable text, on the surfaces below. The
+    // last is the startup error banner's `bg-status-error/10` tint.
     css.insert(
         "--color-status-error-text".into(),
         hex(lift_until(
             theme.error,
             bg,
-            &[bg, elevated_1],
+            &[bg, elevated_1, composite(theme.error, bg, 0.1)],
             TEXT_CONTRAST_RATIO,
         )),
     );
@@ -443,13 +463,26 @@ fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
 }
 
 /// `color` mixed toward `bg`'s readable pole in 10% steps until it clears
-/// `floor` against every surface.
+/// `floor` against every surface. When no step does (surfaces on both sides of
+/// mid-grey), it returns the step whose worst surface reads best.
 fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
     let pole = readable_on(bg);
-    (0..=10)
-        .map(|step| mix(color, pole, step as f32 / 10.0))
-        .find(|c| surfaces.iter().all(|s| contrast_ratio(*c, *s) >= floor))
-        .unwrap_or(pole)
+    let worst = |c: Color| {
+        surfaces
+            .iter()
+            .map(|s| contrast_ratio(c, *s))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let steps: [Color; 11] = std::array::from_fn(|step| mix(color, pole, step as f32 / 10.0));
+    steps
+        .into_iter()
+        .find(|c| worst(*c) >= floor)
+        .unwrap_or_else(|| {
+            steps
+                .into_iter()
+                .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
+                .expect("eleven steps")
+        })
 }
 
 /// `fg` at `alpha` over an opaque `bg`, matching how the browser composites
@@ -579,6 +612,29 @@ mod tests {
     }
 
     #[test]
+    fn a_lift_that_cannot_clear_every_surface_keeps_the_best_worst_case() {
+        // A mid-grey background puts surface-950 on the far side from the pole.
+        let bg = Color::Rgb(128, 128, 128);
+        let surfaces = [bg, mix(bg, BLACK, 0.45)];
+        let worst = |c: Color| {
+            surfaces
+                .iter()
+                .map(|s| contrast_ratio(c, *s))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let lifted = lift_until(WHITE, bg, &surfaces, TEXT_CONTRAST_RATIO);
+        assert!(
+            worst(WHITE) < TEXT_CONTRAST_RATIO,
+            "raw white must miss the floor for the fallback to run"
+        );
+        assert!(
+            worst(BLACK) < worst(WHITE),
+            "the pole must read worse than raw white on the worst surface"
+        );
+        assert_eq!(lifted, WHITE, "raw white reads best on the worst surface");
+    }
+
+    #[test]
     fn builtins_clear_contrast_floors() {
         let latte = resolve_theme("catppuccin-latte");
         let fg = color_from_hex(latte.web.css_vars.get("--color-brand-100").unwrap());
@@ -596,6 +652,22 @@ mod tests {
                 contrast_ratio(var("--color-text-on-brand"), var("--color-brand-600")) >= 4.5,
                 "{name}: color-text-on-brand must remain readable on brand-600"
             );
+            // The startup error surfaces' primary button: label on a solid error fill,
+            // the same at rest and on hover.
+            assert!(
+                contrast_ratio(
+                    var("--color-text-on-status-error"),
+                    var("--color-status-error")
+                ) >= TEXT_CONTRAST_RATIO,
+                "{name}: color-text-on-status-error must remain readable on status-error"
+            );
+            // The wizard's inactive View segments: labels on the group's surface-950. The selected
+            // one is text-on-brand on brand-600, asserted above.
+            let segment = contrast_ratio(var("--color-text-primary"), var("--color-surface-950"));
+            assert!(
+                segment >= TEXT_CONTRAST_RATIO,
+                "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
+            );
             // Status error text, and the session notices strip's body text, sit on
             // these solid surfaces.
             for fg in [
@@ -610,6 +682,72 @@ mod tests {
                         "{name}: {fg} on {surface} is {ratio:.2}, below body-text AA"
                     );
                 }
+            }
+            // The startup error banner's text, on its tint and on its code and log blocks.
+            let tint = composite(var("--color-status-error"), var("--color-surface-900"), 0.1);
+            for (fg, surface, label) in [
+                ("--color-text-primary", tint, "bg-status-error/10"),
+                ("--color-text-subtle", tint, "bg-status-error/10"),
+                ("--color-status-error-text", tint, "bg-status-error/10"),
+                (
+                    "--color-text-primary",
+                    var("--color-surface-950"),
+                    "surface-950",
+                ),
+                (
+                    "--color-text-subtle",
+                    var("--color-surface-950"),
+                    "surface-950",
+                ),
+            ] {
+                let ratio = contrast_ratio(var(fg), surface);
+                assert!(
+                    ratio >= TEXT_CONTRAST_RATIO,
+                    "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
+                );
+            }
+            // Secondary and muted body text, on every body-text surface.
+            for fg in ["--color-text-secondary", "--color-text-muted"] {
+                for (surface, label) in [
+                    (var("--color-surface-900"), "surface-900"),
+                    (var("--color-surface-850"), "surface-850"),
+                    (var("--color-surface-800"), "surface-800"),
+                    (var("--color-surface-950"), "surface-950"),
+                    (tint, "bg-status-error/10"),
+                ] {
+                    let ratio = contrast_ratio(var(fg), surface);
+                    assert!(
+                        ratio >= TEXT_CONTRAST_RATIO,
+                        "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
+                    );
+                }
+            }
+            // Dialog hints, such as the onboarding footer and the tour's Skip button, sit on the
+            // modal surface.
+            let subtle_on_modal =
+                contrast_ratio(var("--color-text-subtle"), var("--color-surface-800"));
+            assert!(
+                subtle_on_modal >= TEXT_CONTRAST_RATIO,
+                "{name}: --color-text-subtle on --color-surface-800 is {subtle_on_modal:.2}, below body-text AA"
+            );
+            // The sidebar context menu's session picker is body text on surface-800.
+            let picker = contrast_ratio(var("--color-text-primary"), var("--color-surface-800"));
+            assert!(
+                picker >= TEXT_CONTRAST_RATIO,
+                "{name}: text-primary on surface-800 is {picker:.2}, below body-text AA"
+            );
+            // Selected list and menu items: `bg-brand-600/20 text-text-primary`.
+            for surface in [
+                "--color-surface-900",
+                "--color-surface-850",
+                "--color-surface-800",
+            ] {
+                let selected = composite(var("--color-brand-600"), var(surface), 0.2);
+                let ratio = contrast_ratio(var("--color-text-primary"), selected);
+                assert!(
+                    ratio >= TEXT_CONTRAST_RATIO,
+                    "{name}: text-primary on selected fill over {surface} is {ratio:.2}, below body-text AA"
+                );
             }
             let frame = var("--color-session-active");
             let fill = var("--color-surface-800");

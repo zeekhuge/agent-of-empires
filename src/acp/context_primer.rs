@@ -134,7 +134,7 @@ fn fold_turns(events: &[(u64, Event)], before_seq: Option<u64>) -> Folded {
                 }));
                 ended_non_success = false;
             }
-            Event::AgentMessageChunk { text } => current
+            Event::AgentMessageChunk { text, .. } => current
                 .get_or_insert_with(Turn::default)
                 .assistant_text
                 .push_str(text),
@@ -462,6 +462,7 @@ mod tests {
 
     fn tool_call(id: &str, name: &str, kind: &str, args: &str) -> ToolCall {
         ToolCall {
+            prompt: None,
             id: id.to_string(),
             name: name.to_string(),
             kind: kind.to_string(),
@@ -529,6 +530,7 @@ mod tests {
                 destructive: false,
                 options: Vec::new(),
                 choice: false,
+                plan: None,
                 requested_at: Utc::now(),
                 resolved: None,
             },
@@ -536,6 +538,10 @@ mod tests {
         let p = primer(vec![
             user("build a CLI to do X"),
             Event::ThinkingStarted,
+            Event::AgentThoughtChunk {
+                text: "PRIVATE-THOUGHT".into(),
+                message_id: None,
+            },
             assistant("Here is a Rust skeleton..."),
             Event::ThinkingEnded,
             approval,
@@ -550,7 +556,11 @@ mod tests {
         ] {
             assert!(p.text.contains(want), "missing {want:?}");
         }
-        assert!(!p.text.contains("Thinking") && !p.text.contains("Approval"));
+        assert!(
+            !p.text.contains("Thinking")
+                && !p.text.contains("PRIVATE-THOUGHT")
+                && !p.text.contains("Approval")
+        );
         assert_eq!(
             (p.included_turn_count, p.included_event_count, p.truncated),
             (1, 3, false)
@@ -597,9 +607,7 @@ mod tests {
         }
 
         // An unprocessed prompt is split out only when the agent never answered.
-        let startup_error = Event::AgentStartupError {
-            message: "ACP connection failed".into(),
-        };
+        let startup_error = Event::startup_error("ACP connection failed");
         // (events, unprocessed prompt, rendered turns)
         let cases = [
             (
@@ -667,6 +675,7 @@ mod tests {
     #[test]
     fn tool_lines_merge_lifecycle_and_describe_arguments_without_bulk() {
         let updated = Event::ToolCallUpdated {
+            prompt: None,
             tool_call_id: "t1".into(),
             title: Some("Edit".into()),
             args_preview: Some(

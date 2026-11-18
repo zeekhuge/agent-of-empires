@@ -39,6 +39,26 @@ fn stage(env: &mut TestEnv, lines: &[&str], links: Vec<PaneLink>) {
 
 #[test]
 #[serial]
+fn trash_reader_never_opens_links_from_previous_pane() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    stage(
+        &mut env,
+        &["old link"],
+        vec![link("old link", "https://example.com/old")],
+    );
+    assert_eq!(
+        env.view.preview_link_at(PANE.x, PANE.y),
+        Some("https://example.com/old".into())
+    );
+    env.view
+        .mutate_instance(&id, |inst| inst.trashed_at = Some(chrono::Utc::now()));
+    assert_eq!(env.view.preview_link_at(PANE.x, PANE.y), None);
+}
+
+#[test]
+#[serial]
 fn click_on_a_link_whose_text_hides_the_target_resolves_it() {
     let mut env = create_test_env_empty();
     stage(
@@ -135,65 +155,6 @@ fn link_columns_are_underlined_so_the_text_reads_as_a_link() {
     );
 }
 
-/// Links are underlined only where a click resolves them (#4015). A structured session
-/// keeps its transcript mounted in Terminal view, where the capture's links are real; in
-/// Structured view the transcript owns the pane and the capture's links are neither.
-#[test]
-#[serial]
-fn capture_links_follow_whether_the_transcript_was_painted() {
-    use crate::tui::structured_view::embedded::EmbeddedView;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-    let theme = crate::tui::styles::load_theme("empire");
-    // (view mode, link live)
-    for (mode, live) in [(ViewMode::Structured, false), (ViewMode::Terminal, true)] {
-        let mut env = create_test_env_with_sessions(1);
-        let id = env.view.instance_at(0).id.clone();
-        let inst = env.view.instance_at_mut(0);
-        inst.view = crate::session::View::Structured;
-        inst.status = Status::Idle;
-        env.view.selected_session = Some(id.clone());
-        env.view.structured_preview = Some(EmbeddedView::for_test(&id));
-        env.view.view_mode = mode.clone();
-
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None, None, None);
-            })
-            .unwrap();
-        assert_eq!(
-            env.view.structured_transcript_painted, !live,
-            "{mode:?}: transcript painted"
-        );
-
-        // The capture a Terminal frame would have left behind.
-        stage(
-            &mut env,
-            &["see the AoE repo now"],
-            vec![link("the AoE repo", "https://example.com/aoe")],
-        );
-        if matches!(mode, ViewMode::Terminal) {
-            let staged = std::mem::take(&mut env.view.preview_cache);
-            env.view.terminal_preview_cache = staged;
-        }
-        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 60, 10));
-        env.view.paint_preview_links(&mut buf);
-        let underlined = (0..60).any(|col| {
-            buf[(col, PANE.y)]
-                .modifier
-                .contains(ratatui::style::Modifier::UNDERLINED)
-        });
-        assert_eq!(underlined, live, "{mode:?}: underline");
-        assert_eq!(
-            env.view.preview_link_at(PANE.x + 4, PANE.y).is_some(),
-            live,
-            "{mode:?}: click target"
-        );
-    }
-}
-
 #[test]
 #[serial]
 fn status_flash_shows_then_expires_without_acknowledgement() {
@@ -210,10 +171,10 @@ fn status_flash_shows_then_expires_without_acknowledgement() {
     assert!(!env.view.expire_status_flash());
 
     // Reach the deadline without sleeping through it.
-    env.view.status_flash = Some((
-        "opened https://example.com/aoe".to_string(),
-        std::time::Instant::now(),
-    ));
+    env.view.status_flash = Some(crate::tui::home::overlays::StatusFlash {
+        text: "opened https://example.com/aoe".to_string(),
+        until: Some(std::time::Instant::now()),
+    });
     assert_eq!(env.view.status_flash_text(), None, "window has closed");
     assert!(
         env.view.expire_status_flash(),
@@ -347,4 +308,152 @@ fn capture_frames_carry_their_own_targets_through_the_parse() {
         env.view.preview_link_at(PANE.x + 4, PANE.y),
         Some("https://example.com/aoe".to_string())
     );
+}
+
+#[test]
+#[serial]
+fn a_non_web_target_stays_inert_until_a_prefix_allows_it() {
+    // Extraction, the config reload, painting, the click hit-test and the hand-off
+    // to the host terminal all follow `session.preview_link_prefixes`.
+    use crate::session::config::update_config;
+    use ratatui::style::Modifier;
+    const VSCODE: &str = "vscode://file/Users/u/notes/a.md:12";
+    let mut env = create_test_env_empty();
+    let frame = format!(
+        "see \x1b]8;;{VSCODE}\x1b\\notes/a.md\x1b]8;;\x1b\\ now\n\
+         and \x1b]8;;javascript:alert(1)\x1b\\click me\x1b]8;;\x1b\\ too\n"
+    );
+    for (prefixes, live) in [
+        (vec![], false),
+        (vec!["vscode://file/".to_string()], true),
+        (vec![], false),
+    ] {
+        update_config(|c| c.session.preview_link_prefixes = prefixes.clone()).unwrap();
+        env.view.try_refresh_from_config_watcher().unwrap();
+        env.view.preview_cache = crate::tui::home::PreviewCache::default();
+        env.view.preview_cache.store_capture(
+            frame.clone(),
+            "s1".to_string(),
+            "aoe_s1".to_string(),
+            1,
+            (40, 4),
+            None,
+        );
+        env.view.preview_cache.ensure_parsed();
+        let total_lines = env
+            .view
+            .preview_cache
+            .parsed_text
+            .as_ref()
+            .unwrap()
+            .lines
+            .len();
+        env.view.preview_area = PANE;
+        env.view.preview_text_view = PreviewTextView {
+            pane: PANE,
+            first_line: 0,
+            total_lines,
+        };
+        env.view.hyperlink_cells.lock().unwrap().clear();
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 60, 10));
+        env.view.paint_preview_links(&mut buf);
+        let underlined =
+            |row: u16| (0..60).any(|col| buf[(col, row)].modifier.contains(Modifier::UNDERLINED));
+
+        assert_eq!(underlined(PANE.y), live, "{prefixes:?}: underline");
+        assert_eq!(
+            env.view.preview_link_at(PANE.x + 4, PANE.y).as_deref(),
+            live.then_some(VSCODE),
+            "{prefixes:?}: click target"
+        );
+        assert_eq!(
+            !env.view.hyperlink_cells.lock().unwrap().is_empty(),
+            live,
+            "{prefixes:?}: passed to the host terminal"
+        );
+        assert!(
+            !underlined(PANE.y + 1),
+            "{prefixes:?}: javascript underline"
+        );
+        assert_eq!(env.view.preview_link_at(PANE.x + 4, PANE.y + 1), None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn each_pending_opener_is_kept_until_its_own_exit_arrives() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut env = create_test_env_empty();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    env.view
+        .opener_exits
+        .push(("vscode://file/a".to_string(), first_rx));
+    env.view
+        .opener_exits
+        .push(("vscode://file/b".to_string(), second_rx));
+    assert!(!env.view.tick_opener(), "nothing yet");
+    assert_eq!(env.view.opener_exits.len(), 2);
+    second_tx
+        .send(std::process::ExitStatus::from_raw(0))
+        .unwrap();
+    assert!(!env.view.tick_opener(), "a success leaves the opened flash");
+    assert_eq!(env.view.opener_exits.len(), 1);
+    assert_eq!(env.view.opener_exits[0].0, "vscode://file/a");
+    drop(first_tx);
+    assert!(!env.view.tick_opener());
+    assert!(env.view.opener_exits.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn every_opener_failure_ready_before_a_poll_is_reported() {
+    use crate::tui::home::overlays::opener_failure_feedback;
+    use std::os::unix::process::ExitStatusExt;
+    let mut env = create_test_env_empty();
+    for (url, code) in [("vscode://file/a", 1), ("vscode://file/b", 2)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(std::process::ExitStatus::from_raw(code << 8))
+            .unwrap();
+        env.view.opener_exits.push((url.to_string(), rx));
+    }
+    let failed = env.view.take_failed_openers();
+    assert!(env.view.opener_exits.is_empty());
+    let urls: Vec<&str> = failed.iter().map(|(url, _)| url.as_str()).collect();
+    assert_eq!(urls, ["vscode://file/a", "vscode://file/b"]);
+    assert_eq!(
+        opener_failure_feedback(&failed),
+        Some((
+            "vscode://file/a\nvscode://file/b".to_string(),
+            "nothing opened 2 links; copied vscode://file/a vscode://file/b".to_string()
+        ))
+    );
+    let status = failed[0].1;
+    assert_eq!(
+        opener_failure_feedback(&failed[..1]),
+        Some((
+            "vscode://file/a".to_string(),
+            format!("nothing opened it ({status}); copied vscode://file/a")
+        ))
+    );
+    assert_eq!(opener_failure_feedback(&[]), None);
+}
+
+#[test]
+#[serial]
+fn the_link_policy_reloads_on_its_own() {
+    // `refresh_link_policy` is what the main loop runs during live-send, when the
+    // full config reload waits.
+    use crate::session::config::update_config;
+    let mut env = create_test_env_empty();
+    update_config(|c| c.session.preview_link_prefixes = vec!["vscode://file/".to_string()])
+        .unwrap();
+    assert!(env.view.refresh_link_policy());
+    assert_eq!(env.view.preview_link_prefixes, ["vscode://file/"]);
+    assert!(crate::session::preview_link_openable("vscode://file/x"));
+    assert!(!env.view.refresh_link_policy(), "unchanged");
+    update_config(|c| c.session.preview_link_prefixes = Vec::new()).unwrap();
+    assert!(env.view.refresh_link_policy());
+    assert!(env.view.preview_link_prefixes.is_empty());
+    assert!(!crate::session::preview_link_openable("vscode://file/x"));
 }

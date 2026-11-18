@@ -3,12 +3,13 @@
 //! mid-turn steering.
 
 use crate::acp::control_protocol::PromptOutcome;
-use crate::acp::state::Event;
-use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, PromptResponse, StopReason};
+use crate::acp::state::{Event, RateLimitInfo};
+use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, PromptResponse, StopReason};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, info, trace, warn};
@@ -23,8 +24,8 @@ use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
 use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_resets_at, classify_rate_limit_error, clear_captured_rejections,
-    is_unsupported_session_error,
+    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
+    is_unsupported_session_error, take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::steer::{first_text_block, SteerOutcome, SteerRequest};
@@ -76,7 +77,7 @@ enum Flow {
 #[derive(Default)]
 struct TurnFlags {
     shutdown: bool,
-    rate_limited: bool,
+    rate_limit: Option<RateLimitInfo>,
     force_stopped: bool,
     prompt_orphaned: bool,
     agent_unresponsive: bool,
@@ -84,6 +85,8 @@ struct TurnFlags {
     prompt_cancelled: bool,
     orphan_cancel_sent: bool,
     cancelling: bool,
+    /// What the adapter reported; `None` when no `PromptResponse` arrived.
+    agent_stop_reason: Option<StopReason>,
 }
 
 struct Turn {
@@ -107,11 +110,9 @@ impl Turn {
             .apply_signal(signal, Instant::now(), chrono::Utc::now(), self.cfg);
     }
 
-    fn start_cancel_grace(&mut self) {
+    fn start_cancel_grace(&mut self, deadline: Instant) {
         self.flags.cancelling = true;
-        self.cancel_grace
-            .as_mut()
-            .reset(Instant::now() + CANCEL_ESCALATION_GRACE);
+        self.cancel_grace.as_mut().reset(deadline);
     }
 }
 
@@ -144,6 +145,7 @@ impl Session {
             control.supersede_adopted_turn();
         }
         shared.reset_message_dedup();
+        shared.seed_user_replay.store(false, Ordering::Relaxed);
         if shared
             .suppress_history_replay
             .swap(false, Ordering::Relaxed)
@@ -160,10 +162,27 @@ impl Session {
             .prompt_sent_since_attach
             .store(true, Ordering::Relaxed);
         shared.adopted_turn_active.store(false, Ordering::Relaxed);
+        *shared
+            .last_prompt
+            .lock()
+            .expect("last prompt mutex poisoned") = (
+            blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned(),
+            0,
+        );
         shared.prompt_in_flight.store(true, Ordering::Relaxed);
         shared.terminal_claim.begin_turn();
         shared.between_prompt.reset_for_prompt();
         clear_captured_rejections(&shared.rate_limit_rejections);
+        *shared.cancel_deadline.lock().unwrap() = None;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
         // the previous prompt are discarded.
@@ -264,10 +283,18 @@ impl Session {
         match serde_json::to_value(request) {
             Ok(params) => {
                 let rx = control.prompt(params).await;
+                let control = Arc::clone(control);
                 Box::pin(async move {
-                    // A closed channel ends the turn; the dying connection
-                    // surfaces the underlying failure.
-                    prompt_outcome_to_response(rx.await.unwrap_or(PromptOutcome::Aborted))
+                    match rx.await {
+                        Ok(outcome) => prompt_outcome_to_response(outcome),
+                        // The runner may still own the turn, so it stays open
+                        // for a reattach instead of ending here.
+                        Err(_) if control.lost() => {
+                            Err(acp_internal_error("runner control channel lost".into()))
+                        }
+                        // The dying connection surfaces the underlying failure.
+                        Err(_) => prompt_outcome_to_response(PromptOutcome::Aborted),
+                    }
                 })
             }
             Err(e) => {
@@ -301,30 +328,20 @@ impl Session {
         turn: &mut Turn,
         res: AcpResult<PromptResponse>,
     ) -> AcpResult<Flow> {
-        let e = match res {
-            Ok(resp) => {
-                turn.flags.prompt_cancelled = matches!(resp.stop_reason, StopReason::Cancelled);
-                return Ok(Flow::Break);
-            }
-            Err(e) => e,
-        };
-        let label = &self.shared.session_label;
-        // A rate limit parks the session rather than burning restart budget
-        // on a worker that would hit it again (#1281).
-        let resets_at =
-            captured_rate_limit_resets_at(&self.shared.rate_limit_rejections, chrono::Utc::now());
-        if let Some(info) = classify_rate_limit_error(&e, resets_at) {
-            info!(
-                target: "acp.protocol",
-                session = %label,
-                resets_at = ?info.resets_at,
-                "session/prompt returned rate_limit; parking session"
-            );
-            self.shared.emit(Event::RateLimit { info }).await;
-            turn.flags.rate_limited = true;
+        if let Ok(response) = &res {
+            turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
+            turn.flags.agent_stop_reason = Some(response.stop_reason);
+        }
+        if let Some(info) = self.completion_rate_limit(&res) {
+            turn.flags.rate_limit = Some(info);
             turn.flags.shutdown = true;
             return Ok(Flow::Break);
         }
+        let e = match res {
+            Ok(_) => return Ok(Flow::Break),
+            Err(e) => e,
+        };
+        let label = &self.shared.session_label;
         // A resumed id the agent dropped: reset context so the respawn opens
         // a fresh session instead of terminating the runner (#3560).
         if self.session_from_storage && is_unsupported_session_error(&e) {
@@ -346,6 +363,55 @@ impl Session {
         Err(e)
     }
 
+    /// The adapter can end a limited turn normally, so a still-future rejected
+    /// window captured during it is the only evidence; park like the error path.
+    pub(super) fn completion_rate_limit(
+        &self,
+        result: &AcpResult<PromptResponse>,
+    ) -> Option<RateLimitInfo> {
+        let shared = &self.shared;
+        match result {
+            Err(error) => {
+                return classify_rate_limit_error(
+                    error,
+                    captured_rate_limit_reset(&shared.rate_limit_rejections, chrono::Utc::now()),
+                )
+            }
+            Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
+            Ok(_) => {}
+        }
+        let info = take_rate_limit_from_captured_rejection(
+            &shared.rate_limit_rejections,
+            chrono::Utc::now(),
+        )?;
+        info!(
+            target: "acp.protocol",
+            session = %shared.session_label,
+            resets_at = ?info.resets_at,
+            "prompted turn ended on a rejected rate-limit window; parking session"
+        );
+        Some(info)
+    }
+
+    /// Starts the cancel escalation grace once and returns its deadline; a
+    /// repeated cancel keeps the original deadline.
+    pub(super) async fn request_cancel(&self) -> Instant {
+        let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
+        {
+            let mut current = self.shared.cancel_deadline.lock().unwrap();
+            if let Some(deadline) = *current {
+                return deadline;
+            }
+            *current = Some(deadline);
+        }
+        let escalates_at =
+            chrono::Utc::now() + chrono::Duration::from_std(CANCEL_ESCALATION_GRACE).unwrap();
+        self.shared
+            .emit(Event::CancelRequested { escalates_at })
+            .await;
+        deadline
+    }
+
     async fn reject_busy(&self, text: String) {
         self.shared
             .emit(Event::PromptRejected {
@@ -357,33 +423,38 @@ impl Session {
 
     async fn on_command(&mut self, turn: &mut Turn, cmd: Option<ClientCmd>) -> AcpResult<Flow> {
         match cmd {
+            Some(ClientCmd::CancelChild {
+                session_id,
+                respond_to,
+            }) => {
+                let _ = respond_to.send(self.cancel_child(session_id).await);
+            }
             Some(ClientCmd::Cancel) => {
                 info!(target: "acp.protocol", "sending session/cancel during in-flight prompt");
-                self.send_cancel().await?;
-                // Only the first cancel arms escalation and tells the UI.
+                // Only the first cancel arms escalation and tells the UI. Arm it
+                // before the send, so a control loss during it keeps the deadline.
                 if !turn.flags.cancelling {
-                    turn.start_cancel_grace();
-                    let escalates_at = chrono::Utc::now()
-                        + chrono::Duration::from_std(CANCEL_ESCALATION_GRACE)
-                            .unwrap_or_else(|_| chrono::Duration::seconds(10));
-                    self.shared
-                        .emit(Event::CancelRequested { escalates_at })
-                        .await;
+                    turn.start_cancel_grace(self.request_cancel().await);
                 }
+                self.send_cancel().await?;
             }
             Some(ClientCmd::ForceStop) => {
                 warn!(
                     target: "acp.protocol",
                     "force-stop requested during in-flight prompt; ending turn and restarting worker"
                 );
-                let _ = self.send_cancel().await;
+                if let Err(error) = self.send_cancel().await {
+                    debug!(target: "acp.protocol", %error, "cancel notification failed");
+                }
                 turn.flags.force_stopped = true;
                 turn.flags.shutdown = true;
                 return Ok(Flow::Break);
             }
-            Some(ClientCmd::SetConfigOption { config_id, value }) => {
-                self.dispatch_config_option(config_id, value)
-            }
+            Some(ClientCmd::SetConfigOption {
+                config_id,
+                value,
+                remember,
+            }) => self.dispatch_config_option(config_id, value, remember),
             Some(ClientCmd::SetMode(mode_id)) => self.dispatch_mode(mode_id, true),
             Some(ClientCmd::DeleteSession {
                 acp_session_id,
@@ -391,6 +462,11 @@ impl Session {
             }) => handle_delete_session_cmd(&self.connection, acp_session_id, respond_to),
             Some(ClientCmd::ResumeBackgroundTailing(launches)) => {
                 self.shared.resume_background_tailing(launches)
+            }
+            Some(ClientCmd::ResumeTaskTailing(task_ids)) => {
+                self.shared
+                    .resume_task_tailing(&self.acp_session_id.0, task_ids)
+                    .await
             }
             Some(ClientCmd::Prompt(blocks)) => return Ok(self.on_follow_up(turn, blocks).await),
             Some(ClientCmd::ResetSession {
@@ -482,17 +558,30 @@ impl Session {
 
     async fn on_orphan_check(&mut self, turn: &mut Turn) -> Flow {
         let label = self.shared.session_label.clone();
-        let fire = turn.watchdog.should_fire(Instant::now(), turn.cfg);
+        let subagents_active = self.shared.subagent_working(now_ms());
+        let fire = turn
+            .watchdog
+            .should_fire(Instant::now(), turn.cfg, subagents_active)
+            && !self.shared.aoe.leases.working(now_ms());
         let off_protocol = turn.watchdog.off_protocol_work_seen();
-        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() {
+        let grace_secs = turn
+            .watchdog
+            .effective_grace(turn.cfg, subagents_active)
+            .as_secs();
+        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() && !subagents_active {
             // The turn finished but the PromptResponse never came: end cleanly
             // as prompt_complete with no flag set (#2237).
             info!(
                 target: "acp.protocol",
                 session = %label,
-                grace_secs = turn.watchdog.effective_grace(turn.cfg).as_secs(),
+                grace_secs,
                 "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse; ending cleanly as prompt_complete"
             );
+            // The runner may still be running the turn; without this the next
+            // local prompt hits the stale waiter and kills the connection.
+            if let Some(control) = self.control.as_ref() {
+                control.release_local_prompt();
+            }
             return Flow::Break;
         }
         if fire {
@@ -501,10 +590,17 @@ impl Session {
                 session = %label,
                 off_protocol_work = ?off_protocol,
                 in_flight_tools = turn.watchdog.tool_calls_in_flight_len(),
-                grace_secs = turn.watchdog.effective_grace(turn.cfg).as_secs(),
+                subagents_active,
+                grace_secs,
                 "silent-orphan watchdog fired: no progress past grace and no in-flight tools; sending session/cancel"
             );
             turn.flags.prompt_orphaned = true;
+            // Armed before the send, like a user cancel, without telling the UI.
+            if !turn.flags.cancelling {
+                let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
+                *self.shared.cancel_deadline.lock().unwrap() = Some(deadline);
+                turn.start_cancel_grace(deadline);
+            }
             if let Err(err) = self.send_cancel().await {
                 warn!(
                     target: "acp.protocol",
@@ -516,9 +612,6 @@ impl Session {
                 return Flow::Break;
             }
             turn.flags.orphan_cancel_sent = true;
-            if !turn.flags.cancelling {
-                turn.start_cancel_grace();
-            }
         }
         let next = Instant::now() + turn.orphan_check_period;
         turn.orphan_check.as_mut().reset(next);
@@ -578,6 +671,7 @@ impl Session {
 
     async fn finish_turn(&mut self, mut turn: Turn, prompt_started_at_ms: i64) {
         let shared = self.shared.clone();
+        let mut preceding = Vec::new();
         // A cost marker can land in the same tick the prompt resolves (#2370).
         while let Ok(env) = self.lifecycle_rx.try_recv() {
             if env.epoch == turn.epoch {
@@ -590,12 +684,12 @@ impl Session {
             if let Some(message) =
                 recover_opencode_prompt_error(&self.acp_session_id.0, prompt_started_at_ms)
             {
-                shared.emit(Event::PromptRuntimeError { message }).await;
+                preceding.push(Event::PromptRuntimeError { message });
             }
         }
-        let f = &turn.flags;
+        let f = &mut turn.flags;
         let reason = terminal_stop_reason(
-            f.rate_limited,
+            f.rate_limit.is_some(),
             f.force_stopped,
             f.prompt_orphaned,
             f.agent_unresponsive,
@@ -603,21 +697,36 @@ impl Session {
             f.prompt_cancelled,
             f.orphan_cancel_sent && finished,
         );
+        if let Some(info) = f.rate_limit.take() {
+            preceding.push(Event::RateLimit { info });
+        }
+        let terminal_at = now_ms();
         // A completion the runner reports after this is dropped.
         shared.terminal_claim.claim();
-        shared
-            .emit(Event::Stopped {
-                reason: reason.into(),
-            })
-            .await;
+        shared.publish_terminal(reason.into(), preceding).await;
         shared.reset_message_dedup();
+        shared
+            .last_prompt
+            .lock()
+            .expect("last prompt mutex poisoned")
+            .1 = now_ms();
         shared.prompt_in_flight.store(false, Ordering::Relaxed);
+        *shared.cancel_deadline.lock().unwrap() = None;
+        // Child traffic that raced the terminal, or a child still running,
+        // continues as an agent-initiated turn.
+        if shared.subagent_activity_at.load(Ordering::Relaxed) >= terminal_at
+            || shared.subagent_working(now_ms())
+        {
+            shared.arm_for_subagent_activity();
+        }
         // Missing after a Stopped, this line signals a stranded prompt (#3190).
-        debug!(
+        info!(
             target: "acp.protocol",
             session = %shared.session_label,
             reason,
-            "prompt drain complete; between-prompt idle ownership restored"
+            agent_stop_reason = ?f.agent_stop_reason,
+            duration_ms = now_ms() - prompt_started_at_ms,
+            "turn finished; between-prompt idle ownership restored"
         );
     }
 }

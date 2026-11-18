@@ -50,32 +50,9 @@ pub(crate) fn decide_restore_claim(
     id: &str,
     now: DateTime<Utc>,
 ) -> Result<RestoreClaimDecision, LifecycleReservationError> {
-    decide_restore_claim_inner(all, id, None, now)
-}
-
-/// Replace the exact Trash reservation queued by this caller with a Restore
-/// reservation. A mismatched generation remains peer-owned and busy.
-pub(crate) fn decide_restore_claim_after_trash(
-    all: &mut [Instance],
-    id: &str,
-    trash_generation: u64,
-    now: DateTime<Utc>,
-) -> Result<RestoreClaimDecision, LifecycleReservationError> {
-    decide_restore_claim_inner(all, id, Some(trash_generation), now)
-}
-
-fn decide_restore_claim_inner(
-    all: &mut [Instance],
-    id: &str,
-    owned_trash_generation: Option<u64>,
-    now: DateTime<Utc>,
-) -> Result<RestoreClaimDecision, LifecycleReservationError> {
     let Some(stored) = all.iter_mut().find(|instance| instance.id == id) else {
         return Ok(RestoreClaimDecision::AlreadyGone);
     };
-    if let Some(generation) = owned_trash_generation {
-        stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Trash, generation);
-    }
     match stored.try_acquire_lifecycle_reservation(
         LifecycleOperation::Restore,
         Instance::LIFECYCLE_RESERVATION_TTL,
@@ -110,14 +87,9 @@ pub(crate) fn finalize_restore_commit(
     stored.project_path = project_path.to_string();
     stored.pre_trash_project_path = pre_trash_project_path.clone();
     stored.untrash();
+    stored.status = super::Status::Stopped;
     stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Restore, generation);
     RestoreCommit::Committed
-}
-
-pub(crate) fn release_trash_reservation(all: &mut [Instance], id: &str, generation: u64) {
-    if let Some(row) = all.iter_mut().find(|instance| instance.id == id) {
-        row.release_lifecycle_reservation_if_owned(LifecycleOperation::Trash, generation);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,30 +172,6 @@ mod tests {
             RestoreClaimDecision::Busy(LifecycleOperation::Restore),
         );
         assert_eq!(busy_generation, 1);
-        let mut handed_off = trashed("handed-off");
-        let trash_generation = handed_off
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Trash,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                now,
-            )
-            .unwrap();
-        instances.push(handed_off);
-        assert_eq!(
-            decide_restore_claim_after_trash(
-                &mut instances,
-                "handed-off",
-                trash_generation + 1,
-                now,
-            )
-            .unwrap(),
-            RestoreClaimDecision::Busy(LifecycleOperation::Trash),
-        );
-        assert_eq!(
-            decide_restore_claim_after_trash(&mut instances, "handed-off", trash_generation, now,)
-                .unwrap(),
-            RestoreClaimDecision::Claimed(trash_generation + 1),
-        );
     }
 
     #[test]
@@ -256,6 +204,7 @@ mod tests {
     fn restore_commit_requires_exact_generation() {
         let now = Utc::now();
         let mut row = trashed("session");
+        row.status = super::super::Status::Running;
         let generation = row
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Restore,
@@ -276,6 +225,7 @@ mod tests {
             RestoreCommit::Superseded,
         );
         assert!(instances[0].is_trashed());
+        assert_eq!(instances[0].status, super::super::Status::Running);
         assert_eq!(
             finalize_restore_commit(
                 &mut instances,
@@ -287,6 +237,7 @@ mod tests {
             RestoreCommit::Committed,
         );
         assert!(!instances[0].is_trashed());
+        assert_eq!(instances[0].status, super::super::Status::Stopped);
         assert_eq!(instances[0].project_path, "/tmp/restored");
         assert_eq!(instances[0].lifecycle_reservation, None);
     }

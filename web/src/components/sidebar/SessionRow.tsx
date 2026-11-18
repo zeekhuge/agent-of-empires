@@ -1,111 +1,77 @@
-import { memo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { memo, useCallback, useId, useMemo, useRef, useState } from "react";
 import { Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
-import {
-  attachSessionProject,
-  createSession,
-  renameSession,
-  setSessionColor,
-  setSessionNotifications,
-  setWorktreeName,
-  smartRenameSession,
-  summarizeSession,
-  updateSessionGroup,
-} from "../../lib/api";
-import { isSessionActive } from "../../lib/session";
+import { renameSession, type RuntimeCursor, type SessionMutation } from "../../lib/api";
+import { isFreshIdle, isSessionActive } from "../../lib/session";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
-import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
-import { usePluginAttention } from "../../lib/pluginUiContext";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { useSessionColorsEnabled } from "../../lib/sessionColors";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
-import { requestOpenSession } from "../../lib/sessionRoute";
-import { requestSwitchAgent } from "../../lib/switchAgentTrigger";
-import type { OptimisticTriage } from "../../lib/sidebarOptimistic";
+import { EMPTY_OPTIMISTIC, type OptimisticTriage, type RowOptimistic } from "../../lib/sidebarOptimistic";
+import { sessionWorkspace } from "../../lib/sessionWorkspace";
 import { reportError, reportInfo } from "../../lib/toastBus";
-import { ContextMenu } from "../ContextMenu";
-import { SessionGroupModal } from "../SessionGroupModal";
+import { MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
+import { statusMeaning } from "../../lib/statusLegend";
 import { StatusGlyph } from "../StatusGlyph";
+import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
-import { AddProjectModal } from "./AddProjectModal";
-import { RowSubRows, RowTrailingBadges } from "./RowBadges";
-import { deriveRowModel, SESSION_COLOR_OPTIONS, type RowModel } from "./rowModel";
-import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
-import { SnoozeModal } from "./SnoozeModal";
-import type { RowActivate, RowBulkApi, RowContextScope } from "./types";
+import { GroupExpandToggle, RowSubRows, RowTrailingBadges } from "./RowBadges";
+import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
+import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
+import { useSessionRowModel } from "./useSessionRowModel";
+import type { ClickModifiers, RowActivate, RowBulkApi, RowContextScope } from "./types";
 import { useLongPress } from "./useLongPress";
-import { usePendingSetting } from "./usePendingSetting";
-import { WorkdirNameModal } from "./WorkdirNameModal";
 
-type Modal = "snooze" | "workdir" | "addProject" | "group" | null;
+// A sibling row always navigates and never consults the group's selection.
+const NAVIGATE_ONLY: ClickModifiers = { metaKey: false, ctrlKey: false, shiftKey: false };
+const SINGLE_SCOPE: RowContextScope = { kind: "single" };
 
-export interface SessionRowProps {
+export interface SessionRowProps extends SessionActionHandlers {
+  /** Identity of this rendered row; a workspace split across buckets has one per bucket. */
+  rowKey: string;
   workspace: Workspace;
+  observedById: Record<string, RuntimeCursor>;
+  runtimeEpoch: string | null;
+  onSessionMutation: (mutation: SessionMutation) => void;
   isActive: boolean;
   isSelected: boolean;
   onActivate: RowActivate;
-  /** Receives the row's sessions, which a group slice narrows to a subset of the workspace. */
-  onDelete?: (sessionIds: string[]) => void;
-  onStop?: (sessionId: string) => void;
-  onStart?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
-  /** Opens the wizard prefilled from this row's project, like the group header's "+". */
-  onCreateSession?: (repoPath: string) => void;
   readOnly?: boolean;
   indented?: boolean;
   optimistic: OptimisticTriage;
-  onPinToggle: (ws: Workspace, pinned: boolean) => void;
-  onArchiveToggle: (ws: Workspace, archived: boolean) => void;
-  onSnooze: (ws: Workspace, minutes: number | null) => void;
-  onUnreadToggle: (ws: Workspace, markUnread: boolean) => void;
   bulkApi: RowBulkApi;
+  /** Only passed to rows that can expand, so a navigation does not re-render every other row. */
+  activeSessionId?: string | null;
+  /** Looks up an expanded sibling's own optimistic triage; only passed to rows that can expand. */
+  optimisticFor?: (workspace: Workspace) => RowOptimistic;
 }
 
 export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
-  const { workspace, isActive, isSelected, onActivate, readOnly, indented, bulkApi } = props;
+  const { rowKey, workspace, isActive, isSelected, onActivate, readOnly, indented, bulkApi } = props;
   const idleDecayWindowMs = useIdleDecayWindowMs();
-  const unreadIndicatorEnabled = useUnreadIndicatorEnabled();
-  const pluginAttention = usePluginAttention();
   const sessionColorsEnabled = useSessionColorsEnabled();
   const compact = useSidebarCompact();
-  const derived = deriveRowModel(workspace, props.optimistic, {
-    idleDecayWindowMs,
-    isActive,
-    unreadIndicatorEnabled,
-    pluginAttention,
-  });
-  const { label, sessionId, isDeleting, navigationSession } = derived;
-  const [notifyPreset, setNotify] = usePendingSetting(
-    derived.notifyPreset,
-    (preset) => (sessionId ? setSessionNotifications(sessionId, preset) : Promise.resolve(false)),
-    () => reportError("Could not change notifications. Please try again."),
+  const { model, setNotify, setColor } = useSessionRowModel(workspace, props.optimistic, isActive, props);
+  const { label, sessionId, isDeleting, navigationSession } = model;
+  const [expanded, setExpanded] = useState(false);
+  const siblingBulkApi = useMemo<RowBulkApi>(() => ({ ...bulkApi, prepareScope: () => SINGLE_SCOPE }), [bulkApi]);
+  const activateSibling = useCallback<RowActivate>(
+    (_siblingId, _e, siblingSessionId) => onActivate(workspace.id, NAVIGATE_ONLY, siblingSessionId),
+    [onActivate, workspace.id],
   );
-  const [sessionColor, setColor] = usePendingSetting(
-    derived.sessionColor,
-    // The row shows any session's color, so every session must change for the pick to stick.
-    async (color) =>
-      (await Promise.all(workspace.sessions.map((s) => setSessionColor(s.id, color)))).every((r) => r != null),
-    () => reportError("Could not change the session color. Please try again."),
-  );
-  const model: RowModel = {
-    ...derived,
-    notifyPreset,
-    sessionColor,
-    sessionColorDot: SESSION_COLOR_OPTIONS.find((o) => o.key === sessionColor)?.dotClass ?? null,
-  };
 
-  const [modal, setModal] = useState<Modal>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(label);
   const renameRef = useRef<HTMLInputElement>(null);
   const rowRef = useRef<HTMLAnchorElement>(null);
+  // The glyph's tooltip: on hovering the glyph, or on keyboard focus of the row, which stays the
+  // focus target and is described by it.
+  const [glyphTip, setGlyphTip] = useState<"hover" | "focus" | null>(null);
+  const glyphTipId = useId();
 
   const openedAtRef = useRef(0);
-  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number; scope: RowContextScope }>(
-    openedAtRef,
-  );
-  const openMenuAt = (x: number, y: number) => openMenu({ x, y, scope: bulkApi.prepareScope(workspace) });
+  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<SessionMenuState>(openedAtRef);
+  const openMenuAt = (x: number, y: number) => openMenu({ x, y, scope: bulkApi.prepareScope(rowKey) });
   const longPress = useLongPress(!!sessionId && !isDeleting, (x, y) => {
     openedAtRef.current = Date.now();
     openMenuAt(x, y);
@@ -118,6 +84,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     if (!trimmed || trimmed === model.sessionTitle || !sessionId) return;
     const result = await renameSession(sessionId, trimmed);
     if (result.ok) {
+      props.onSessionMutation(result);
       // The title persisted; a tmux rekey warning is informational.
       result.warnings?.forEach((warning) => reportInfo(warning));
     } else {
@@ -131,12 +98,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     setRenameValue(model.sessionTitle || label);
     setRenaming(true);
     requestAnimationFrame(() => renameRef.current?.select());
-  };
-  const actions = {
-    ...buildRowActions(props, model, closeMenu, setModal),
-    rename: startRename,
-    notify: setNotify,
-    color: setColor,
   };
 
   if (renaming) {
@@ -167,6 +128,12 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       : isActive
         ? "text-text-primary"
         : "text-text-secondary";
+  const glyphMeaning = model.showUnreadGlyph
+    ? MARK_MEANING.unread
+    : statusMeaning(model.status, {
+        dormant: model.dormant,
+        fresh: isFreshIdle({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs),
+      });
   const navigationSessionId = navigationSession?.id ?? null;
   const sessionPath = navigationSessionId ? `/session/${encodeURIComponent(navigationSessionId)}` : "/";
 
@@ -180,14 +147,20 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         aria-current={isActive && sessionPath === window.location.pathname ? "page" : undefined}
         data-active-session-row={isActive || undefined}
         data-testid="sidebar-session-row"
-        title={model.needsAttention ? `${label} · ${model.attentionHint}` : label}
+        aria-describedby={glyphTip ? glyphTipId : undefined}
         draggable={false}
+        {...{ [NAV_ITEM]: "" }}
+        onKeyDown={onSidebarArrowKey}
+        onFocus={(e) => {
+          if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
+        }}
+        onBlur={() => setGlyphTip(null)}
         onClick={(e) => {
           // Middle-click and Alt+click keep the browser's href behavior.
           if (e.button !== 0 || e.altKey) return;
           e.preventDefault();
           if (isDeleting || longPress.fired.current) return;
-          onActivate(workspace.id, e, navigationSessionId);
+          onActivate(rowKey, e, navigationSessionId);
         }}
         onContextMenu={(e) => {
           if (isDeleting) return;
@@ -202,29 +175,53 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       >
         {isSelected && <span className="sr-only">Selected</span>}
         <div className="flex items-center gap-2">
-          <span
-            className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
-              attention ? "motion-safe:animate-pulse font-semibold" : ""
-            }`}
-            data-attention={attention ? "true" : undefined}
-            aria-label={attention ? `${model.status} · ${model.attentionHint}` : undefined}
+          <Tooltip
+            text={meaningText(glyphMeaning)}
+            detail={
+              // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+              // and Error already say it in the glyph's meaning, so only other attention adds a line.
+              [
+                // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
+                // and the reason still has to show.
+                model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+                  ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+                  : null,
+                glyphTip === "focus" ? "Press Enter to open" : null,
+              ]
+                .filter(Boolean)
+                .join(" \u00b7 ") || undefined
+            }
+            id={glyphTipId}
+            open={glyphTip !== null}
           >
-            {model.showUnreadGlyph ? (
-              <span title="Unread" aria-label="Unread" data-testid="sidebar-unread-dot">
-                ●
-              </span>
-            ) : (
-              <StatusGlyph
-                status={model.status}
-                createdAt={model.createdAt}
-                idleEnteredAt={model.idleEnteredAt}
-                dormant={model.dormant}
-              />
-            )}
-          </span>
+            <span
+              className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
+                attention ? "motion-safe:animate-pulse font-semibold" : ""
+              }`}
+              data-attention={attention ? "true" : undefined}
+              data-testid="sidebar-status-glyph"
+              aria-label={attention ? `${model.status} · ${model.attentionHint}` : undefined}
+              // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+              onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+              onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+            >
+              {model.showUnreadGlyph ? (
+                <span aria-label="Unread" data-testid="sidebar-unread-dot">
+                  ●
+                </span>
+              ) : (
+                <StatusGlyph
+                  status={model.status}
+                  createdAt={model.createdAt}
+                  idleEnteredAt={model.idleEnteredAt}
+                  dormant={model.dormant}
+                />
+              )}
+            </span>
+          </Tooltip>
           <div className="min-w-0 flex-1">
             <span
-              className={`flex items-center gap-1.5 text-[13px] md:text-[14px] ${labelTone} ${model.effectivePinned ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic opacity-70" : ""}`}
+              className={`flex items-center gap-1.5 text-[13px] md:text-[14px] ${labelTone} ${model.effectivePinned ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
             >
               {sessionColorsEnabled && model.sessionColorDot && (
                 <span
@@ -236,201 +233,75 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 />
               )}
               {!compact && model.effectivePinned && (
-                <span title="Pinned" aria-label="Pinned" className="shrink-0 inline-flex text-brand-400">
-                  <Pin className="h-3 w-3 -rotate-45" />
-                </span>
+                <Tooltip text={meaningText(MARK_MEANING.pinned)}>
+                  <span
+                    aria-label="Pinned"
+                    data-testid="sidebar-pinned-mark"
+                    className="shrink-0 inline-flex text-brand-400"
+                  >
+                    <Pin className="h-3 w-3 -rotate-45" />
+                  </span>
+                </Tooltip>
               )}
               {model.isFavorited && (
-                <span title="Favorited" aria-label="Favorited" className="shrink-0 text-favorite">
-                  ✦
-                </span>
+                <Tooltip text={meaningText(MARK_MEANING.favorite)}>
+                  <span aria-label="Favorited" data-testid="sidebar-favorite-mark" className="shrink-0 text-favorite">
+                    ✦
+                  </span>
+                </Tooltip>
               )}
               <span className="truncate" title={label}>
                 {label}
               </span>
               {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
+              {!compact && (
+                <GroupExpandToggle
+                  count={workspace.sessions.length}
+                  expanded={expanded}
+                  onToggle={() => setExpanded((e) => !e)}
+                />
+              )}
             </span>
             {!compact && <RowSubRows first={model.firstSession} />}
           </div>
         </div>
       </a>
-      {menu && (
-        <ContextMenu
-          menu={menu}
-          menuRef={menuRef}
-          testId="sidebar-context-menu"
-          minWidth="min-w-[240px]"
-          sheetOnMobile
-          label={menu.scope.kind === "bulk" ? `${menu.scope.count} selected sessions` : `${label} actions`}
-          heading={
-            menu.scope.kind === "bulk" ? (
-              <span className="text-sm text-text-primary">{menu.scope.count} selected</span>
-            ) : (
-              <span className="flex items-center gap-2 text-sm font-mono text-text-primary">
-                <span className={`shrink-0 leading-none ${model.textClass}`}>
-                  <StatusGlyph
-                    status={model.status}
-                    createdAt={model.createdAt}
-                    idleEnteredAt={model.idleEnteredAt}
-                    dormant={model.dormant}
-                  />
-                </span>
-                {model.sessionColorDot && sessionColorsEnabled && (
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${model.sessionColorDot}`} aria-hidden="true" />
-                )}
-                <span className="truncate">{label}</span>
-              </span>
-            )
-          }
-          onClose={closeMenu}
-          returnFocusTo={rowRef}
-        >
-          {menu.scope.kind === "bulk" ? (
-            <BulkTriageMenuItems buckets={menu.scope.buckets} api={bulkApi} onDone={closeMenu} />
-          ) : (
-            <SingleRowMenuItems
-              model={model}
-              readOnly={readOnly}
-              colorsEnabled={sessionColorsEnabled}
-              unreadEnabled={unreadIndicatorEnabled}
-              actions={actions}
-            />
-          )}
-        </ContextMenu>
-      )}
-      <RowModals
-        modal={modal}
-        setModal={setModal}
+      <SessionActionsMenu
+        menu={menu}
+        menuRef={menuRef}
+        closeMenu={closeMenu}
+        returnFocusTo={rowRef}
+        workspace={workspace}
         model={model}
-        onSnooze={(minutes) => {
-          closeMenu();
-          setModal(null);
-          props.onSnooze(workspace, minutes);
-        }}
+        setNotify={setNotify}
+        setColor={setColor}
+        readOnly={readOnly}
+        handlers={props}
+        onRename={startRename}
+        bulkApi={bulkApi}
       />
+      {expanded && !compact && workspace.sessions.length > 1 && (
+        // The guide line is what reads as "these rows belong to the header above"; indentation
+        // alone is too subtle a shift to carry that on its own.
+        <div className="ml-4 border-l border-surface-700/50" data-testid="sidebar-expanded-sessions">
+          {workspace.sessions.map((session) => {
+            const sibling = sessionWorkspace(workspace, session);
+            return (
+              <SessionRow
+                key={session.id}
+                {...props}
+                workspace={sibling}
+                indented
+                isActive={session.id === (props.activeSessionId ?? null)}
+                isSelected={false}
+                onActivate={activateSibling}
+                bulkApi={siblingBulkApi}
+                optimistic={props.optimisticFor?.(sibling) ?? EMPTY_OPTIMISTIC}
+              />
+            );
+          })}
+        </div>
+      )}
     </>
   );
 });
-
-/** Menu actions; each closes the menu first so its dismiss listener cannot race a modal mount.
- *  Pin, unread, notify and color are in-place toggles that keep it open; the row supplies the last two. */
-function buildRowActions(
-  props: SessionRowProps,
-  model: RowModel,
-  closeMenu: () => void,
-  setModal: (m: Modal) => void,
-): Omit<SingleRowActions, "rename" | "notify" | "color"> {
-  const { workspace } = props;
-  const { firstSession: first, acpSession: acp } = model;
-  const after = (fn: () => unknown) => () => {
-    closeMenu();
-    void fn();
-  };
-  return {
-    newSession:
-      props.onCreateSession && model.newSessionRepoPath
-        ? after(() => props.onCreateSession!(model.newSessionRepoPath!))
-        : undefined,
-    editWorkdir: after(() => setModal("workdir")),
-    addProject: after(() => setModal("addProject")),
-    editGroup: after(() => setModal("group")),
-    switchView: after(() => first && props.onSwitchView?.(first.id, first.view !== "structured")),
-    // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
-    switchAgent: after(() => {
-      if (!acp) return;
-      requestOpenSession(acp.id);
-      requestSwitchAgent(acp.id);
-    }),
-    fork: after(async () => {
-      if (!acp?.acp_session_id || !acp.acp_can_fork) return;
-      const result = await createSession({
-        path: acp.project_path,
-        tool: acp.tool,
-        view: "structured",
-        profile: acp.profile || undefined,
-        fork_from: acp.acp_session_id,
-      });
-      if (result.ok && result.session) requestOpenSession(result.session.id);
-      else reportError(result.error ?? "Could not fork this session. Please try again.");
-    }),
-    autoName: after(async () => {
-      if (!acp) return;
-      const result = await smartRenameSession(acp.id);
-      if (!result.ok) reportError(result.message ?? "Could not start auto-name. Please try again.");
-    }),
-    summarize: after(async () => {
-      if (!acp) return;
-      const result = await summarizeSession(acp.id);
-      if (result.ok) reportInfo("Summarizing the conversation so far…");
-      else reportError(result.message ?? "Could not start the summary. Please try again.");
-    }),
-    stop: after(() => first && props.onStop?.(first.id)),
-    start: after(() => first && props.onStart?.(first.id)),
-    pin: () => props.onPinToggle(workspace, !model.effectivePinned),
-    archive: after(() => props.onArchiveToggle(workspace, !model.effectiveArchived)),
-    openSnooze: after(() => setModal("snooze")),
-    unsnooze: after(() => {
-      setModal(null);
-      props.onSnooze(workspace, null);
-    }),
-    unread: () => props.onUnreadToggle(workspace, !model.effectiveUnread),
-    remove: after(() => props.onDelete?.(workspace.sessions.map((s) => s.id))),
-  };
-}
-
-function RowModals({
-  modal,
-  setModal,
-  model,
-  onSnooze,
-}: {
-  modal: Modal;
-  setModal: (m: Modal) => void;
-  model: RowModel;
-  onSnooze: (minutes: number) => void;
-}) {
-  const { label, sessionId } = model;
-  const close = () => setModal(null);
-  if (modal === "snooze") {
-    return createPortal(<SnoozeModal title={label} onCancel={close} onPick={onSnooze} />, document.body);
-  }
-  if (modal === "group") {
-    return createPortal(
-      <SessionGroupModal
-        sessionTitle={model.sessionTitle || label}
-        currentGroup={model.firstSession?.group_path ?? ""}
-        onSave={async (group) => (sessionId ? updateSessionGroup(sessionId, group) : false)}
-        onClose={close}
-      />,
-      document.body,
-    );
-  }
-  if (!sessionId) return null;
-  if (modal === "workdir") {
-    return createPortal(
-      <WorkdirNameModal
-        title={label}
-        currentBranch={model.branchLabel}
-        onCancel={close}
-        onSubmit={async (name, renameBranch) => {
-          const res = await setWorktreeName(sessionId, name, renameBranch);
-          if (res.ok) close();
-          return res;
-        }}
-      />,
-      document.body,
-    );
-  }
-  if (modal === "addProject") {
-    return createPortal(
-      <AddProjectModal
-        title={label}
-        onCancel={close}
-        onDone={close}
-        onSubmit={(project, attachExistingBranch) => attachSessionProject(sessionId, project, { attachExistingBranch })}
-      />,
-      document.body,
-    );
-  }
-  return null;
-}

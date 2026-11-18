@@ -1,7 +1,47 @@
 use std::process::{Child, Command};
+pub(super) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o022 == 0,
+        "Recovery evidence must be an owned, non-shared regular file"
+    );
+    Ok(())
+}
 
 pub(super) fn close_frozen_payload() -> std::io::Result<()> {
     nix::unistd::close(4).map_err(std::io::Error::from)
+}
+
+pub(super) fn inherit_file_at_fd(
+    command: &mut Command,
+    file: std::fs::File,
+    target: std::os::fd::RawFd,
+) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: lseek, dup2 and fcntl are async-signal-safe, the only pre_exec requirement.
+    unsafe {
+        command.pre_exec(move || {
+            let source = file.as_raw_fd();
+            // macOS `/dev/fd/N` shares this offset instead of reopening the file.
+            let result = if libc::lseek(source, 0, libc::SEEK_SET) < 0 {
+                -1
+            } else if source == target {
+                libc::fcntl(target, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(source, target)
+            };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 pub(super) fn exec_command(command: &mut Command) -> std::io::Error {
@@ -33,9 +73,41 @@ pub(super) fn kill_process_group(child: &Child) {
     signal_process_group(child, nix::sys::signal::Signal::SIGKILL);
 }
 
+pub(super) fn try_wait_status_hook(
+    child: &mut Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use nix::libc;
+    // nix gates `waitid` off on macOS, so call libc directly on every Unix.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    if unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, flags) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    // Retain the exited leader until cleanup so its group ID cannot be reused.
+    kill_process_group(child);
+    child.wait().map(Some)
+}
+
 fn signal_process_group(child: &Child, signal: nix::sys::signal::Signal) {
     let Ok(pid) = i32::try_from(child.id()) else {
         return;
     };
     let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
+}
+
+pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let null = std::fs::File::open("/dev/null")?;
+    // Replace the inherited transaction descriptor without leaving fd0 vacant.
+    if unsafe { nix::libc::dup2(null.as_raw_fd(), nix::libc::STDIN_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }

@@ -2,15 +2,18 @@
 //! session and apply configured defaults.
 
 use crate::acp::agent_compat::{self, ExpectedAgent};
+use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail};
-use agent_client_protocol::schema::v1::{
+use crate::acp::transcript::LOAD_FAILED_PREFIX;
+use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
     SessionId,
 };
-use agent_client_protocol::{Agent, ConnectionTo, JsonRpcRequest};
-use std::collections::VecDeque;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, JsonRpcRequest};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,7 +27,8 @@ use super::ReadyTx;
 use crate::acp::acp_client::commands::{ClientCmd, ConnectMode};
 use crate::acp::acp_client::config_options::{
     apply_config_default, config_option_failure_event, config_options_event, mode_config_id,
-    modes_available_event, thought_level_config_id, ConfigOptionDispatchPurpose, SessionChannels,
+    model_config_values, modes_available_event, thought_level_config_id,
+    ConfigOptionDispatchPurpose, SessionChannels,
 };
 use crate::acp::acp_client::control::{establish_session_v3, DaemonControlClient};
 use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
@@ -34,6 +38,35 @@ use crate::acp::acp_client::session_identity::ordered_session_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
+
+/// Announced when `session/new` replaces a conversation the user expects to
+/// continue. `stored` is absent after a view switch that lost the id.
+fn initial_reset_reason(
+    stored: bool,
+    load_session_capable: bool,
+    fork_requested: bool,
+    prior_conversation: bool,
+) -> Option<String> {
+    if fork_requested {
+        return None;
+    }
+    if stored && !load_session_capable {
+        return Some("session/load unavailable; started a new session with empty context".into());
+    }
+    (!stored && prior_conversation).then(|| {
+        "Conversation context reset; the previous conversation could not be resumed.".into()
+    })
+}
+
+/// A prior conversation drops the prefix the transcript suppresses, since the
+/// view switch cleared the history that suppression looks for.
+fn load_failed_reason(prior_conversation: bool, error: &impl std::fmt::Display) -> String {
+    if prior_conversation {
+        format!("Conversation context reset; {LOAD_FAILED_PREFIX}: {error}")
+    } else {
+        format!("{LOAD_FAILED_PREFIX}: {error}")
+    }
+}
 
 /// Debug builds honor `AOE_RESUME_IDLE_GRACE_MS`, clamped to at least 100ms.
 fn resume_idle_grace() -> Duration {
@@ -67,6 +100,7 @@ pub(super) struct EstablishCtx {
     pub(super) expected_agent: ExpectedAgent,
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) default_effort: Option<String>,
+    pub(super) default_model_config: BTreeMap<String, String>,
     pub(super) default_mode: Option<String>,
     pub(super) default_model: Option<String>,
     pub(super) source_profile: Option<String>,
@@ -92,14 +126,14 @@ pub(super) async fn establish(
     }
     let init: InitializeResponse = match ctx.control.as_ref() {
         Some(control) => {
-            let params = serde_json::to_value(build_initialize_request())
+            let params = serde_json::to_value(build_initialize_request(shared.profile))
                 .map_err(|e| acp_internal_error(format!("serialize initialize params: {e}")))?;
             serde_json::from_value(control.initialize(params).await?)
                 .map_err(|e| acp_internal_error(format!("deserialize initialize result: {e}")))?
         }
         None => {
             connection
-                .send_request(build_initialize_request())
+                .send_request(build_initialize_request(shared.profile))
                 .block_task()
                 .await?
         }
@@ -125,6 +159,36 @@ pub(super) async fn establish(
         return Ok(None);
     }
 
+    // A proxy announces itself on the initialize response; any other agent
+    // has no hello and is not held to the `_meta.aoe` contract.
+    let proxied = match init
+        .meta
+        .as_ref()
+        .map(aoe_meta::ProxyHello::from_meta)
+        .transpose()
+    {
+        Ok(hello) => hello.flatten().is_some(),
+        Err(err) => {
+            warn!(
+                target: "acp.protocol",
+                session = %label,
+                error = %err,
+                "proxy hello rejected; refusing to enter session"
+            );
+            let detail = StartupErrorDetail::InvalidProxyHello {
+                reason: err.to_string(),
+            };
+            let message = detail.user_message();
+            if let Some(tx) = ctx.ready_tx.lock().await.take() {
+                let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(
+                    IncompatibleAgentError { detail, message },
+                ))));
+            }
+            return Ok(None);
+        }
+    };
+    shared.aoe.begin_connection(proxied);
+
     let load_session_capable = init.agent_capabilities.load_session;
     // Re-derived on every connect (a respawn may land on another adapter
     // build) and emitted even when false so replay cannot keep a stale true.
@@ -146,16 +210,17 @@ pub(super) async fn establish(
             "agent supports _session/steering; mid-turn prompts will be injected into the running turn"
         );
     }
-    let arm_resume_watchdog = matches!(
-        &ctx.mode,
+    let (adopted_turn, live_recovery) = match &ctx.mode {
         ConnectMode::Resume {
-            in_flight_turn: true,
+            in_flight_turn,
+            live_recovery,
             ..
-        }
-    );
+        } => (*in_flight_turn, *live_recovery),
+        ConnectMode::Fresh { .. } => (false, None),
+    };
     shared
         .adopted_turn_active
-        .store(arm_resume_watchdog, Ordering::Relaxed);
+        .store(adopted_turn, Ordering::Relaxed);
     info!(
         target: "acp.protocol",
         session = %label,
@@ -185,6 +250,7 @@ pub(super) async fn establish(
         close_capable: init.agent_capabilities.session_capabilities.close.is_some(),
         source_profile: ctx.source_profile,
         default_effort: ctx.default_effort,
+        default_model_config: ctx.default_model_config,
         default_mode: ctx.default_mode,
         default_model: ctx.default_model,
         agent_cwd: ctx.agent_cwd,
@@ -194,11 +260,14 @@ pub(super) async fn establish(
         pending_prompts: VecDeque::new(),
     };
     session.acp_session_id = match ctx.mode {
-        ConnectMode::Resume { acp_session_id, .. } => session.resume(acp_session_id).await?,
+        ConnectMode::Resume { acp_session_id, .. } => {
+            session.resume(acp_session_id, live_recovery).await?
+        }
         ConnectMode::Fresh {
             stored_acp_session_id,
             seed_history_replay,
             fork_from,
+            prior_conversation,
         } => {
             let fork_capable = init.agent_capabilities.session_capabilities.fork.is_some();
             session
@@ -209,27 +278,58 @@ pub(super) async fn establish(
                     fork_capable,
                     load_session_capable,
                     mcp_servers,
+                    prior_conversation,
                 )
                 .await?
         }
     };
     session.apply_default_model().await;
     session.apply_default_effort().await;
-    if arm_resume_watchdog {
-        spawn_resume_idle_watchdog(shared);
+    session.apply_default_model_config().await;
+    if adopted_turn && live_recovery.is_none() {
+        spawn_resume_idle_watchdog(
+            shared,
+            session
+                .control
+                .as_ref()
+                .map(|control| control.disconnected.clone()),
+        );
     }
     Ok(Some(session))
+}
+
+/// A live busy or task lease holds the turn open however long the agent is
+/// silent; the grace counts again once it expires.
+fn resume_idle_expired(
+    idle_ms: i64,
+    grace_ms: i64,
+    leases: &aoe_meta::lease::LeaseTable,
+    now: i64,
+) -> bool {
+    idle_ms >= grace_ms && !leases.working(now)
 }
 
 /// Fallback when an adopted turn neither completes nor shows activity, so the
 /// UI cannot stay "thinking" forever. Once the turn is observable, completion
 /// belongs to the between-prompt watchdog.
-fn spawn_resume_idle_watchdog(shared: Arc<Shared>) {
+fn spawn_resume_idle_watchdog(
+    shared: Arc<Shared>,
+    disconnected: Option<tokio_util::sync::CancellationToken>,
+) {
     let grace_ms = resume_idle_grace().as_millis() as i64;
     let interval = resume_idle_check_interval();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                biased;
+                _ = async {
+                    match &disconnected {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
+                _ = tokio::time::sleep(interval) => {}
+            }
             if shared.terminal_claim.claimed()
                 || shared.prompt_sent_since_attach.load(Ordering::Relaxed)
             {
@@ -243,8 +343,9 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>) {
                 );
                 return;
             }
-            let idle_ms = now_ms() - shared.last_event_at.load(Ordering::Relaxed);
-            if idle_ms >= grace_ms {
+            let now = now_ms();
+            let idle_ms = now - shared.last_event_at.load(Ordering::Relaxed);
+            if resume_idle_expired(idle_ms, grace_ms, &shared.aoe.leases, now) {
                 if shared.terminal_claim.claim() {
                     info!(
                         target: "acp.protocol",
@@ -295,19 +396,40 @@ impl Session {
     /// The agent still owns the live session, so no load/new is sent. A prior
     /// daemon's reset may commit after our registry snapshot, so a runner's
     /// cached identity wins.
-    async fn resume(&self, stored: String) -> Result<SessionId, agent_client_protocol::Error> {
-        let stored = match self.control.as_ref() {
-            Some(control) => control.resume_session().await?,
-            None => stored,
+    async fn resume(
+        &self,
+        stored: String,
+        resume_by: Option<tokio::time::Instant>,
+    ) -> Result<SessionId, agent_client_protocol::Error> {
+        let runner = match self.control.as_ref() {
+            Some(control) => match resume_by {
+                Some(deadline) => tokio::time::timeout_at(deadline, control.resume_session())
+                    .await
+                    .map_err(|_| acp_internal_error("runner control resume timed out".into()))??,
+                None => control.resume_session().await?,
+            },
+            None => stored.clone(),
         };
         info!(
             target: "acp.protocol",
             session = %self.shared.session_label,
             stored_id = %stored,
+            runner_id = %runner,
             "resume mode: reusing runner session without agent load/new"
         );
-        // Clears a sticky startup error in the UI; same-id is a no-op server-side.
-        let id = SessionId::from(stored);
+        if runner != stored {
+            // Ahead of the assignment, so the reset's id clear is overwritten by the new id.
+            self.shared
+                .emit(Event::SessionContextReset {
+                    reason:
+                        "Conversation context reset; the agent resumed a different conversation."
+                            .to_string(),
+                })
+                .await;
+        }
+        // Confirmed replay must finish despite backpressure or the reattach attempt deadline.
+        // Same-id assignment clears a sticky UI error without a server-side reset.
+        let id = SessionId::from(runner);
         self.shared.commit_session(id.clone()).await?;
         Ok(id)
     }
@@ -329,6 +451,7 @@ impl Session {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fresh(
         &mut self,
         stored: Option<String>,
@@ -337,14 +460,21 @@ impl Session {
         fork_capable: bool,
         load_session_capable: bool,
         mcp_servers: Vec<McpServer>,
+        prior_conversation: bool,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let label = self.shared.session_label.clone();
+        // An import or fork seeds an empty store from the replay.
+        if seed_history_replay {
+            self.shared.seed_user_replay.store(true, Ordering::Relaxed);
+        }
         let fork_requested = fork_from.as_deref().is_some_and(|s| !s.is_empty());
         // Lost resume context is announced only once a replacement succeeds.
-        let mut context_reset_reason =
-            (stored.is_some() && !load_session_capable && !fork_requested).then(|| {
-                "session/load unavailable; started a new session with empty context".to_string()
-            });
+        let mut context_reset_reason = initial_reset_reason(
+            stored.is_some(),
+            load_session_capable,
+            fork_requested,
+            prior_conversation,
+        );
 
         if should_fork(fork_from.as_deref(), fork_capable) {
             // Never falls through to session/new, which would hand the user
@@ -428,7 +558,11 @@ impl Session {
             }
             let req = LoadSessionRequest::new(stored.clone(), self.agent_cwd.clone())
                 .mcp_servers(mcp_servers.clone());
-            match self.load_request(req).await {
+            // The replay precedes the reply, and holds no lease.
+            self.shared.aoe.set_loading_history(true);
+            let loaded = self.load_request(req).await;
+            self.shared.aoe.set_loading_history(false);
+            match loaded {
                 Ok(resp) => {
                     self.session_from_storage = true;
                     info!(
@@ -476,7 +610,7 @@ impl Session {
                         .suppress_history_replay
                         .store(false, Ordering::Relaxed);
                     if !fork_requested {
-                        context_reset_reason = Some(format!("session/load failed: {e}"));
+                        context_reset_reason = Some(load_failed_reason(prior_conversation, &e));
                     }
                 }
             }
@@ -586,6 +720,7 @@ impl Session {
             Ok(options) => {
                 self.channels.thought_level_config_option_id =
                     thought_level_config_id(&options).map(|id| id.0.to_string());
+                self.channels.model_config = model_config_values(&options);
             }
             Err(reason) => {
                 let event = config_option_failure_event(
@@ -601,13 +736,13 @@ impl Session {
 
     /// Effort is a pin carried across respawns, which resume via load or fork,
     /// so it applies after any establish path. Resume captures no option id.
-    async fn apply_default_effort(&self) {
+    async fn apply_default_effort(&mut self) {
         let Some(effort) = self.default_effort.as_deref() else {
             return;
         };
         match self.channels.thought_level_config_option_id.as_deref() {
             Some(config_id) => {
-                let _ = apply_config_default(
+                let result = apply_config_default(
                     &self.connection,
                     &self.shared.event_tx,
                     self.acp_session_id.clone(),
@@ -616,6 +751,9 @@ impl Session {
                     &self.shared.session_label,
                 )
                 .await;
+                if let Ok(options) = result {
+                    self.channels.model_config = model_config_values(&options);
+                }
             }
             None => debug!(
                 target: "acp.protocol",
@@ -623,5 +761,100 @@ impl Session {
                 "structured view effort skipped; no thought_level option"
             ),
         }
+    }
+}
+
+impl Session {
+    /// Runs last: a model switch rebuilds the option set, so each pick is
+    /// checked against what the model now advertises. An option the model
+    /// lacks is skipped; a rejection is only warned.
+    async fn apply_default_model_config(&mut self) {
+        let label = &self.shared.session_label;
+        for (id, value) in &self.default_model_config {
+            match self.channels.model_config.get(id) {
+                None => debug!(
+                    target: "acp.protocol",
+                    session = %label,
+                    config_id = %id,
+                    "structured view model_config skipped; option not advertised"
+                ),
+                Some(current) if current == value => debug!(
+                    target: "acp.protocol",
+                    session = %label,
+                    config_id = %id,
+                    "structured view model_config already current"
+                ),
+                Some(_) => {
+                    let result = apply_config_default(
+                        &self.connection,
+                        &self.shared.event_tx,
+                        self.acp_session_id.clone(),
+                        SessionConfigId::new(id.clone()),
+                        value,
+                        label,
+                    )
+                    .await;
+                    if let Ok(options) = result {
+                        self.channels.model_config = model_config_values(&options);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_lease_holds_the_resume_idle_stop_until_it_expires() {
+        use aoe_meta::{LeaseKind, LeaseOp, LeaseVerb};
+        let leases = aoe_meta::lease::LeaseTable::default();
+        let acquire = LeaseOp {
+            id: "bg".into(),
+            kind: LeaseKind::Busy,
+            op: LeaseVerb::Acquire,
+            ttl_ms: Some(60_000),
+        };
+        leases.apply(&acquire, 0).unwrap();
+        // (now, idle since the lease frame, stop expected); grace is 30s.
+        for (now, idle, stop) in [
+            (31_000, 31_000, false),
+            (59_999, 59_999, false),
+            (60_000, 60_000, true),
+        ] {
+            assert_eq!(
+                resume_idle_expired(idle, 30_000, &leases, now),
+                stop,
+                "{now}"
+            );
+        }
+        assert!(resume_idle_expired(
+            30_000,
+            30_000,
+            &Default::default(),
+            30_000
+        ));
+    }
+
+    #[test]
+    fn reset_reasons_follow_prior_conversation() {
+        // (stored, load_capable, fork, prior) -> announced
+        for (stored, load, fork, prior, announced) in [
+            (false, true, false, true, true),
+            (false, true, false, false, false),
+            (false, true, true, true, false),
+            (true, false, false, false, true),
+            (true, true, false, true, false),
+        ] {
+            assert_eq!(
+                initial_reset_reason(stored, load, fork, prior).is_some(),
+                announced,
+                "stored={stored} load={load} fork={fork} prior={prior}"
+            );
+        }
+        assert!(load_failed_reason(false, &"boom").starts_with(LOAD_FAILED_PREFIX));
+        assert!(!load_failed_reason(true, &"boom").starts_with(LOAD_FAILED_PREFIX));
     }
 }

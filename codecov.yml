@@ -31,37 +31,36 @@ codecov:
   # Codecov trust the paths as uploaded. (#2157)
   disable_default_path_fixes: true
   # Hold all Codecov notifications (PR comment + status checks) until every
-  # coverage upload has landed. Counts UPLOADS, not flags: vitest (1) +
-  # playwright-mocked (1) + playwright-live (2, one per shard) = 4. With a
-  # lower number Codecov posts mid-run, before the last live shard reports,
-  # so the comment/status reflect partial coverage. Keep this in sync with
-  # the playwright-live shard count (`shard: [1, 2]` in tests.yml).
+  # coverage upload has landed. Counts UPLOADS, not flags: vitest,
+  # playwright-mocked and playwright-live, one each. With a lower number
+  # Codecov posts mid-run with partial coverage; keep it in sync with the
+  # upload steps in tests.yml.
   # `wait_for_ci: true` additionally holds notifications until GitHub Actions
   # reports the workflow done, so a hung uploader cannot trigger a premature
   # evaluation either.
   notify:
-    after_n_builds: 4
+    after_n_builds: 3
     wait_for_ci: true
 
 # One flag per test type. Each CI job uploads its own LCOV with its own
 # flag, and Codecov merges them server-side into the combined coverage
-# report (see https://docs.codecov.com/docs/flags). `carryforward: true`
-# means a flag whose job did not run on a given PR (e.g. docs-only PR
-# skipping playwright-live) does not zero out that slice; the last
-# known value carries forward instead.
+# report (see https://docs.codecov.com/docs/flags). All three jobs run on
+# every PR, so no carryforward: carried-forward sessions count toward
+# `after_n_builds` above, so with carryforward on a single upload satisfied
+# the gate and codecov/patch was posted from partial coverage.
 flags:
   vitest:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
   playwright-mocked:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
   playwright-live:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
 
 component_management:
   default_rules:
@@ -248,5 +247,8 @@ coverage:
         base: auto
         if_ci_failed: error
 
-github_checks:
-  annotations: true
+# Commit statuses, not check runs. Codecov creates a check run as in_progress and
+# completes it in a second call that fails about 8% of the time with no retry,
+# which leaves codecov/patch or codecov/project pending forever. Statuses are one
+# call. Cost: no inline annotations on uncovered lines.
+github_checks: false

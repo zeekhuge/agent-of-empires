@@ -1,4 +1,4 @@
-//! Integration tests for the runner's control-only v3 transport.
+//! Integration tests for the runner's control-only transport.
 //!
 //! The scenarios spawn real `aoe __acp-runner` processes with deterministic
 //! stand-in agents and exercise framed handshake, forward-lane, reverse-lane,
@@ -8,9 +8,11 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_of_empires::acp::acp_client::AcpClient;
+use agent_of_empires::acp::control_protocol;
 use agent_of_empires::acp::state::AcpSessionId;
 
 /// App data dir for the debug binary under this test's env, mirroring the
@@ -65,6 +67,24 @@ fn wait_for(path: &Path, what: &str) {
             panic!("{what} never appeared at {}", path.display());
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn connect_ready(path: &Path) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => return stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("control socket {} not ready: {error}", path.display()),
+        }
     }
 }
 
@@ -124,7 +144,7 @@ fn read_frame(stream: &mut UnixStream) -> serde_json::Value {
     serde_json::from_slice(&body).expect("parse frame json")
 }
 
-/// The v3 core loop over real sockets and framing: an
+/// The core loop over real sockets and framing: an
 /// agent-issued request reaches the daemon as a `ServerCall`, and the
 /// daemon's `ServerResult` reaches the agent as a JSON-RPC response echoing
 /// the agent's own id.
@@ -180,7 +200,7 @@ fn runner_proxies_agent_requests_over_the_control_channel() {
     // #2977: the relay socket is retired, so the runner must NOT create it.
     assert!(
         !socket.exists(),
-        "a v3 runner must not bind the retired raw socket at {}",
+        "a current runner must not bind the retired raw socket at {}",
         socket.display()
     );
 
@@ -189,11 +209,14 @@ fn runner_proxies_agent_requests_over_the_control_channel() {
     let hello = read_frame(&mut ctl);
     assert_eq!(hello["kind"], "hello", "first control frame is Hello");
     assert_eq!(hello["session_id"], session_id);
-    assert_eq!(hello["control_protocol_version"], 3);
+    assert_eq!(
+        hello["control_protocol_version"],
+        control_protocol::CONTROL_PROTOCOL_VERSION
+    );
 
     write_frame(
         &mut ctl,
-        &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+        &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
     );
 
     // Drive an agent-to-client request through cat. `fs/read_text_file` goes
@@ -390,7 +413,7 @@ for line in sys.stdin:
         assert_eq!(read_frame(stream)["kind"], "hello");
         write_frame(
             stream,
-            &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+            &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
     };
     let initialize = |stream: &mut UnixStream| {
@@ -544,7 +567,7 @@ for line in sys.stdin:
     assert_eq!(read_frame(&mut ctl)["kind"], "hello");
     write_frame(
         &mut ctl,
-        &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+        &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
     );
     write_frame(
         &mut ctl,
@@ -608,7 +631,7 @@ for line in sys.stdin:
     assert_eq!(read_frame(&mut resumed)["kind"], "hello");
     write_frame(
         &mut resumed,
-        &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+        &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
     );
     assert_eq!(
         read_typed_frame(&mut resumed),
@@ -727,28 +750,31 @@ for line in sys.stdin:
     wait_for(&control, "old control socket");
     assert!(
         !socket.exists(),
-        "a v3 runner must not bind the retired raw socket at {}",
+        "a current runner must not bind the retired raw socket at {}",
         socket.display()
     );
     let old_agent_pid = wait_for_u32(&agent_pid_file, "old agent pid");
 
-    let attach = tokio::time::timeout(
-        Duration::from_millis(500),
-        AcpClient::attach(
-            socket.clone(),
-            home.clone(),
-            vec![],
-            "stored-codex-thread".into(),
-            false,
-            AcpSessionId(session_id.into()),
-            None,
-            "fake-agent".into(),
-            None,
-        ),
+    let attach = AcpClient::attach(
+        socket.clone(),
+        home.clone(),
+        vec![],
+        "stored-codex-thread".into(),
+        false,
+        AcpSessionId(session_id.into()),
+        None,
+        "fake-agent".into(),
+        None,
+        Some(tokio::time::Instant::now() + Duration::from_millis(500)),
+        None,
+        None,
     )
     .await;
     assert!(
-        attach.is_err(),
+        matches!(
+            attach,
+            Err(agent_of_empires::acp::acp_client::AcpError::AttachTimedOut)
+        ),
         "delayed initialize must exceed the attach budget"
     );
     wait_for_runner_exit(&mut old.0);
@@ -794,7 +820,7 @@ for line in sys.stdin:
     assert_eq!(read_frame(&mut ctl)["kind"], "hello");
     write_frame(
         &mut ctl,
-        &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+        &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
     );
     write_frame(
         &mut ctl,
@@ -853,7 +879,7 @@ for line in sys.stdin:
     drop(replacement);
 }
 
-/// The runner owns the ACP handshake. Drive it as a v3
+/// The runner owns the ACP handshake. Drive it as a current-version
 /// daemon over the control channel across two attaches and assert the
 /// agent is handshaken (initialize + session/new) exactly once, that the
 /// second attach replays the cache without touching the agent, and that a
@@ -947,7 +973,7 @@ for line in sys.stdin:
     wait_for(&record, "registry record");
     wait_for(&control, "control socket");
 
-    let v3 = serde_json::json!(3);
+    let version = serde_json::json!(control_protocol::CONTROL_PROTOCOL_VERSION);
 
     // --- First attach: the runner runs the handshake against the agent. ---
     {
@@ -955,11 +981,11 @@ for line in sys.stdin:
         ctl.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let hello = read_frame(&mut ctl);
         assert_eq!(hello["kind"], "hello");
-        assert_eq!(hello["control_protocol_version"], v3);
+        assert_eq!(hello["control_protocol_version"], version);
 
         write_frame(
             &mut ctl,
-            &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+            &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         write_frame(
             &mut ctl,
@@ -999,7 +1025,7 @@ for line in sys.stdin:
 
         write_frame(
             &mut ctl,
-            &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+            &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         let replayed = read_typed_frame(&mut ctl);
         assert_eq!(replayed["kind"], "prompt_completed");
@@ -1083,7 +1109,10 @@ fn runner_load_uses_requested_id_and_caches_response() {
                 "--cwd",
                 home.to_str().unwrap(),
                 "--",
-                "node",
+                crate::common::shim_node()
+                    .expect("Node runtime prerequisite")
+                    .to_str()
+                    .unwrap(),
                 fake_agent.to_str().unwrap(),
             ])
             .env("HOME", &home)
@@ -1107,7 +1136,7 @@ fn runner_load_uses_requested_id_and_caches_response() {
         assert_eq!(read_frame(&mut ctl)["kind"], "hello");
         write_frame(
             &mut ctl,
-            &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+            &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         write_frame(
             &mut ctl,
@@ -1124,6 +1153,11 @@ fn runner_load_uses_requested_id_and_caches_response() {
         assert!(ready["result"].get("sessionId").is_none());
 
         write_frame(&mut ctl, &serde_json::json!({"kind": "cancel"}));
+
+        // The runner forwards Cancel only while this attachment is alive, so
+        // hold the socket open and wait for the agent-side trace instead of
+        // dropping it: an immediate close can end the connection on writer
+        // termination before the frame is read, losing the cancel.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let methods = std::fs::read_to_string(&agent_log).unwrap_or_default();
@@ -1146,7 +1180,7 @@ fn runner_load_uses_requested_id_and_caches_response() {
         assert_eq!(read_frame(&mut ctl)["kind"], "hello");
         write_frame(
             &mut ctl,
-            &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+            &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         write_frame(
             &mut ctl,
@@ -1271,7 +1305,7 @@ for line in sys.stdin:
 
     write_frame(
         &mut ctl,
-        &serde_json::json!({"kind": "attach", "control_protocol_version": 3}),
+        &serde_json::json!({"kind": "attach", "control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
     );
     write_frame(
         &mut ctl,
@@ -1365,8 +1399,9 @@ for line in sys.stdin:
             .spawn()
             .unwrap(),
     );
-    wait_for(&control, "control socket");
-    let mut first = tokio::net::UnixStream::connect(&control).await.unwrap();
+    let first = connect_ready(&control);
+    first.set_nonblocking(true).unwrap();
+    let mut first = tokio::net::UnixStream::from_std(first).unwrap();
     assert!(matches!(
         control_protocol::read_frame(&mut first).await.unwrap(),
         Some(ControlBody::Hello { .. })
@@ -1427,6 +1462,9 @@ for line in sys.stdin:
         None,
         "review-agent".into(),
         None,
+        None,
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -1444,7 +1482,7 @@ for line in sys.stdin:
             .unwrap()
         {
             Event::AcpSessionAssigned { acp_session_id } => assigned = Some(acp_session_id),
-            Event::AgentMessageChunk { text } => addressed = Some(text),
+            Event::AgentMessageChunk { text, .. } => addressed = Some(text),
             _ => {}
         }
     }
@@ -1537,10 +1575,11 @@ for line in sys.stdin:
             .spawn()
             .unwrap(),
     );
-    wait_for(&control, "control socket");
 
     // First daemon: establish the native session, then detach.
-    let mut first = tokio::net::UnixStream::connect(&control).await.unwrap();
+    let first = connect_ready(&control);
+    first.set_nonblocking(true).unwrap();
+    let mut first = tokio::net::UnixStream::from_std(first).unwrap();
     assert!(matches!(
         control_protocol::read_frame(&mut first).await.unwrap(),
         Some(ControlBody::Hello { .. })
@@ -1594,6 +1633,9 @@ for line in sys.stdin:
         AcpSessionId(session.into()),
         None,
         "stream-agent".into(),
+        None,
+        None,
+        None,
         None,
     )
     .await
@@ -1710,7 +1752,7 @@ for line in sys.stdin:
         assert_eq!(read_frame(&mut first)["kind"], "hello");
         write_frame(
             &mut first,
-            &serde_json::json!({"kind":"attach","control_protocol_version":3}),
+            &serde_json::json!({"kind":"attach","control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         write_frame(
             &mut first,
@@ -1739,6 +1781,9 @@ for line in sys.stdin:
             AcpSessionId(session.into()),
             None,
             "review-agent".into(),
+            None,
+            None,
+            None,
             None,
         )
         .await
@@ -1828,16 +1873,22 @@ for line in sys.stdin:
             .spawn()
             .expect("spawn native-identity runner"),
     );
-    wait_for(&control, "native-identity control socket");
+    let attach_count = std::cell::Cell::new(0);
     let attach = || {
-        let mut stream = UnixStream::connect(&control).unwrap();
+        attach_count.set(attach_count.get() + 1);
+        let mut stream = if attach_count.get() == 1 {
+            connect_ready(&control)
+        } else {
+            UnixStream::connect(&control)
+                .unwrap_or_else(|error| panic!("attach {} failed: {error}", attach_count.get()))
+        };
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         assert_eq!(read_frame(&mut stream)["kind"], "hello");
         write_frame(
             &mut stream,
-            &serde_json::json!({"kind":"attach","control_protocol_version":3}),
+            &serde_json::json!({"kind":"attach","control_protocol_version": control_protocol::CONTROL_PROTOCOL_VERSION}),
         );
         stream
     };
@@ -1913,11 +1964,11 @@ for line in sys.stdin:
     let mut elicitation = read_frame(&mut second);
     assert_eq!(elicitation["kind"], "server_call");
     assert_eq!(elicitation["method"], "elicitation/create");
-    let request: agent_client_protocol::schema::v1::CreateElicitationRequest =
+    let request: agent_client_protocol::v1::schema::CreateElicitationRequest =
         serde_json::from_value(elicitation["params"].take()).unwrap();
     assert!(matches!(
         request.scope(),
-        agent_client_protocol::schema::v1::ElicitationScope::Request(_)
+        agent_client_protocol::v1::schema::ElicitationScope::Request(_)
     ));
     write_frame(
         &mut second,
@@ -1970,4 +2021,560 @@ for line in sys.stdin:
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A real runner whose stand-in agent holds each `session/prompt` until the
+/// test releases it, standing in for a native command in flight.
+struct HeldTurnRunner {
+    id: &'static str,
+    runner: KillOnDrop,
+    gate: tokio::io::BufReader<tokio::net::UnixStream>,
+    agent_pid: u32,
+    agent_log: PathBuf,
+    real_control: PathBuf,
+    home: PathBuf,
+    scratch: Scratch,
+    _env: agent_of_empires::server::test_support::RuntimeEnvGuard,
+}
+
+impl HeldTurnRunner {
+    /// Returns the first control connection, with the native session established.
+    async fn start(label: &str, id: &'static str) -> (Self, tokio::net::UnixStream) {
+        use agent_of_empires::acp::control_protocol::{self, ControlBody};
+        use tokio::io::AsyncBufReadExt as _;
+
+        let mut env = agent_of_empires::server::test_support::RuntimeEnvGuard::read_lock();
+        let scratch = Scratch::new(label);
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        env.bind(&home);
+        let python3 = find_python3().expect("python3 is required for the real-runner turn fixture");
+        let gate_path = scratch.0.join("agent-gate.sock");
+        let gate_listener = tokio::net::UnixListener::bind(&gate_path).unwrap();
+        let agent_log = scratch.0.join("methods.log");
+        let agent_script = scratch.0.join("held_turn.py");
+        std::fs::write(
+            &agent_script,
+            r#"
+import json, os, socket, sys
+control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+control.connect(sys.argv[1])
+control.sendall((str(os.getpid()) + "\n").encode())
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method is None:
+        continue
+    with open(sys.argv[2], "a") as log:
+        log.write(method + "\n")
+    request_id = message.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        result = {"sessionId": "owned-native-session"}
+    elif method == "session/prompt":
+        control.sendall(b"prompt_started\n")
+        if control.recv(1) != b"c":
+            sys.exit(0)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"owned-native-session","update":{
+                "sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":"real original turn completed"}
+            }
+        }}), flush=True)
+        result = {"stopReason": "end_turn"}
+    elif request_id is None:
+        continue
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc":"2.0","id":request_id,"result":result}), flush=True)
+"#,
+        )
+        .unwrap();
+        let workers = app_dir(&home, &home).join("acp-workers");
+        let socket = workers.join(format!("{id}.sock"));
+        let real_control = workers.join(format!("{id}.control.sock"));
+        let runner = KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_aoe"))
+                .args([
+                    "__acp-runner",
+                    "--socket",
+                    socket.to_str().unwrap(),
+                    "--session-id",
+                    id,
+                    "--agent-name",
+                    "fake-agent",
+                    "--agent-key",
+                    "fake-agent",
+                    "--cwd",
+                    home.to_str().unwrap(),
+                    "--generation",
+                    "17",
+                    "--",
+                    python3.to_str().unwrap(),
+                    agent_script.to_str().unwrap(),
+                    gate_path.to_str().unwrap(),
+                    agent_log.to_str().unwrap(),
+                ])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .spawn()
+                .unwrap(),
+        );
+        // Agent startup occurs only after the runner registers and binds its socket.
+        let (gate, _) = tokio::time::timeout(Duration::from_secs(10), gate_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut gate = tokio::io::BufReader::new(gate);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), gate.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let agent_pid: u32 = line.trim().parse().unwrap();
+        let mut initial = tokio::net::UnixStream::connect(&real_control)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control_protocol::read_frame(&mut initial).await.unwrap(),
+            Some(ControlBody::Hello { .. })
+        ));
+        control_protocol::write_frame(
+            &mut initial,
+            &ControlBody::Attach {
+                control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        control_protocol::write_frame(
+            &mut initial,
+            &ControlBody::Initialize {
+                request: serde_json::json!({"protocolVersion":1}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            control_protocol::read_frame(&mut initial).await.unwrap(),
+            Some(ControlBody::Initialized { .. })
+        ));
+        control_protocol::write_frame(
+            &mut initial,
+            &ControlBody::EstablishSession {
+                method: "session/new".into(),
+                request: serde_json::json!({"cwd":home,"mcpServers":[]}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(control_protocol::read_frame(&mut initial).await.unwrap(),
+            Some(ControlBody::SessionReady { acp_session_id, .. }) if acp_session_id == "owned-native-session")
+        );
+        let held = Self {
+            id,
+            runner,
+            gate,
+            agent_pid,
+            agent_log,
+            real_control,
+            home,
+            scratch,
+            _env: env,
+        };
+        (held, initial)
+    }
+
+    async fn await_prompt_started(&mut self) {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), self.gate.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "prompt_started\n");
+    }
+
+    async fn release_turn(&mut self) {
+        use tokio::io::AsyncWriteExt as _;
+        self.gate.get_mut().write_all(b"c").await.unwrap();
+    }
+
+    /// Route daemon observation through a proxy in front of the real control
+    /// socket while keeping the registry's exact producer identity.
+    fn route_through_proxy(
+        &self,
+    ) -> (
+        tokio::net::UnixListener,
+        agent_of_empires::process::worker_registry::WorkerRecord,
+    ) {
+        use agent_of_empires::process::worker_registry;
+        let proxy_socket = self.scratch.0.join("attempt.sock");
+        let proxy_control =
+            agent_of_empires::process::worker::control_socket_sibling(&proxy_socket);
+        let listener = tokio::net::UnixListener::bind(proxy_control).unwrap();
+        let mut record = worker_registry::load(self.id).unwrap().unwrap();
+        assert_eq!(record.pid, self.runner.0.id());
+        assert_eq!(
+            record.stored_acp_session_id.as_deref(),
+            Some("owned-native-session")
+        );
+        record.socket_path = proxy_socket;
+        worker_registry::save(&record).unwrap();
+        (listener, record)
+    }
+
+    fn method_count(&self, method: &str) -> usize {
+        std::fs::read_to_string(&self.agent_log)
+            .unwrap()
+            .lines()
+            .filter(|logged| *logged == method)
+            .count()
+    }
+
+    fn assert_runtime_alive(&mut self) {
+        assert!(self.runner.0.try_wait().unwrap().is_none());
+        assert!(agent_of_empires::process::worker_registry::is_pid_alive(
+            self.agent_pid
+        ));
+    }
+}
+
+/// A daemon-side consumer whose log has the held turn's prompt in flight.
+fn supervisor_with_prompt_in_flight(
+    held: &HeldTurnRunner,
+) -> (
+    Arc<
+        agent_of_empires::acp::supervisor::Supervisor<
+            agent_of_empires::acp::supervisor::ChannelSink,
+        >,
+    >,
+    Arc<agent_of_empires::acp::event_store::EventStore>,
+    tokio::sync::broadcast::Receiver<agent_of_empires::server::AcpBroadcastFrame>,
+) {
+    use agent_of_empires::acp::event_store::EventStore;
+    use agent_of_empires::acp::state::Event;
+    use agent_of_empires::acp::supervisor::{BroadcastSink, ChannelSink, Supervisor};
+    let store = Arc::new(EventStore::open(&held.scratch.0.join("consumer.db"), 1000).unwrap());
+    let (tx, rx) = tokio::sync::broadcast::channel(64);
+    let sink = Arc::new(ChannelSink::new(
+        tx,
+        store.clone(),
+        Arc::new(agent_of_empires::acp::control_cache::ControlStateCache::new()),
+    ));
+    sink.publish(
+        held.id,
+        1,
+        &Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "keep going".into(),
+            attachments: vec![],
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+        },
+    );
+    let supervisor = Arc::new(Supervisor::new(sink));
+    supervisor.hydrate_seqs(store.all_session_seqs());
+    (supervisor, store, rx)
+}
+
+/// Wait for the held turn to end, then check it ended once, by completing,
+/// in the one native session the agent ever opened.
+async fn assert_original_turn_completed(
+    held: &mut HeldTurnRunner,
+    store: &agent_of_empires::acp::event_store::EventStore,
+    rx: &mut tokio::sync::broadcast::Receiver<agent_of_empires::server::AcpBroadcastFrame>,
+) {
+    use agent_of_empires::acp::state::Event;
+    let id = held.id;
+    // The turn's Stopped is stored before the reattached runner's last
+    // chunk, so wait for that chunk as well.
+    let completed = || {
+        store.replay_from(id, 0).iter().any(|(_, event)| {
+            matches!(event, Event::AgentMessageChunk { text, .. } if text == "real original turn completed")
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.has_in_flight_turn(id) || !completed() {
+            rx.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let events = store.replay_from(id, 0);
+    assert!(events.iter().any(|(_, event)| matches!(event,
+        Event::AcpSessionAssigned { acp_session_id } if acp_session_id == "owned-native-session")));
+    let stops: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::Stopped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, ["prompt_complete"]);
+    for method in ["initialize", "session/new", "session/prompt"] {
+        assert_eq!(held.method_count(method), 1, "{method}");
+    }
+    for method in ["session/load", "session/cancel", "session/delete"] {
+        assert_eq!(held.method_count(method), 0, "{method}");
+    }
+    held.assert_runtime_alive();
+}
+
+/// The real runner owns a busy native turn. A proxy withholds only a cached
+/// initialize response, so the daemon deadline cannot be confused with agent death.
+#[tokio::test]
+#[serial_test::serial]
+async fn borrowed_attach_timeout_preserves_real_runner_and_native_turn() {
+    use agent_of_empires::acp::control_protocol::{self, ControlBody};
+    use agent_of_empires::acp::runner_lifecycle::RunnerIdentity;
+    use agent_of_empires::acp::state::Event;
+    use agent_of_empires::acp::supervisor::SupervisorError;
+    use agent_of_empires::process::worker_registry;
+
+    let (mut held, mut initial) = HeldTurnRunner::start("borrowedturn", "real-borrowed-turn").await;
+    let id = held.id;
+    control_protocol::write_frame(&mut initial, &ControlBody::Prompt {
+        request: serde_json::json!({"sessionId":"owned-native-session","prompt":[{"type":"text","text":"keep going"}]}),
+    }).await.unwrap();
+    loop {
+        if matches!(
+            control_protocol::read_frame(&mut initial).await.unwrap(),
+            Some(ControlBody::PromptStarted { .. })
+        ) {
+            break;
+        }
+    }
+    held.await_prompt_started().await;
+    drop(initial);
+
+    let (listener, original) = held.route_through_proxy();
+    let real_control = held.real_control.clone();
+    let identity = RunnerIdentity::from_record(&original);
+    assert!(identity.birth_fingerprint.is_some());
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let detaching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_detaching = detaching.clone();
+    let mut proxy = tokio::task::JoinSet::new();
+    proxy.spawn(async move {
+        let mut held_tx = Some(held_tx);
+        let mut closed_tx = Some(closed_tx);
+        for attempt in 0..2 {
+            let (mut daemon, _) = listener.accept().await.unwrap();
+            let mut producer = tokio::net::UnixStream::connect(&real_control)
+                .await
+                .unwrap();
+            if attempt == 1 {
+                let copied = tokio::io::copy_bidirectional(&mut daemon, &mut producer).await;
+                // Detach may close the daemon end mid-copy; any other failure is the proxy's.
+                if !matches!(&copied, Err(error) if error.kind() == std::io::ErrorKind::NotConnected
+                    && proxy_detaching.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    assert_proxy_copy(copied);
+                }
+                continue;
+            }
+            let hello = control_protocol::read_frame(&mut producer)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(hello, ControlBody::Hello { .. }));
+            control_protocol::write_frame(&mut daemon, &hello)
+                .await
+                .unwrap();
+            for initialize in [false, true] {
+                let command = control_protocol::read_frame(&mut daemon)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    (&command, initialize),
+                    (ControlBody::Attach { .. }, false) | (ControlBody::Initialize { .. }, true)
+                ));
+                control_protocol::write_frame(&mut producer, &command)
+                    .await
+                    .unwrap();
+            }
+            let initialized = control_protocol::read_frame(&mut producer)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(initialized, ControlBody::Initialized { .. }));
+            held_tx.take().unwrap().send(()).unwrap();
+            assert_eq!(
+                control_protocol::read_frame(&mut daemon).await.unwrap(),
+                None,
+                "a timed-out observer must send no cancel, close, or delete"
+            );
+            drop(producer);
+            closed_tx.take().unwrap().send(()).unwrap();
+        }
+    });
+    let (supervisor, store, mut rx) = supervisor_with_prompt_in_flight(&held);
+    let attaching = tokio::spawn({
+        let supervisor = supervisor.clone();
+        let home = held.home.clone();
+        async move { supervisor.attach(id.into(), home, vec![], true, None).await }
+    });
+    held_rx.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert!(matches!(
+        attaching.await.unwrap(),
+        Err(SupervisorError::Acp(
+            agent_of_empires::acp::acp_client::AcpError::AttachTimedOut
+        ))
+    ));
+    closed_rx.await.unwrap();
+    held.assert_runtime_alive();
+    let retained = worker_registry::load(id).unwrap().unwrap();
+    assert_eq!(RunnerIdentity::from_record(&retained), identity);
+    assert_eq!(retained.scope, original.scope);
+    assert_eq!(
+        retained.stored_acp_session_id,
+        original.stored_acp_session_id
+    );
+    assert_eq!(retained.socket_path, original.socket_path);
+    assert!(store.has_in_flight_turn(id));
+    assert!(!store
+        .replay_from(id, 0)
+        .iter()
+        .any(|(_, event)| matches!(event, Event::Stopped { .. })));
+
+    supervisor
+        .attach(id.into(), held.home.clone(), vec![], true, None)
+        .await
+        .unwrap();
+    assert_eq!(supervisor.running_identity(id), Some(identity));
+    held.release_turn().await;
+    assert_original_turn_completed(&mut held, &store, &mut rx).await;
+    detaching.store(true, std::sync::atomic::Ordering::Release);
+    supervisor.detach_all().await;
+    held.assert_runtime_alive();
+    let retained = worker_registry::load(id).unwrap().unwrap();
+    assert_eq!(RunnerIdentity::from_record(&retained), identity);
+    proxy.join_next().await.unwrap().unwrap();
+}
+
+fn assert_proxy_copy<T>(result: std::io::Result<T>) {
+    // macOS can report ENOTCONN when the detached daemon side closes.
+    #[cfg(target_os = "macos")]
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotConnected)
+    {
+        return;
+    }
+    result.expect("control proxy forwarding failed");
+}
+
+/// Losing only the daemon's control connection, while the real runner and its
+/// agent stay alive with a command in flight, reattaches the same runner: the
+/// turn completes once and nothing is relaunched, reloaded or re-prompted.
+#[tokio::test]
+#[serial_test::serial]
+async fn control_connection_loss_reattaches_the_live_runner_mid_command() {
+    use agent_of_empires::acp::control_protocol::{self, ControlBody};
+    use agent_of_empires::acp::runner_lifecycle::RunnerIdentity;
+
+    let (mut held, initial) = HeldTurnRunner::start("ctlloss", "real-control-loss").await;
+    let id = held.id;
+    drop(initial);
+    let (listener, original) = held.route_through_proxy();
+    let identity = RunnerIdentity::from_record(&original);
+    let real_control = held.real_control.clone();
+    let (sever_tx, sever_rx) = tokio::sync::oneshot::channel::<()>();
+    let (reattached_tx, reattached_rx) = tokio::sync::oneshot::channel();
+    let mut proxy = tokio::task::JoinSet::new();
+    proxy.spawn(async move {
+        let (mut daemon, _) = listener.accept().await.unwrap();
+        let mut producer = tokio::net::UnixStream::connect(&real_control)
+            .await
+            .unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut daemon, &mut producer) => {
+                panic!("the first connection ended before the test severed it: {result:?}");
+            }
+            _ = sever_rx => {}
+        }
+        // Close only this connection, from both ends.
+        drop((daemon, producer));
+        let (mut daemon, _) = listener.accept().await.unwrap();
+        let mut producer = tokio::net::UnixStream::connect(&real_control)
+            .await
+            .unwrap();
+        let (mut daemon_read, mut daemon_write) = daemon.split();
+        let (mut producer_read, mut producer_write) = producer.split();
+        tokio::join!(
+            async {
+                use tokio::io::AsyncWriteExt;
+                assert_proxy_copy(tokio::io::copy(&mut daemon_read, &mut producer_write).await);
+                assert_proxy_copy(producer_write.shutdown().await);
+            },
+            async {
+                use tokio::io::AsyncWriteExt;
+                loop {
+                    let frame = control_protocol::read_frame(&mut producer_read)
+                        .await
+                        .unwrap()
+                        .expect("the runner closed before confirming the resume");
+                    control_protocol::write_frame(&mut daemon_write, &frame)
+                        .await
+                        .unwrap();
+                    if matches!(frame, ControlBody::SessionReady { .. }) {
+                        reattached_tx.send(()).unwrap();
+                        break;
+                    }
+                }
+                assert_proxy_copy(tokio::io::copy(&mut producer_read, &mut daemon_write).await);
+                assert_proxy_copy(daemon_write.shutdown().await);
+            }
+        );
+    });
+    let (supervisor, store, mut rx) = supervisor_with_prompt_in_flight(&held);
+    supervisor
+        .attach(id.into(), held.home.clone(), vec![], false, None)
+        .await
+        .unwrap();
+    supervisor.send_prompt(id, "keep going", &[]).await.unwrap();
+    held.await_prompt_started().await;
+    sever_tx.send(()).unwrap();
+
+    let reattached = tokio::time::timeout(Duration::from_secs(10), reattached_rx)
+        .await
+        .expect("the live runner never confirmed resume while the command was held");
+    if reattached.is_err() {
+        // The proxy dropped the sender, so it ended before forwarding
+        // SessionReady. Report its own failure rather than the closed channel.
+        let outcome = tokio::time::timeout(Duration::from_secs(10), proxy.join_next())
+            .await
+            .expect("the control proxy did not finish after dropping its resume signal")
+            .expect("the control proxy task is missing");
+        match outcome {
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            outcome => {
+                panic!("the control proxy ended before forwarding SessionReady: {outcome:?}")
+            }
+        }
+    }
+    held.release_turn().await;
+    assert_original_turn_completed(&mut held, &store, &mut rx).await;
+    assert_eq!(supervisor.running_identity(id), Some(identity));
+    assert_eq!(
+        agent_of_empires::process::worker_registry::load(id)
+            .unwrap()
+            .map(|record| RunnerIdentity::from_record(&record)),
+        Some(identity)
+    );
+    supervisor.detach_all().await;
+    tokio::time::timeout(Duration::from_secs(10), proxy.join_next())
+        .await
+        .expect("the control proxy did not finish after detach")
+        .unwrap()
+        .unwrap();
 }

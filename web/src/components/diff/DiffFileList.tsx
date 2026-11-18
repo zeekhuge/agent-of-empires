@@ -51,7 +51,10 @@ export function DiffFileList({
   onBaseBranchChanged,
 }: Props) {
   const isMultiRepo = perRepoBases.length > 1;
+  // A one-repo workspace's session path is the workspace dir, not its repo.
+  const workspaceRepo = !isMultiRepo && perRepoBases[0]?.repo_name ? perRepoBases[0] : undefined;
   const singleBaseBranch = perRepoBases[0]?.base_branch ?? "main";
+  const outsideRepository = !isMultiRepo && Boolean(perRepoBases[0]?.outside_repository);
   const [collapsedRepos, setCollapsedRepos] = useState<Set<string>>(() => new Set());
   const { settings, update } = useWebSettings();
   const viewMode = settings.diffViewMode;
@@ -173,6 +176,18 @@ export function DiffFileList({
     body = <FlatList files={files} focusedIndex={clampedFocusedIndex} onFocusIndex={setFocusedIndex} {...listProps} />;
   }
 
+  if (outsideRepository) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full bg-surface-900 px-4 text-center text-sm">
+        <p className="font-medium text-text-secondary">No diff</p>
+        <p className="mt-1 text-text-muted">
+          The working directory (<span className="font-mono break-all">{perRepoBases[0]?.repo_path}</span>) isn't a git
+          repository, so there's nothing to compare.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full bg-surface-900 overflow-hidden" onContextMenu={handleContextMenu}>
       <FileContextMenu menu={pathMenu} onClose={closePathMenu} />
@@ -184,9 +199,10 @@ export function DiffFileList({
           ) : sessionId && repoPath ? (
             <BasePicker
               sessionId={sessionId}
-              repoPath={repoPath}
+              repoPath={workspaceRepo?.repo_path ?? repoPath}
+              repoName={workspaceRepo?.repo_name}
               currentBase={singleBaseBranch}
-              hasOverride={Boolean(baseBranchOverride)}
+              hasOverride={Boolean(workspaceRepo ? workspaceRepo.base_override : baseBranchOverride)}
               onChanged={onBaseBranchChanged}
             />
           ) : (
@@ -284,7 +300,9 @@ function RepoGroup({
           <Chevron collapsed={collapsed} />
           <span className="font-mono text-[12px] truncate">{repo.repo_name ?? "(default)"}</span>
         </button>
-        {sessionId ? (
+        {repo.base_branch === undefined ? (
+          <span className="font-mono text-[10px] text-text-dim">not a git repository</span>
+        ) : sessionId ? (
           <BasePicker
             sessionId={sessionId}
             repoPath={repo.repo_path}

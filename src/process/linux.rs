@@ -1,6 +1,5 @@
 //! Linux-specific process utilities.
 
-pub(crate) const HAS_CODEX_MANAGED_PREFERENCES: bool = false;
 use anyhow::Context as _;
 use std::collections::HashMap;
 use std::fs;
@@ -9,9 +8,1101 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 
 pub(super) use super::unix::{
     close_frozen_payload, configure_process_group, exec_command, kill_process_group,
-    restore_environment_value, terminate_process_group,
+    restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(crate) const HAS_CODEX_MANAGED_PREFERENCES: bool = false;
+
+pub(crate) fn codex_managed_preferences_present() -> bool {
+    false
+}
+
+struct LegacyRuntimeDirectories {
+    run: std::os::fd::OwnedFd,
+    user: Option<std::os::fd::OwnedFd>,
+    runtime: Option<std::os::fd::OwnedFd>,
+}
+
+impl LegacyRuntimeDirectories {
+    fn open(runtime: &Path, uid: u32, anchor_uid: u32) -> anyhow::Result<Self> {
+        use nix::fcntl::open;
+        use nix::sys::stat::Mode;
+        let run_path = runtime
+            .parent()
+            .and_then(Path::parent)
+            .context("Invalid runtime path")?;
+        let uid_name = runtime
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid runtime user directory")?;
+        let run = open(run_path, Self::flags(), Mode::empty())?;
+        Self::validate(&run, anchor_uid)?;
+        let user = Self::child(&run, "user", anchor_uid)?;
+        let directory = match &user {
+            Some(user) => Self::child(user, uid_name, uid)?,
+            None => None,
+        };
+        Ok(Self {
+            run,
+            user,
+            runtime: directory,
+        })
+    }
+
+    fn flags() -> nix::fcntl::OFlag {
+        use nix::fcntl::OFlag;
+        OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY
+    }
+
+    fn validate(directory: &std::os::fd::OwnedFd, uid: u32) -> anyhow::Result<()> {
+        let metadata = nix::sys::stat::fstat(directory)?;
+        anyhow::ensure!(
+            metadata.st_uid == uid && metadata.st_mode & 0o022 == 0,
+            "User manager runtime directory is unsafe"
+        );
+        Ok(())
+    }
+
+    fn child(
+        parent: &std::os::fd::OwnedFd,
+        name: &str,
+        uid: u32,
+    ) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
+        use nix::errno::Errno;
+        use nix::fcntl::openat;
+        use nix::sys::stat::Mode;
+        match openat(parent, name, Self::flags(), Mode::empty()) {
+            Ok(directory) => {
+                Self::validate(&directory, uid)?;
+                Ok(Some(directory))
+            }
+            Err(Errno::ENOENT) => Ok(None),
+            Err(error) => Err(error).context("User manager runtime directory is unavailable"),
+        }
+    }
+
+    fn check_current(&self, runtime: &Path, uid: u32, anchor_uid: u32) -> anyhow::Result<()> {
+        let current = Self::open(runtime, uid, anchor_uid)?;
+        for (old, new) in [
+            (Some(&self.run), Some(&current.run)),
+            (self.user.as_ref(), current.user.as_ref()),
+            (self.runtime.as_ref(), current.runtime.as_ref()),
+        ] {
+            let same = match (old, new) {
+                (Some(old), Some(new)) => {
+                    let old = nix::sys::stat::fstat(old)?;
+                    let new = nix::sys::stat::fstat(new)?;
+                    old.st_dev == new.st_dev && old.st_ino == new.st_ino
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            anyhow::ensure!(
+                same,
+                "User manager runtime boundary changed during scope proof"
+            );
+        }
+        Ok(())
+    }
+}
+
+struct LegacyUserManager {
+    stream: std::os::unix::net::UnixStream,
+    pid: u32,
+    uid: u32,
+    birth: super::ProcessBirthIdentity,
+    namespace: std::path::PathBuf,
+    process_cgroup: String,
+    root: String,
+    runtime: std::path::PathBuf,
+    runtime_directories: LegacyRuntimeDirectories,
+    anchor_uid: u32,
+    systemd_directory: std::os::fd::OwnedFd,
+    private_identity: (u64, u64),
+    mount_root_record: String,
+}
+
+impl LegacyUserManager {
+    fn command(&self) -> anyhow::Result<Command> {
+        let mut command = Command::new(which::which("systemctl")?);
+        command
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/bus", self.runtime.display()),
+            )
+            .env_remove("SYSTEMD_BUS_ADDRESS")
+            .env("LC_ALL", "C")
+            .env("SYSTEMD_COLORS", "0");
+        Ok(command)
+    }
+
+    fn manager_root(&self) -> anyhow::Result<String> {
+        let mut command = self.command()?;
+        command.args(["--user", "show", "--property=ControlGroup"]);
+        let output = super::run_with_timeout(&mut command, std::time::Duration::from_secs(3))?
+            .context("User manager cgroup query timed out")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "User manager cgroup query rejected"
+        );
+        let text = std::str::from_utf8(&output.stdout)?;
+        let mut lines = text.lines();
+        let root = lines
+            .next()
+            .and_then(|line| line.strip_prefix("ControlGroup="))
+            .context("User manager cgroup root is unavailable")?;
+        anyhow::ensure!(lines.next().is_none(), "Malformed user manager cgroup root");
+        validate_legacy_manager_root(root)?;
+        Ok(root.to_owned())
+    }
+
+    fn capture(prefix: &str) -> anyhow::Result<Option<Self>> {
+        use std::os::fd::AsRawFd as _;
+        let uid = nix::unistd::geteuid().as_raw();
+        let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+        let anchor_uid = 0;
+        #[cfg(test)]
+        let (runtime, anchor_uid) = super::systemd::legacy_runtime_fixture::root()
+            .map(|root| (root.join("user").join(uid.to_string()), uid))
+            .unwrap_or((runtime, anchor_uid));
+        let runtime_directories = LegacyRuntimeDirectories::open(&runtime, uid, anchor_uid)?;
+        let Some(directory) = &runtime_directories.runtime else {
+            runtime_directories.check_current(&runtime, uid, anchor_uid)?;
+            return Ok(None);
+        };
+        let Some(systemd_directory) = LegacyRuntimeDirectories::child(directory, "systemd", uid)?
+        else {
+            anyhow::ensure!(
+                kernel_scope_inventory_clear(prefix)?,
+                "Legacy scope cgroup is still populated; original custody retained"
+            );
+            runtime_directories.check_current(&runtime, uid, anchor_uid)?;
+            anyhow::ensure!(
+                LegacyRuntimeDirectories::child(directory, "systemd", uid)?.is_none(),
+                "User manager appeared during scope absence proof"
+            );
+            return Ok(None);
+        };
+        let private = runtime_io::stat_entry(systemd_directory.as_raw_fd(), "private")?;
+        anyhow::ensure!(
+            private.st_mode & runtime_io::KIND_MASK == runtime_io::SOCKET && private.st_uid == uid,
+            "User manager private socket is unsafe"
+        );
+        let private_identity = (private.st_dev, private.st_ino);
+        let private = runtime_io::anchored_path(systemd_directory.as_raw_fd(), "private")?;
+        let stream = super::worker::connect_with_timeout(&private)
+            .context("Authenticated user manager is unavailable")?;
+        let peer = runtime_io::peer_credentials(stream.as_raw_fd())?;
+        anyhow::ensure!(
+            peer.uid == uid && peer.pid != 0,
+            "User manager peer does not match the effective user"
+        );
+        let birth = super::process_birth_identity(peer.pid)?
+            .context("User manager process birth is unavailable")?;
+        let namespace = fs::read_link("/proc/self/ns/cgroup")?;
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        let mount_root_record = validate_legacy_cgroup_mount(&mountinfo)?.to_owned();
+        let process_cgroup = fs::read_to_string(format!("/proc/{}/cgroup", peer.pid))?;
+        let mut manager = Self {
+            stream,
+            pid: peer.pid,
+            uid,
+            birth,
+            namespace,
+            process_cgroup,
+            root: String::new(),
+            runtime,
+            runtime_directories,
+            anchor_uid,
+            systemd_directory,
+            private_identity,
+            mount_root_record,
+        };
+        manager.root = manager.manager_root()?;
+        validate_legacy_manager_membership(&manager.process_cgroup, &manager.root)?;
+        let directory = open_cgroup_directory(&manager.inventory_root())?;
+        require_cgroup2(&directory)?;
+        manager.check_current()?;
+        Ok(Some(manager))
+    }
+
+    /// Loaded scopes named `<prefix>*.scope`, with their active state.
+    fn list_scope_units(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let mut command = self.command()?;
+        command.args([
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--full",
+            &format!("{prefix}*.scope"),
+        ]);
+        command.env("LC_ALL", "C").env("SYSTEMD_COLORS", "0");
+        let output = super::run_with_timeout(&mut command, Duration::from_secs(3))?
+            .context("Legacy scope inventory timed out")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Legacy scope inventory rejected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut listed = HashSet::new();
+        let mut units = Vec::new();
+        for line in std::str::from_utf8(&output.stdout)?.lines() {
+            let mut fields = line.split_whitespace();
+            let unit = fields.next().context("Missing legacy scope unit")?;
+            fields.next().context("Missing legacy scope load state")?;
+            let active = fields.next().context("Missing legacy scope active state")?;
+            fields.next().context("Missing legacy scope substate")?;
+            anyhow::ensure!(
+                unit.starts_with(prefix) && unit.ends_with(".scope") && listed.insert(unit),
+                "Invalid or duplicate legacy scope inventory unit"
+            );
+            units.push((unit.to_owned(), active.to_owned()));
+        }
+        Ok(units)
+    }
+
+    fn inventory_root(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from("/sys/fs/cgroup").join(self.root.trim_start_matches('/'))
+    }
+
+    fn check_current(&self) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        self.runtime_directories
+            .check_current(&self.runtime, self.uid, self.anchor_uid)?;
+        let directory = self
+            .runtime_directories
+            .runtime
+            .as_ref()
+            .context("User manager runtime directory disappeared")?;
+        let systemd = LegacyRuntimeDirectories::child(directory, "systemd", self.uid)?
+            .context("User manager private socket directory disappeared")?;
+        let old = nix::sys::stat::fstat(&self.systemd_directory)?;
+        let new = nix::sys::stat::fstat(&systemd)?;
+        let private = runtime_io::stat_entry(systemd.as_raw_fd(), "private")?;
+        anyhow::ensure!(
+            old.st_dev == new.st_dev
+                && old.st_ino == new.st_ino
+                && (private.st_dev, private.st_ino) == self.private_identity
+                && private.st_mode & runtime_io::KIND_MASK == runtime_io::SOCKET
+                && private.st_uid == self.uid,
+            "User manager private socket changed during scope proof"
+        );
+        let peer = runtime_io::peer_credentials(self.stream.as_raw_fd())?;
+        anyhow::ensure!(
+            peer.uid == self.uid
+                && peer.pid == self.pid
+                && super::process_birth_identity(self.pid)?.as_ref() == Some(&self.birth),
+            "User manager incarnation changed during scope proof"
+        );
+        anyhow::ensure!(
+            fs::read_link("/proc/self/ns/cgroup")? == self.namespace
+                && fs::read_to_string(format!("/proc/{}/cgroup", self.pid))? == self.process_cgroup
+                && validate_legacy_cgroup_mount(&fs::read_to_string("/proc/self/mountinfo")?)?
+                    == self.mount_root_record
+                && self.manager_root()? == self.root,
+            "User manager inventory boundary changed during scope proof"
+        );
+        let members = fs::read_to_string(self.inventory_root().join("init.scope/cgroup.procs"))?;
+        validate_legacy_manager_pid(&members, self.pid)?;
+        anyhow::ensure!(
+            super::process_birth_identity(self.pid)?.as_ref() == Some(&self.birth),
+            "User manager incarnation changed during kernel membership proof"
+        );
+        Ok(())
+    }
+}
+
+fn validate_legacy_manager_root(root: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        root.starts_with('/')
+            && root != "/"
+            && !root.ends_with('/')
+            && root
+                .split('/')
+                .skip(1)
+                .all(|part| !part.is_empty() && !matches!(part, "." | "..")),
+        "User manager cgroup root is not a complete non-root absolute path"
+    );
+    Ok(())
+}
+
+fn validate_legacy_manager_membership(contents: &str, root: &str) -> anyhow::Result<()> {
+    // Procfs uses the reader's root; systemd reports its manager's root.
+    let mut unified = contents.lines().filter_map(|line| line.strip_prefix("0::"));
+    anyhow::ensure!(
+        unified
+            .next()
+            .and_then(|path| path.strip_suffix("/init.scope"))
+            == Some(root)
+            && unified.next().is_none(),
+        "User manager cgroup does not match the authenticated peer"
+    );
+    Ok(())
+}
+
+fn validate_legacy_cgroup_mount(contents: &str) -> anyhow::Result<&str> {
+    let mut found = None;
+    for line in contents.lines() {
+        let (mount, filesystem) = line
+            .split_once(" - ")
+            .context("Malformed mount inventory")?;
+        let mut fields = mount.split_whitespace();
+        let root = fields.nth(3).context("Missing mount root")?;
+        let point = fields.next().context("Missing mount point")?;
+        anyhow::ensure!(
+            !point.starts_with("/sys/fs/cgroup/"),
+            "A descendant mount hides part of the cgroup inventory"
+        );
+        if point == "/sys/fs/cgroup" {
+            anyhow::ensure!(
+                found.is_none()
+                    && root == "/"
+                    && filesystem.split_whitespace().next() == Some("cgroup2"),
+                "A complete unified cgroup hierarchy is unavailable"
+            );
+            found = Some(line);
+        }
+    }
+    found.context("Unified cgroup mount is unavailable")
+}
+
+fn validate_legacy_manager_pid(contents: &str, expected: u32) -> anyhow::Result<()> {
+    let mut found = false;
+    for line in contents.lines() {
+        let pid: u32 = line
+            .parse()
+            .context("Malformed manager cgroup membership")?;
+        anyhow::ensure!(pid != 0, "Invalid manager cgroup PID");
+        found |= pid == expected;
+    }
+    anyhow::ensure!(
+        found,
+        "Authenticated manager is absent from the visible cgroup"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod legacy_inventory_boundary_tests {
+    use super::*;
+
+    type BeforeOpen = Box<dyn Fn(&std::ffi::OsStr)>;
+
+    thread_local! {
+        static BEFORE_OPEN: std::cell::RefCell<Option<BeforeOpen>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    struct RestoreBeforeOpen(Option<BeforeOpen>);
+
+    impl Drop for RestoreBeforeOpen {
+        fn drop(&mut self) {
+            BEFORE_OPEN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(super) fn before_open(name: &std::ffi::OsStr) {
+        BEFORE_OPEN.with(|slot| {
+            if let Some(before_open) = slot.borrow().as_ref() {
+                before_open(name);
+            }
+        });
+    }
+
+    #[test]
+    fn vanished_foreign_cgroup_does_not_hide_surviving_scopes() {
+        let prefix = "aoe-session-vanishing-fixture-";
+        for population in [None, Some("populated 1\n"), Some("populated unknown\n")] {
+            let root = tempfile::tempdir().unwrap();
+            for name in ["first.service", "second.service"] {
+                fs::create_dir(root.path().join(name)).unwrap();
+            }
+            let fixture_root = root.path().to_owned();
+            let observed = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = observed.clone();
+            let _restore = RestoreBeforeOpen(BEFORE_OPEN.with(|slot| {
+                slot.replace(Some(Box::new(move |name| {
+                    if count.get() != 0 {
+                        return;
+                    }
+                    let survivor = match name.to_str().unwrap() {
+                        "first.service" => "second.service",
+                        "second.service" => "first.service",
+                        _ => panic!("scope opened before directory disappearance"),
+                    };
+                    fs::remove_dir(fixture_root.join(name)).unwrap();
+                    if let Some(population) = population {
+                        let scope = fixture_root
+                            .join(survivor)
+                            .join(format!("{prefix}1700000000000.scope"));
+                        fs::create_dir(&scope).unwrap();
+                        fs::write(scope.join("cgroup.events"), population).unwrap();
+                    }
+                    count.set(1);
+                })))
+            }));
+            let result = legacy_scope_cgroups_clear(
+                open_cgroup_directory(root.path()).unwrap(),
+                prefix,
+                &std::collections::HashSet::new(),
+            );
+            match population {
+                None => assert!(result.unwrap()),
+                Some("populated 1\n") => assert!(!result.unwrap()),
+                _ => assert!(result.is_err()),
+            }
+            assert_eq!(observed.get(), 1);
+        }
+    }
+
+    #[test]
+    fn replaced_cgroup_directory_does_not_prove_absence() {
+        use std::os::unix::fs::symlink;
+        for link in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let target_path = target.path().to_owned();
+            let replaced = root.path().join("replaced.service");
+            fs::create_dir(&replaced).unwrap();
+            let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let count = observed.clone();
+            let _restore = RestoreBeforeOpen(BEFORE_OPEN.with(|slot| {
+                slot.replace(Some(Box::new(move |name| {
+                    assert_eq!(name, "replaced.service");
+                    fs::remove_dir(&replaced).unwrap();
+                    if link {
+                        symlink(&target_path, &replaced).unwrap();
+                    } else {
+                        fs::write(&replaced, "").unwrap();
+                    }
+                    count.set(true);
+                })))
+            }));
+            assert!(legacy_scope_cgroups_clear(
+                open_cgroup_directory(root.path()).unwrap(),
+                "aoe-session-replacement-fixture-",
+                &std::collections::HashSet::new(),
+            )
+            .is_err());
+            assert!(observed.get());
+        }
+    }
+
+    #[test]
+    fn native_kernel_inventory_rejects_a_fixture_filesystem() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("cgroup.controllers"), "").unwrap();
+        let prefix = "aoe-session-native-boundary-fixture-";
+        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, false).unwrap());
+        assert!(require_cgroup2(&open_cgroup_directory(root.path()).unwrap()).is_err());
+        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, true).is_err());
+    }
+
+    #[test]
+    fn mount_boundary_ignores_foreign_changes_but_rejects_cgroup_changes() {
+        let root = "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
+        let before = format!("{root}\n32 20 0:28 / /media/old rw - tmpfs tmpfs rw\n");
+        let after = format!("45 20 0:35 / /media/new ro - tmpfs tmpfs ro\n{root}\n");
+        assert_eq!(
+            validate_legacy_cgroup_mount(&before).unwrap(),
+            validate_legacy_cgroup_mount(&after).unwrap()
+        );
+        for changed in [
+            "33 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+            "31 21 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+            "31 20 0:29 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+            "31 20 0:27 / /sys/fs/cgroup ro - cgroup2 cgroup rw",
+            "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup ro",
+        ] {
+            assert_ne!(
+                validate_legacy_cgroup_mount(root).unwrap(),
+                validate_legacy_cgroup_mount(changed).unwrap()
+            );
+        }
+        for invalid in [
+            format!("{root}\n{root}\n"),
+            format!("{root}\n40 31 0:30 / /sys/fs/cgroup/hidden rw - tmpfs tmpfs rw\n"),
+            root.replace(" / /sys", " /subtree /sys"),
+            root.replace(" - cgroup2 ", " - tmpfs "),
+        ] {
+            assert!(validate_legacy_cgroup_mount(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn foreign_non_utf8_cgroups_do_not_hide_matching_descendants() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let prefix = "aoe-session-byte-fixture-";
+        for population in [
+            None,
+            Some("populated 0\n"),
+            Some("populated 1\n"),
+            Some("populated unknown\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let foreign = root
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"foreign-\xff.service"));
+            fs::create_dir(&foreign).unwrap();
+            if let Some(population) = population {
+                let scope = foreign.join(format!("{prefix}1700000000000.scope"));
+                fs::create_dir(&scope).unwrap();
+                fs::write(scope.join("cgroup.events"), population).unwrap();
+            }
+            let result = legacy_scope_cgroups_clear(
+                open_cgroup_directory(root.path()).unwrap(),
+                prefix,
+                &std::collections::HashSet::new(),
+            );
+            match population {
+                None | Some("populated 0\n") => assert!(result.unwrap()),
+                Some("populated 1\n") => assert!(!result.unwrap()),
+                _ => assert!(result.is_err()),
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut matching = prefix.as_bytes().to_vec();
+        matching.extend_from_slice(b"\xff.scope");
+        let scope = root.path().join(std::ffi::OsStr::from_bytes(&matching));
+        fs::create_dir(&scope).unwrap();
+        fs::write(scope.join("cgroup.events"), "populated 0\n").unwrap();
+        assert!(legacy_scope_cgroups_clear(
+            open_cgroup_directory(root.path()).unwrap(),
+            prefix,
+            &std::collections::HashSet::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn existing_managerless_runtime_requires_complete_empty_kernel_inventory() {
+        use std::os::unix::fs::symlink;
+        let prefix = "aoe-session-managerless-fixture-";
+        for case in [
+            "empty",
+            "empty-scope",
+            "populated",
+            "nested",
+            "known-populated",
+            "missing-events",
+            "malformed-events",
+            "linked-events",
+            "linked-directory",
+            "partial-events",
+            "partial-type",
+            "missing-controllers",
+            "linked-controllers",
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let runtime = fixture
+                .path()
+                .join("user")
+                .join(nix::unistd::geteuid().as_raw().to_string());
+            fs::create_dir_all(&runtime).unwrap();
+            let root = fixture.path().join("cgroups");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("cgroup.controllers"), "").unwrap();
+            let unit = format!("{prefix}1700000000000.scope");
+            if matches!(case, "partial-events" | "partial-type") {
+                fs::write(
+                    root.join(if case == "partial-events" {
+                        "cgroup.events"
+                    } else {
+                        "cgroup.type"
+                    }),
+                    "",
+                )
+                .unwrap();
+            } else if case == "missing-controllers" {
+                fs::remove_file(root.join("cgroup.controllers")).unwrap();
+            } else if case == "linked-controllers" {
+                fs::remove_file(root.join("cgroup.controllers")).unwrap();
+                symlink("missing", root.join("cgroup.controllers")).unwrap();
+            } else if case == "linked-directory" {
+                symlink(&runtime, root.join("hidden")).unwrap();
+            } else if case != "empty" {
+                let parent = if case == "nested" {
+                    root.join("other.service")
+                } else {
+                    root.clone()
+                };
+                let scope = parent.join(&unit);
+                fs::create_dir_all(&scope).unwrap();
+                match case {
+                    "missing-events" => {}
+                    "linked-events" => {
+                        fs::write(runtime.join("events"), "populated 0\n").unwrap();
+                        symlink(runtime.join("events"), scope.join("cgroup.events")).unwrap();
+                    }
+                    _ => fs::write(
+                        scope.join("cgroup.events"),
+                        match case {
+                            "empty-scope" => "populated 0\n",
+                            "malformed-events" => "populated 0\npopulated 1\n",
+                            _ => "populated 1\n",
+                        },
+                    )
+                    .unwrap(),
+                }
+            }
+            let _guard = super::super::systemd::legacy_runtime_fixture::install(fixture.path());
+            let names = inspect_legacy_scopes(prefix, &[], |_| true);
+            let known = [crate::process::worker_registry::ScopeOwnership::Owned { unit }];
+            let clear = legacy_scope_inventory_clear(prefix, &known);
+            if matches!(case, "empty" | "empty-scope") {
+                assert!(names.unwrap().adopted.is_empty(), "{case}");
+                assert!(clear.unwrap(), "{case}");
+            } else {
+                assert!(names.is_err(), "{case}: cannot discard original debt");
+                assert!(clear.is_err(), "{case}: cannot discard captured units");
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_runtime_absence_requires_safe_complete_directory_evidence() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let uid = nix::unistd::geteuid().as_raw();
+        for case in [
+            "missing-user",
+            "missing-runtime",
+            "empty-runtime",
+            "private-file",
+            "private-link",
+            "systemd-link",
+            "runtime-link",
+            "user-link",
+            "user-file",
+            "unsafe-run",
+            "unsafe-runtime",
+            "wrong-owner",
+            "unreadable-runtime",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let user = root.path().join("user");
+            let runtime = user.join(uid.to_string());
+            if case != "missing-user" {
+                fs::create_dir(&user).unwrap();
+            }
+            if !matches!(
+                case,
+                "missing-user" | "missing-runtime" | "runtime-link" | "user-link" | "user-file"
+            ) {
+                fs::create_dir(&runtime).unwrap();
+            }
+            match case {
+                "private-file" | "private-link" => {
+                    fs::create_dir(runtime.join("systemd")).unwrap();
+                    if case == "private-file" {
+                        fs::write(runtime.join("systemd/private"), b"not a socket").unwrap();
+                    } else {
+                        symlink("missing", runtime.join("systemd/private")).unwrap();
+                    }
+                }
+                "systemd-link" => symlink("missing", runtime.join("systemd")).unwrap(),
+                "runtime-link" => symlink("missing", &runtime).unwrap(),
+                "user-link" => {
+                    fs::remove_dir(&user).unwrap();
+                    symlink("missing", &user).unwrap();
+                }
+                "user-file" => {
+                    fs::remove_dir(&user).unwrap();
+                    fs::write(&user, b"not a directory").unwrap();
+                }
+                "unsafe-run" => {
+                    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap()
+                }
+                "unsafe-runtime" => {
+                    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o777)).unwrap()
+                }
+                "unreadable-runtime" => {
+                    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o0)).unwrap()
+                }
+                _ => {}
+            }
+            let _fixture = super::super::systemd::legacy_runtime_fixture::install(root.path());
+            let result = if case == "wrong-owner" {
+                LegacyRuntimeDirectories::open(&runtime, uid, uid.wrapping_add(1)).map(|_| false)
+            } else {
+                LegacyUserManager::capture("aoe-session-fixture-").map(|manager| manager.is_none())
+            };
+            if matches!(case, "missing-user" | "missing-runtime") {
+                assert!(result.unwrap(), "{case}");
+                assert!(inspect_legacy_scopes("aoe-session-fixture-", &[], |_| true)
+                    .unwrap()
+                    .adopted
+                    .is_empty());
+                assert!(legacy_scope_inventory_clear("aoe-session-fixture-", &[]).unwrap());
+            } else {
+                assert!(result.is_err(), "{case} must retain unknown custody");
+                if case != "wrong-owner" {
+                    assert!(
+                        inspect_legacy_scopes("aoe-session-fixture-", &[], |_| true).is_err(),
+                        "{case}"
+                    );
+                    assert!(
+                        legacy_scope_inventory_clear("aoe-session-fixture-", &[]).is_err(),
+                        "{case}"
+                    );
+                }
+            }
+            if case == "unreadable-runtime" {
+                fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_revalidation_rejects_replaced_ancestors_and_new_runtime() {
+        let uid = nix::unistd::geteuid().as_raw();
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        fs::create_dir(&user).unwrap();
+        let runtime = user.join(uid.to_string());
+        let absent = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        assert!(absent.check_current(&runtime, uid, uid).is_err());
+        let present = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
+        fs::rename(&user, root.path().join("old-user")).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        assert!(present.check_current(&runtime, uid, uid).is_err());
+    }
+
+    #[test]
+    fn manager_root_requires_the_whole_mount_and_the_physical_peer() {
+        assert!(validate_legacy_cgroup_mount(
+            "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        )
+        .is_ok());
+        assert!(validate_legacy_cgroup_mount(
+            "31 20 0:27 /user.slice/hidden /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        )
+        .is_err());
+        assert!(
+            validate_legacy_cgroup_mount("31 20 0:27 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n")
+                .is_err()
+        );
+        assert!(validate_legacy_cgroup_mount(
+            "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n\
+             32 31 0:31 / /sys/fs/cgroup/user.slice rw - tmpfs tmpfs rw\n"
+        )
+        .is_err());
+        for (members, valid) in [
+            ("3703\n3749\n", true),
+            ("3749\n", false),
+            ("", false),
+            ("3703\nbad\n", false),
+            ("3703\n0\n", false),
+        ] {
+            assert_eq!(validate_legacy_manager_pid(members, 3703).is_ok(), valid);
+        }
+        for bad in [
+            "",
+            "/",
+            "relative",
+            "/user.slice/../other",
+            "/user.slice//other",
+            "/user.slice/",
+        ] {
+            assert!(validate_legacy_manager_root(bad).is_err(), "{bad}");
+        }
+        let root = "/user.slice/user-1000.slice/user@1000.service";
+        assert!(validate_legacy_manager_root(root).is_ok());
+        assert!(
+            validate_legacy_manager_membership(&format!("0::{root}/init.scope\n"), root).is_ok()
+        );
+        assert!(validate_legacy_manager_membership(
+            "0::/user.slice/user-2000.slice/user@2000.service/init.scope\n",
+            root
+        )
+        .is_err());
+        assert!(
+            validate_legacy_manager_membership(&format!("0::{root}/other.scope\n"), root).is_err()
+        );
+        assert!(validate_legacy_manager_membership(
+            &format!("0::{root}/init.scope\n0::{root}/init.scope\n"),
+            root
+        )
+        .is_err());
+    }
+}
+
+/// One captured boundary yields both the legacy units to adopt and the proof
+/// that no other unknown scope is live.
+pub(super) fn inspect_legacy_scopes(
+    prefix: &str,
+    known: &[crate::process::worker_registry::ScopeOwnership],
+    is_legacy: impl Fn(&str) -> bool,
+) -> anyhow::Result<super::systemd::LegacyScopeInspection> {
+    use crate::process::worker_registry::ScopeOwnership;
+    use std::collections::HashSet;
+    let Some(manager) = LegacyUserManager::capture(prefix)? else {
+        return Ok(super::systemd::LegacyScopeInspection {
+            adopted: Vec::new(),
+            absent: true,
+        });
+    };
+    let units = manager.list_scope_units(prefix)?;
+    let adopted: Vec<String> = units
+        .iter()
+        .map(|(unit, _)| unit)
+        .filter(|unit| is_legacy(unit))
+        .cloned()
+        .collect();
+    let retained: HashSet<&str> = known
+        .iter()
+        .filter_map(|scope| match scope {
+            ScopeOwnership::Owned { unit } => Some(unit.as_str()),
+            _ => None,
+        })
+        .chain(adopted.iter().map(String::as_str))
+        .collect();
+    let absent = manager_scopes_clear(&manager, prefix, &units, &retained)?;
+    if absent {
+        manager.check_current()?;
+    }
+    Ok(super::systemd::LegacyScopeInspection { adopted, absent })
+}
+
+pub(super) fn legacy_scope_inventory_clear(
+    prefix: &str,
+    known: &[crate::process::worker_registry::ScopeOwnership],
+) -> anyhow::Result<bool> {
+    Ok(inspect_legacy_scopes(prefix, known, |_| false)?.absent)
+}
+
+fn manager_scopes_clear(
+    manager: &LegacyUserManager,
+    prefix: &str,
+    units: &[(String, String)],
+    retained: &std::collections::HashSet<&str>,
+) -> anyhow::Result<bool> {
+    use std::time::Duration;
+    for (unit, active) in units {
+        let (unit, active) = (unit.as_str(), active.as_str());
+        if !retained.contains(unit) {
+            // Inventory can prove absence, not transfer kill authority.
+            if !matches!(active, "inactive" | "failed") {
+                return Ok(false);
+            }
+            let mut show = manager.command()?;
+            show.args([
+                "--user",
+                "show",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=ControlGroup",
+                unit,
+            ]);
+            let show = super::run_with_timeout(&mut show, Duration::from_secs(3))?
+                .context("Legacy scope status timed out")?;
+            anyhow::ensure!(show.status.success(), "Legacy scope status rejected");
+            let mut properties = std::collections::HashMap::new();
+            for line in std::str::from_utf8(&show.stdout)?.lines() {
+                let (key, value) = line
+                    .split_once('=')
+                    .context("Malformed legacy scope property")?;
+                anyhow::ensure!(
+                    properties.insert(key, value).is_none(),
+                    "Duplicate legacy scope property"
+                );
+            }
+            anyhow::ensure!(
+                properties.contains_key("LoadState"),
+                "Missing legacy scope load state"
+            );
+            if !properties
+                .get("ActiveState")
+                .is_some_and(|state| matches!(*state, "inactive" | "failed"))
+                || properties.get("ControlGroup") != Some(&"")
+            {
+                return Ok(false);
+            }
+        }
+    }
+    legacy_scope_cgroups_clear(
+        open_cgroup_directory(&manager.inventory_root())?,
+        prefix,
+        retained,
+    )
+}
+
+fn open_cgroup_directory(root: &Path) -> anyhow::Result<fs::File> {
+    Ok(nix::fcntl::open(
+        root,
+        LegacyRuntimeDirectories::flags(),
+        nix::sys::stat::Mode::empty(),
+    )?
+    .into())
+}
+
+fn require_cgroup2(directory: &fs::File) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: directory is live and stat points to writable storage.
+    anyhow::ensure!(
+        unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } == 0,
+        "Cannot inspect the cgroup filesystem: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: fstatfs succeeded and initialized stat.
+    let filesystem_type = unsafe { stat.assume_init() }.f_type;
+    anyhow::ensure!(
+        i128::from(filesystem_type) == i128::from(libc::CGROUP2_SUPER_MAGIC),
+        "Scope inventory is not a cgroup2 filesystem"
+    );
+    Ok(())
+}
+
+fn read_cgroup_file(directory: &fs::File, name: &std::ffi::CStr) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let mut file = runtime_io::open_readonly_at(directory.as_raw_fd(), name)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Cgroup interface is not a regular file"
+    );
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn validate_physical_cgroup_root(directory: &fs::File) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    for name in ["cgroup.events", "cgroup.type"] {
+        match runtime_io::stat_entry(directory.as_raw_fd(), name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => anyhow::bail!("A cgroup subtree hides part of the physical hierarchy"),
+        }
+    }
+    read_cgroup_file(directory, c"cgroup.controllers")?;
+    Ok(())
+}
+
+fn kernel_scope_inventory_clear(prefix: &str) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if let Some(root) = super::systemd::legacy_runtime_fixture::root() {
+        return kernel_scope_inventory_clear_at(&root.join("cgroups"), prefix, false);
+    }
+    kernel_scope_inventory_clear_at(Path::new("/sys/fs/cgroup"), prefix, true)
+}
+
+fn kernel_scope_inventory_clear_at(
+    root: &Path,
+    prefix: &str,
+    kernel: bool,
+) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let namespace = fs::read_link("/proc/self/ns/cgroup")?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    let directory = open_cgroup_directory(root)?;
+    if kernel {
+        validate_legacy_cgroup_mount(&mountinfo)?;
+        require_cgroup2(&directory)?;
+    }
+    // Non-root kernel cgroups expose both interfaces, even in a cgroup namespace.
+    validate_physical_cgroup_root(&directory)?;
+    let clear = legacy_scope_cgroups_clear(
+        directory.try_clone()?,
+        prefix,
+        &std::collections::HashSet::new(),
+    )?;
+    let before = directory.metadata()?;
+    let after = open_cgroup_directory(root)?.metadata()?;
+    validate_physical_cgroup_root(&directory)?;
+    let mount_unchanged = !kernel
+        || validate_legacy_cgroup_mount(&fs::read_to_string("/proc/self/mountinfo")?)?
+            == validate_legacy_cgroup_mount(&mountinfo)?;
+    anyhow::ensure!(
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && fs::read_link("/proc/self/ns/cgroup")? == namespace
+            && mount_unchanged,
+        "Kernel scope inventory boundary changed during absence proof"
+    );
+    Ok(clear)
+}
+
+fn legacy_scope_cgroups_clear(
+    root: fs::File,
+    prefix: &str,
+    retained: &std::collections::HashSet<&str>,
+) -> anyhow::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let entries = runtime_io::read_directory(root.as_raw_fd())?;
+    let mut pending = vec![(root, entries)];
+    while let Some((directory, entries)) = pending.last_mut() {
+        let Some(entry) = entries.next() else {
+            pending.pop();
+            continue;
+        };
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        anyhow::ensure!(!kind.is_symlink(), "Cgroup inventory contains a link");
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        #[cfg(test)]
+        legacy_inventory_boundary_tests::before_open(&name);
+        let child: fs::File = match nix::fcntl::openat(
+            &*directory,
+            name.as_os_str(),
+            LegacyRuntimeDirectories::flags(),
+            nix::sys::stat::Mode::empty(),
+        ) {
+            Ok(child) => child.into(),
+            // Callers require cgroup2, whose removal requires no live tasks or child cgroups.
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if name.as_bytes().starts_with(prefix.as_bytes())
+            && name.as_bytes().ends_with(b".scope")
+            && !retained.contains(name.to_str().context("Non-UTF8 matching scope name")?)
+        {
+            let events = read_cgroup_file(&child, c"cgroup.events")?;
+            let mut populated = None;
+            for line in events.lines() {
+                let mut fields = line.split_whitespace();
+                if fields.next() == Some("populated") {
+                    let value = fields.next().context("Missing cgroup population")?;
+                    anyhow::ensure!(
+                        populated.is_none()
+                            && fields.next().is_none()
+                            && matches!(value, "0" | "1"),
+                        "Invalid cgroup population"
+                    );
+                    populated = Some(value == "1");
+                }
+            }
+            match populated {
+                Some(false) => {}
+                Some(true) => return Ok(false),
+                None => anyhow::bail!("Cgroup population unavailable"),
+            }
+        }
+        let entries = runtime_io::read_directory(child.as_raw_fd())?;
+        pending.push((child, entries));
+    }
+    Ok(true)
+}
+pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
 pub(super) fn launch_executable(
     executable: std::path::PathBuf,
 ) -> std::io::Result<std::path::PathBuf> {
@@ -61,6 +1152,23 @@ pub(super) fn rename_exclusive(
     result.map_err(std::io::Error::from)
 }
 
+pub(super) fn connect_systemd_socket(
+    socket: &std::os::unix::net::UnixDatagram,
+    destination: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(name) = destination.as_bytes().strip_prefix(b"@") {
+        socket.connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(name)?)
+    } else {
+        socket.connect(destination)
+    }
+}
+
+pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+    Ok(stream.peer_cred()?.uid())
+}
+
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     let children_map = build_children_map();
     let mut pids = vec![pid];
@@ -96,8 +1204,17 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
     children_map
 }
 
-/// Environment entries are compared NUL-delimited, so there is no prefix collision.
-/// `environ` is owner-only, so only same-uid processes can match on it.
+/// One `/proc` walk deciding, for each candidate `i`, whether a live process
+/// belongs to it: an `/proc/<pid>/environ` *entry* exactly equals
+/// `env_needles[i]` (NUL-delimited, so no prefix-collision), and
+/// `/proc/<pid>/cmdline` contains `cmdline_needles[i]` when both are supplied.
+/// An executable needle matches an exact argv-token basename. A candidate with
+/// one signal uses that one; otherwise every supplied signal must match.
+/// `environ` is owner-only,
+/// so only same-uid processes (our agent children among them) contribute an
+/// environment match. Skips entries that vanish or are unreadable mid-scan;
+/// stops early once every candidate is matched. Best-effort: an unreadable
+/// `/proc` yields all `false`.
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
@@ -170,6 +1287,14 @@ pub(super) fn processes_matching(
     found
 }
 
+/// A process mid-exit reports pgrp `-1`; it belongs to no group.
+fn parse_process_group(field: &str) -> anyhow::Result<Option<u32>> {
+    let pgrp = field
+        .parse::<i32>()
+        .with_context(|| format!("invalid process group {field:?}"))?;
+    Ok(u32::try_from(pgrp).ok())
+}
+
 fn process_disappeared(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
@@ -201,17 +1326,10 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
                 return Err(error).context("runner group census unavailable");
             }
         };
-        let offset = bytes[..size]
-            .windows(2)
-            .rposition(|pair| pair == b") ")
-            .context("invalid process stat")?;
-        let mut fields = std::str::from_utf8(&bytes[offset + 2..size])?.split_ascii_whitespace();
+        let mut fields = stat_fields(&bytes[..size])?;
         let state = fields.next().context("missing process state")?;
-        let process_group = fields
-            .nth(1)
-            .context("missing process group")?
-            .parse::<u32>()?;
-        if process_group == group && state != "Z" {
+        let process_group = parse_process_group(fields.nth(1).context("missing process group")?)?;
+        if process_group == Some(group) && state != "Z" {
             return Ok(true);
         }
     }
@@ -224,15 +1342,35 @@ pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
         Err(error) if process_disappeared(&error) => return Ok(None),
         Err(error) => return Err(error).context("reading process birth identity"),
     };
+    let mut fields = stat_fields(&stat)?;
+    fields.next().context("missing process state")?;
+    let start = fields.nth(18).context("missing process birth identity")?;
+    Ok(Some(format!("proc:{start}")))
+}
+
+/// False once `pid` is gone, or exited and not yet reaped (state Z or X).
+pub(super) fn process_executing(pid: u32) -> anyhow::Result<bool> {
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(false),
+        Err(error) => return Err(error).context("reading process state"),
+    };
+    stat_executing(&stat)
+}
+
+fn stat_executing(stat: &[u8]) -> anyhow::Result<bool> {
+    let state = stat_fields(stat)?.next().context("missing process state")?;
+    Ok(!matches!(state, "Z" | "X"))
+}
+
+/// The `/proc/<pid>/stat` fields from the state on. comm can hold spaces and `)`, so the
+/// split is at the last `") "`.
+fn stat_fields(stat: &[u8]) -> anyhow::Result<std::str::SplitAsciiWhitespace<'_>> {
     let offset = stat
         .windows(2)
         .rposition(|pair| pair == b") ")
         .context("invalid process stat")?;
-    let tail = std::str::from_utf8(&stat[offset + 2..])?;
-    let mut fields = tail.split_ascii_whitespace();
-    fields.next().context("missing process state")?;
-    let start = fields.nth(18).context("missing process birth identity")?;
-    Ok(Some(format!("proc:{start}")))
+    Ok(std::str::from_utf8(&stat[offset + 2..])?.split_ascii_whitespace())
 }
 
 pub(super) struct ProcessHandle(std::os::fd::OwnedFd);
@@ -242,17 +1380,11 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
         Err(error) if process_disappeared(&error) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let offset = stat
-        .windows(2)
-        .rposition(|pair| pair == b") ")
-        .context("invalid process stat")?;
-    let tail = std::str::from_utf8(&stat[offset + 2..])?;
-    Ok(Some(
-        tail.split_ascii_whitespace()
+    parse_process_group(
+        stat_fields(&stat)?
             .nth(2)
-            .context("missing process group")?
-            .parse()?,
-    ))
+            .context("missing process group")?,
+    )
 }
 impl ProcessHandle {
     pub(super) fn capture(identity: &super::PrimeProcessIdentity) -> anyhow::Result<Option<Self>> {
@@ -382,11 +1514,8 @@ pub(super) fn runner_group_identities(
         let (_, tail) = stat.rsplit_once(") ").context("invalid process stat")?;
         let mut fields = tail.split_ascii_whitespace();
         let state = fields.next().context("missing process state")?;
-        let pgrp = fields
-            .nth(1)
-            .context("missing process group")?
-            .parse::<u32>()?;
-        if state != "Z" && pgrp == group {
+        let pgrp = parse_process_group(fields.nth(1).context("missing process group")?)?;
+        if state != "Z" && pgrp == Some(group) {
             let start = fields.nth(16).context("missing process birth identity")?;
             result.push(super::PrimeProcessIdentity {
                 pid,
@@ -395,6 +1524,44 @@ pub(super) fn runner_group_identities(
         }
     }
     Ok(result)
+}
+
+pub(super) fn process_tree_samples(
+    root: &super::PrimeProcessIdentity,
+) -> anyhow::Result<Vec<super::PrimeProcessSample>> {
+    let mut samples = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat = match fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if process_disappeared(&error) => continue,
+            Err(error) if pid == root.pid => return Err(error.into()),
+            Err(_) => continue,
+        };
+        let (_, tail) = stat.rsplit_once(") ").context("invalid process stat")?;
+        let mut fields = tail.split_ascii_whitespace();
+        let state = fields.next().context("missing process state")?;
+        let parent = fields.next().context("missing process parent")?.parse()?;
+        let start = fields.nth(17).context("missing process start identity")?;
+        if state != "Z" {
+            samples.push(super::PrimeProcessSample {
+                identity: super::PrimeProcessIdentity {
+                    pid,
+                    start_id: format!("proc:{start}"),
+                },
+                parent,
+                marked: false,
+            });
+        }
+    }
+    anyhow::ensure!(
+        samples.iter().any(|sample| sample.identity == *root),
+        "tool root omitted from census"
+    );
+    Ok(samples)
 }
 
 pub(super) fn prime_processes(
@@ -488,6 +1655,11 @@ pub(super) fn prime_processes(
     super::select_stable_prime_processes(samples, known)
 }
 
+/// Sample system memory from `/proc` and `/sys`: a handful of small pseudo-file
+/// reads, cheap enough for the background sampler. Any file that is missing or
+/// unparseable leaves its field at the default (0 for the always-present RAM
+/// figures, `None` for the optional ones) so a transient read never fabricates
+/// a reading.
 pub(super) fn sample_memory() -> super::metrics::MemorySample {
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let total = parse_meminfo_field(&meminfo, "MemTotal").map(kib_to_bytes);
@@ -607,6 +1779,8 @@ fn parse_psi_some_avg10(psi: &str) -> Option<f32> {
     None
 }
 
+/// Per-boot identity from `/proc/sys/kernel/random/boot_id`: constant for the
+/// boot's lifetime and immune to clock changes (the property the ledger needs).
 pub(super) fn boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
@@ -618,6 +1792,8 @@ pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
     let stat_path = format!("/proc/{}/stat", shell_pid);
     let stat_content = fs::read_to_string(&stat_path).ok()?;
 
+    // Parse stat: pid (comm) state ppid pgrp session tty_nr tpgid ...
+    // tpgid (field 8, 0-indexed 7) is the foreground process group ID
     let tpgid = parse_stat_field(&stat_content, 7)?;
 
     if tpgid <= 0 {
@@ -647,6 +1823,7 @@ fn find_process_in_group(pgrp: u32) -> Option<u32> {
             continue;
         };
 
+        // Field 5 (0-indexed 4) is the process group ID
         if let Some(proc_pgrp) = parse_stat_field(&content, 4) {
             if proc_pgrp as u32 == pgrp {
                 return Some(pid);
@@ -714,11 +1891,15 @@ fn parse_stat_field(content: &str, field_idx: usize) -> Option<i64> {
     let close_paren = content.rfind(')')?;
     let after_comm = &content[close_paren + 2..]; // Skip ") "
 
+    // Fields after comm start at index 2 (state is index 2)
+    // So field_idx 4 means we want the 3rd field after comm (index 2 in after_comm split)
     let adjusted_idx = field_idx.checked_sub(2)?;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     fields.get(adjusted_idx)?.parse().ok()
 }
 
+/// Prevents user-idle system sleep by holding a `systemd-inhibit` block lock.
+/// `--what=idle:sleep` blocks idle sleep only (the display still sleeps).
 pub(super) struct SystemdInhibitor {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -787,6 +1968,33 @@ impl super::SleepInhibit for SystemdInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_state_reads_after_the_last_paren_and_excludes_exited() {
+        for (stat, executing) in [
+            ("7 (aoe) R 1 7 7", true),
+            ("7 (aoe) S 1 7 7", true),
+            ("7 (aoe) Z 1 7 7", false),
+            ("7 (aoe) X 1 7 7", false),
+            ("7 (a) b) Z 1 7 7", false),
+            ("7 (a) Z) S 1 7 7", true),
+        ] {
+            assert_eq!(
+                stat_executing(stat.as_bytes()).unwrap(),
+                executing,
+                "{stat}"
+            );
+        }
+        assert!(stat_executing(b"7 aoe").is_err());
+    }
+
+    #[test]
+    fn process_group_field_tolerates_a_process_mid_exit() {
+        assert_eq!(parse_process_group("-1").unwrap(), None);
+        assert_eq!(parse_process_group("42").unwrap(), Some(42));
+        let error = parse_process_group("S").unwrap_err();
+        assert!(format!("{error:#}").contains("\"S\""));
+    }
 
     #[test]
     fn launch_executable_recovers_only_deleted_paths_with_a_live_replacement() {
@@ -985,6 +2193,7 @@ mod tests {
     #[test]
     fn test_parse_stat_field() {
         let stat = "1234 (bash) S 1233 1234 1234 34816 1234 4194304 1234 0 0 0";
+        // Fields: pid(0) comm(1) state(2) ppid(3) pgrp(4) session(5) tty(6) tpgid(7) ...
 
         assert_eq!(parse_stat_field(stat, 3), Some(1233)); // ppid
         assert_eq!(parse_stat_field(stat, 4), Some(1234)); // pgrp
@@ -1021,5 +2230,111 @@ full avg10=0.10 avg60=0.20 avg300=0.30 total=42
         assert_eq!(parse_psi_some_avg10(psi), Some(1.23));
         assert_eq!(parse_psi_some_avg10(""), None);
         assert_eq!(parse_psi_some_avg10("full avg10=5.0 total=9"), None);
+    }
+}
+
+pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+pub(crate) mod runtime_io {
+    use std::ffi::{CStr, CString};
+    use std::fs::File;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    use std::path::PathBuf;
+
+    pub(crate) const SOCKET: u32 = libc::S_IFSOCK;
+    pub(crate) const KIND_MASK: u32 = libc::S_IFMT;
+    #[derive(Clone, Copy)]
+    pub(crate) struct Stat {
+        pub st_mode: u32,
+        pub st_uid: u32,
+        pub st_dev: u64,
+        pub st_ino: u64,
+    }
+    fn stat_value(stat: libc::stat) -> Stat {
+        Stat {
+            st_mode: stat.st_mode,
+            st_uid: stat.st_uid,
+            st_dev: stat.st_dev,
+            st_ino: stat.st_ino,
+        }
+    }
+    fn owned(fd: RawFd) -> io::Result<OwnedFd> {
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+    fn name(value: &str) -> io::Result<CString> {
+        CString::new(value).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+    pub(crate) fn open_readonly_at(dir: RawFd, name: &CStr) -> io::Result<File> {
+        owned(unsafe {
+            libc::openat(
+                dir,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+        .map(File::from)
+    }
+    pub(crate) fn stat_entry(dir: RawFd, value: &str) -> io::Result<Stat> {
+        let value = name(value)?;
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir,
+                value.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat_value(unsafe { stat.assume_init() }))
+    }
+    pub(crate) fn anchored_path(dir: RawFd, child: &str) -> io::Result<PathBuf> {
+        let base = PathBuf::from(format!("/proc/self/fd/{dir}"));
+        if !base.exists() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(base.join(child))
+    }
+    pub(crate) fn read_directory(dir: RawFd) -> io::Result<std::fs::ReadDir> {
+        std::fs::read_dir(anchored_path(dir, ".")?)
+    }
+    pub(crate) struct PeerCredentials {
+        pub uid: u32,
+        pub pid: u32,
+    }
+    pub(crate) fn peer_credentials(fd: RawFd) -> io::Result<PeerCredentials> {
+        let mut credentials = MaybeUninit::<libc::ucred>::uninit();
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credentials.as_mut_ptr().cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if length != std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let credentials = unsafe { credentials.assume_init() };
+        Ok(PeerCredentials {
+            uid: credentials.uid,
+            pid: credentials.pid as u32,
+        })
     }
 }

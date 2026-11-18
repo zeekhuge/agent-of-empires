@@ -1,5 +1,6 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,10 +11,10 @@ use super::agents::{
     apply_agent_command_override, log_wrapper_substitution, wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
-use super::teardown::{release_scope, tear_down_runner};
 use super::{
-    lock_recover, BroadcastSink, PendingContextReset, ResumeKind, ResumeReservation,
-    ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
+    lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
+    ResumeReservation, ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
+    WorkerHandle, WorkerKind,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
@@ -22,6 +23,7 @@ use crate::acp::state::{AcpSessionId, Event};
 use crate::process::worker_registry;
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
 use crate::session::SandboxInfo;
+use tokio_util::sync::CancellationToken;
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn a structured view worker for the given session.
@@ -30,8 +32,59 @@ impl<S: BroadcastSink> Supervisor<S> {
         req: SpawnRequest,
         authority: crate::process::worker_registry::ResumeAuthority,
     ) -> Result<(), SupervisorError> {
+        self.spawn_with_restart_claim(req, authority, None, None)
+            .await
+    }
+
+    /// Start the replacement worker under the restart claim that excludes
+    /// concurrent ordinary starts for this session.
+    pub(crate) async fn spawn_for_restart(
+        &self,
+        req: SpawnRequest,
+        authority: crate::process::worker_registry::ResumeAuthority,
+        restart: &RestartRequestGuard,
+    ) -> Result<(), SupervisorError> {
+        self.spawn_with_restart_claim(req, authority, Some(restart), None)
+            .await
+    }
+
+    /// Reserve a worker slot for callers that perform the launch body
+    /// themselves. Keep this compatibility path on the same admission logic
+    /// as the request-aware spawn helpers.
+    pub(crate) async fn reserve_spawn(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+        authority: crate::process::worker_registry::ResumeAuthority,
+    ) -> Result<ResumeReservation, SupervisorError> {
+        match self.begin_resume(session_id, kind, authority).await? {
+            ResumeReservationOutcome::Reserved(reservation) => Ok(reservation),
+            ResumeReservationOutcome::AlreadyPresent => {
+                Err(SupervisorError::AlreadyRunning(session_id.to_owned()))
+            }
+        }
+    }
+
+    async fn spawn_with_restart_claim(
+        &self,
+        req: SpawnRequest,
+        authority: crate::process::worker_registry::ResumeAuthority,
+        restart: Option<&RestartRequestGuard>,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<(), SupervisorError> {
+        let kind = if req.stored_acp_session_id.is_some() {
+            ResumeKind::Spawn
+        } else {
+            ResumeKind::SpawnFirst
+        };
         match self
-            .begin_resume(&req.session_id, ResumeKind::Spawn, authority)
+            .begin_resume_with_restart_claim(
+                &req.session_id,
+                kind,
+                authority,
+                restart,
+                cancellation,
+            )
             .await?
         {
             ResumeReservationOutcome::Reserved(r) => self.spawn_inner(req, r).await,
@@ -49,12 +102,59 @@ impl<S: BroadcastSink> Supervisor<S> {
         kind: ResumeKind,
         authority: crate::process::worker_registry::ResumeAuthority,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
+        self.begin_resume_with_restart_claim(session_id, kind, authority, None, None)
+            .await
+    }
+
+    async fn begin_resume_with_restart_claim(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+        authority: crate::process::worker_registry::ResumeAuthority,
+        restart: Option<&RestartRequestGuard>,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<ResumeReservationOutcome, SupervisorError> {
         let observed_stop = worker_registry::stop_intent(session_id)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
         // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
+        let request_state = lock_recover(&self.spawn_requests);
+        if (request_state.stop_fences.contains_key(session_id) && restart.is_none())
+            || cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+        }
+        drop(request_state);
+        let restart_requests = lock_recover(&self.restart_requests);
+        let active_restart = restart_requests.get(session_id);
+        let restart_in_progress = active_restart.is_some();
+        let restart_authorized = restart.is_some_and(|claim| {
+            claim.session_id == session_id
+                && Arc::ptr_eq(&claim.requests, &self.restart_requests)
+                && active_restart.is_some_and(|(request_id, token)| {
+                    *request_id == claim.request_id && !token.is_cancelled()
+                })
+        });
+        if (restart_in_progress || restart.is_some()) && !restart_authorized {
+            if restart.is_some_and(|claim| claim.session_id == session_id && claim.is_cancelled()) {
+                return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            }
+            return Err(SupervisorError::RestartInProgress(session_id.to_string()));
+        }
+        drop(restart_requests);
         worker_registry::admit_resume(session_id, authority, &observed_stop)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
+        // Freeze the observed runner under the same gate as stop and installation.
+        // Later registry contents may describe a replacement, not this attach.
+        let attach_record = if kind == ResumeKind::Attach {
+            worker_registry::load_strict(session_id)
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+                .map(Box::new)
+        } else {
+            None
+        };
         let mut table = lock_recover(&self.lifecycle);
         if authority == crate::process::worker_registry::ResumeAuthority::Explicit {
             table.forget_stale_cancel(session_id);
@@ -65,14 +165,25 @@ impl<S: BroadcastSink> Supervisor<S> {
             Err(AdmitError::TeardownPending) => {
                 return Err(SupervisorError::TeardownPending(session_id.to_string()))
             }
-            Err(AdmitError::Cancelled(reason)) => {
+            Err(AdmitError::Cancelled(_reason)) => {
                 drop(table);
                 drop(_workers);
-                self.publish_next(session_id, &Event::Stopped { reason });
                 return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
             }
         };
-        if matches!(kind, ResumeKind::Spawn) {
+        // A stop may have installed its fence while durable admission was
+        // being prepared. Abandon this exact Lease before any launch work.
+        let request_state = lock_recover(&self.spawn_requests);
+        if (request_state.stop_fences.contains_key(session_id) && restart.is_none())
+            || cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            table.abandon(&lease);
+            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+        }
+        drop(request_state);
+        if kind != ResumeKind::Attach {
             let registry_count = worker_registry::list()
                 .map(|recs| {
                     recs.into_iter()
@@ -92,8 +203,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
             }
         }
+        if let Some(record) = &attach_record {
+            table.note_generation(session_id, record.generation);
+            lease.record_runner(RunnerIdentity::from_record(record));
+            lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::from_record(
+                record,
+            ));
+            lease.record_scope(record.scope.clone());
+        }
         Ok(ResumeReservationOutcome::Reserved(ResumeReservation {
             lease,
+            expected_lifecycle_generation: None,
+            attach_record,
             lifecycle: Arc::clone(&self.lifecycle),
             notify: Arc::clone(&self.worker_notify),
         }))
@@ -102,13 +223,67 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn body, run under the reservation from `begin_resume`.
     pub(crate) async fn spawn_inner(
         &self,
-        req: SpawnRequest,
+        mut req: SpawnRequest,
         reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
+        if self.native_admission_required
+            && req.source_profile.is_none()
+            && req.launch_admission.is_none()
+        {
+            return Err(SupervisorError::NativeStoreUnavailable);
+        }
         let lease = reservation.lease().clone();
+        if req.launch_admission.is_none() {
+            match await_resume_to_completion(
+                reservation.cancellation(),
+                capture_durable_launch(
+                    req.source_profile.as_deref(),
+                    &req.session_id,
+                    Some(req.expected_lifecycle_generation),
+                    false,
+                ),
+            )
+            .await
+            {
+                Ok(Ok((admission, _))) => req.launch_admission = admission,
+                Ok(Err(error)) => return Err(error),
+                Err(()) => return Err(self.cancelled_spawn(&lease).await),
+            }
+        }
+        lease.set_admission(req.launch_admission.clone());
+        match await_resume_to_completion(
+            reservation.cancellation(),
+            admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(()) => return Err(self.cancelled_spawn(&lease).await),
+        }
         let session_id = req.session_id.as_str();
-        let warmup_guard = self.warmup_guard(&req.agent).await;
-        let (config, context_reset) = self.spawn_config(&req, lease.epoch()).await?;
+        let warmup_guard =
+            match await_resume(reservation.cancellation(), self.warmup_guard(&req.agent)).await {
+                Ok(guard) => guard,
+                Err(()) => return Err(self.cancelled_spawn(&lease).await),
+            };
+        let (mut config, context_reset) = match await_resume_to_completion(
+            reservation.cancellation(),
+            self.spawn_config(&req, lease.epoch()),
+        )
+        .await
+        {
+            Ok(Ok(config)) => config,
+            Ok(Err(error)) => return Err(error),
+            Err(()) => {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
+        };
+        if !config.uses_native_prime() {
+            lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
+        }
+        config.launch_lease = Some(lease.clone());
         debug!(
             target: "acp.supervisor",
             session = %session_id,
@@ -116,12 +291,26 @@ impl<S: BroadcastSink> Supervisor<S> {
             "spawning structured view worker"
         );
         // The hooks above may re-enter aoe, so the lifecycle lock is taken only for each check.
-        admit_durable_launch(&req).await?;
+        match await_resume_to_completion(
+            reservation.cancellation(),
+            admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(()) => {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
+        }
         // Clear a partial replay from a failed import before session/load re-emits it.
         if config.seed_history_replay {
             self.sink.clear_session_events(session_id);
         }
 
+        // The client observes the Lease cancellation during its handshake.
+        // Retain its result so retirement can still delete adapter-side state.
         let launched = (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
         let mut client = match launched {
             Ok(c) => c,
@@ -131,25 +320,60 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .cancel_requested(&lease)
                     .is_some();
                 if cancelled {
-                    self.reap_failed_launch(&lease).await;
-                    return Err(SupervisorError::SpawnCancelled(req.session_id));
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
                 }
                 if matches!(err, AcpError::IncompatibleAgent(_)) {
                     self.mark_incompatible_binary(session_id, &config.spec.command);
                 }
-                publish_rejection(&err, |event| {
-                    self.publish_next(session_id, &event);
-                });
+                let deferred =
+                    matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
+                if !deferred {
+                    publish_rejection(&err, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                }
                 self.reap_failed_launch(&lease).await;
+                if matches!(err, AcpError::RateLimited(_)) && !deferred {
+                    self.rate_limit_wake.notify_one();
+                }
                 return Err(SupervisorError::Acp(err));
             }
         };
 
-        // A peer that archived or trashed the row during the handshake wins: retire the runner.
-        if let Err(refused) = admit_durable_launch(&req).await {
-            drop(client);
+        let inbound = client
+            .take_inbound()
+            .expect("freshly spawned AcpClient always has inbound receiver");
+        let client = Arc::new(client);
+        lease.retirement().record_client(&client, false);
+        if !lease.attest_runner().await {
+            let identity = lease.spawned_runner();
+            super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
             self.reap_failed_launch(&lease).await;
-            return Err(refused);
+            return Err(SupervisorError::TeardownPending(session_id.to_owned()));
+        }
+        let identity = client.runner_pid().map(|pid| {
+            lease
+                .spawned_runner()
+                .or_else(|| {
+                    worker_registry::load(session_id)
+                        .ok()
+                        .flatten()
+                        .filter(|record| record.pid == pid && record.generation == lease.epoch())
+                        .map(|record| RunnerIdentity::from_record(&record))
+                })
+                .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
+        });
+        // A peer that archived or trashed the row during the handshake wins: retire the runner.
+        match admit_durable_launch(req.launch_admission.as_ref(), &req.session_id).await {
+            Ok(()) => {}
+            Err(refused) => {
+                super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
+                drop(client);
+                drop(warmup_guard);
+                self.reap_failed_launch(&lease).await;
+                return Err(refused);
+            }
         }
 
         if warmup_guard.is_some() {
@@ -159,21 +383,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         info!(target: "acp.supervisor", session = %session_id, "structured view worker spawned");
         lock_recover(&self.incompatible_binaries).remove(session_id);
 
-        let inbound = client
-            .take_inbound()
-            .expect("freshly spawned AcpClient always has inbound receiver");
-        let identity = client.runner_pid().map(|pid| {
-            worker_registry::load(session_id)
-                .ok()
-                .flatten()
-                .filter(|record| record.pid == pid && record.generation == lease.epoch())
-                .map(|record| RunnerIdentity::from_record(&record))
-                .unwrap_or(RunnerIdentity {
-                    pid,
-                    generation: lease.epoch(),
-                    birth_fingerprint: None,
-                })
-        });
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
@@ -198,6 +407,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
+    async fn cancelled_spawn(&self, lease: &Lease) -> SupervisorError {
+        let session_id = lease.session_id();
+        self.reap_failed_launch(lease).await;
+        SupervisorError::SpawnCancelled(session_id.to_string())
+    }
+
     /// Serializes an agent's spawns until its first one finishes.
     async fn warmup_guard(&self, agent: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if lock_recover(&self.warmed_up_agents).contains(agent) {
@@ -216,10 +431,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         generation: u64,
     ) -> Result<(SpawnConfig, Option<PendingContextReset>), SupervisorError> {
         let profile = req.source_profile.clone().unwrap_or_default();
-        let cwd = req.cwd.clone();
+        let config_path = req.config_path.clone();
         let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
             (
-                resolve_config_with_repo_or_warn(&profile, &cwd),
+                resolve_config_with_repo_or_warn(&profile, &config_path),
                 AgentPolicy::load(),
             )
         })
@@ -274,8 +489,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
+        let (target, native) = wrapper_substitution.as_ref().map_or(
+            (req.agent.as_str(), req.agent.as_str()),
+            |(wrapper, base)| (wrapper.as_str(), base.as_str()),
+        );
         let claude_config_dir =
-            apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref());
+            apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref()).or_else(
+                || {
+                    if req.sandbox_info.is_some() {
+                        return None;
+                    }
+                    apply_declared_config_dir(
+                        &mut host_environment,
+                        &resolved_cfg,
+                        &req.tool,
+                        target,
+                        native,
+                    )
+                },
+            );
 
         let mut provider_env = req.provider_env.clone();
         if let Some(model) = model.clone() {
@@ -283,13 +515,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         // Every worker runs through `aoe __acp-runner` so it survives `aoe serve --stop`.
         let socket_path = worker_registry::socket_path_for(&req.session_id).map_err(|e| {
-            SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e}")))
+            SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
         let mcp_servers = resolve_mcp_servers(
-            &req.agent,
+            discovery_key(req.sandbox_info.is_some(), &req.agent, native),
             &req.session_id,
             req.source_profile.clone(),
-            req.cwd.clone(),
+            McpPaths {
+                cwd: req.cwd.clone(),
+                config_path: req.config_path.clone(),
+            },
             host_environment.clone(),
             claude_config_dir,
             "MCP resolution task failed",
@@ -355,16 +590,19 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         Ok((
             SpawnConfig {
+                launch_lease: None,
                 agent_key: req.agent.clone(),
                 tool: req.tool.clone(),
                 spec,
                 cwd: req.cwd.clone(),
+                config_path: req.config_path.clone(),
                 additional_dirs: req.additional_dirs.clone(),
                 provider_env,
                 host_environment,
                 base_host_environment,
                 default_effort: effort,
                 default_effort_explicit: req.effort_explicit,
+                default_model_config: req.model_config.clone(),
                 default_mode: acp_defaults.and_then(|defaults| defaults.mode()),
                 default_model: model,
                 socket_path: Some(socket_path),
@@ -374,6 +612,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 source_profile,
                 mcp_servers,
                 seed_history_replay,
+                prior_conversation: req.prior_conversation,
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 wrapper_substitution,
                 generation,
@@ -394,30 +633,29 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
         reservation: ResumeReservation,
-        client: AcpClient,
+        client: Arc<AcpClient>,
         inbound: mpsc::Receiver<Event>,
         installation: (Option<RunnerIdentity>, Option<PendingContextReset>),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
         let (identity, context_reset) = installation;
         let lease = reservation.lease().clone();
-        let client = Arc::new(client);
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
-            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
         }
         let mut install = lock_recover(&self.lifecycle).install(&lease, identity);
         if install.is_ok() && worker_registry::stop_requested(session_id) {
-            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped");
+            lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
             install = Err(InstallError::Cancelled {
                 reason: "user_stopped".into(),
             });
         }
         if let Err(refusal) = install {
             drop(workers);
-            let _ = client.shutdown().await;
+            super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
             drop(client);
-            return Err(self.retire_refused_install(&lease, identity, refusal).await);
+            return Err(self.retire_refused_install(&lease, refusal).await);
         }
         // Retire the previous worker's requests before this worker's events
         // publish; once the drain starts, this worker's own are in the log and
@@ -428,11 +666,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Only the queries and their publishes belong before the drain; the
         // resume send is a real await, so it runs after `workers` is dropped.
         self.cancel_orphaned_requests(session_id);
-        let resumable = if matches!(kind, WorkerKind::Attached) {
-            collect_resumable_background_agent_launches(&*self.sink, &self.next_seqs, session_id)
+        // Tasks follow the same split: an attached worker's tasks may still be
+        // running, so their tailers resume; a replaced worker's are finished
+        // by the detach.
+        let (resumable, open_tasks) = if matches!(kind, WorkerKind::Attached) {
+            (
+                collect_resumable_background_agent_launches(
+                    &*self.sink,
+                    &self.next_seqs,
+                    session_id,
+                ),
+                self.sink.unresolved_background_task_launches(session_id),
+            )
         } else {
             self.detach_orphaned_background_agents(session_id);
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         if context_reset.is_some() {
             lock_recover(&self.pending_context_resets).insert(session_id.to_string());
@@ -443,7 +691,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             inbound,
             context_reset,
         );
-        let client_for_resume = (!resumable.is_empty()).then(|| Arc::clone(&client));
+        let client_for_resume =
+            (!resumable.is_empty() || !open_tasks.is_empty()).then(|| Arc::clone(&client));
         workers.insert(
             session_id.to_string(),
             WorkerHandle {
@@ -452,6 +701,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 drain_task,
                 restart_history: vec![],
                 kind,
+                launch_epoch: lease.epoch(),
                 lease,
             },
         );
@@ -469,7 +719,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             // a runner that may still be serving. The drain task shares this
             // channel, so it runs its own closed-inbound handling and
             // `readopt_orphan_runners` reattaches on the next tick.
-            let _ = resuming.resume_background_tailing(resumable).await;
+            if !resumable.is_empty() {
+                let _ = resuming.resume_background_tailing(resumable).await;
+            }
+            if !open_tasks.is_empty() {
+                let _ = resuming.resume_task_tailing(open_tasks).await;
+            }
         }
         drop(reservation);
         self.worker_notify.notify_waiters();
@@ -481,73 +736,105 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// session. A first launch has no previous runner to keep. Under a pending
     /// stop the scope is released even when no runner of this generation exists.
     async fn reap_failed_launch(&self, lease: &Lease) {
-        let session_id = lease.session_id();
-        let identity = worker_registry::load(session_id)
-            .ok()
-            .flatten()
-            .filter(|record| record.generation == lease.epoch())
-            .map(|record| RunnerIdentity::from_record(&record));
-        // One lock: a stop landing after the conversion sees `AlreadyStopping`,
-        // so the pending-stop check must be read in the same critical section.
-        let (stop_pending, converted) = {
-            let mut table = lock_recover(&self.lifecycle);
-            let stop_pending = table.cancel_requested(lease).is_some();
-            let converted = identity.is_some() && table.convert_to_stopping(lease);
-            if converted {
-                table.owe_sweep(lease);
-            }
-            (stop_pending, converted)
-        };
-        if converted {
-            let settlement = tear_down_runner(&*self.process_control, session_id, identity).await;
-            self.settle_sweeping_if_owed(lease, settlement).await;
-        } else if stop_pending {
-            release_scope(&self.process_control, session_id).await;
+        if lease.is_borrowed_attach() {
+            return;
         }
+        let session_id = lease.session_id();
+        let identity = lease.spawned_runner().or_else(|| {
+            if lock_recover(&self.lifecycle).pending_attach(lease) {
+                // An explicit stop owns only the runner captured at admission.
+                return None;
+            }
+            worker_registry::load(session_id)
+                .ok()
+                .flatten()
+                .filter(|record| record.generation == lease.epoch())
+                .map(|record| RunnerIdentity::from_record(&record))
+        });
+        let identity = match identity {
+            Some(identity) => identity,
+            None if lease.stop_completion_pending() => {
+                // abandon parks cancellation-before-birth instead of deleting its debt.
+                let abandoned = lock_recover(&self.lifecycle).abandon(lease);
+                if abandoned {
+                    self.settle_sweeping_if_owed(
+                        lease,
+                        crate::acp::runner_lifecycle::Settlement::Proven,
+                    )
+                    .await;
+                    return;
+                }
+
+                // The producer can acquire the birth lock, record its runner,
+                // and release it while abandon waits on that same lock. In
+                // that interleaving cancel_before_birth returns false, so the
+                // first identity snapshot was stale. Re-read ownership before
+                // deciding that there is nothing left to reap.
+                let Some(identity) = lease.spawned_runner() else {
+                    self.worker_notify.notify_waiters();
+                    return;
+                };
+                identity
+            }
+            None => return,
+        };
+        if lease.spawned_runner().is_none() {
+            lease.record_runner(identity);
+        }
+        if !lock_recover(&self.lifecycle).convert_to_stopping(lease) {
+            // A newer lifecycle epoch may have displaced this construction
+            // while its cancellable launcher was still returning. The stale
+            // Lease still owns the runner it built, so retire that runner
+            // without touching the newer epoch's scope or lifecycle entry.
+            super::teardown::retire_registered_clients(&self.lifecycle, lease).await;
+            let _ = super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
+            return;
+        }
+        // Scope debt must exist before any cancellable physical teardown.
+        lock_recover(&self.lifecycle).owe_sweep(lease);
+        super::teardown::retire_registered_clients(&self.lifecycle, lease).await;
+        let settlement =
+            super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
+        self.settle_sweeping_if_owed(lease, settlement).await;
     }
 
     /// Tear down a built worker whose install the lifecycle table refused.
     async fn retire_refused_install(
         &self,
         lease: &Lease,
-        identity: Option<RunnerIdentity>,
         refusal: InstallError,
     ) -> SupervisorError {
         let session_id = lease.session_id();
-        let settlement = tear_down_runner(&*self.process_control, session_id, identity).await;
+        if lease.is_borrowed_attach() {
+            return SupervisorError::SpawnCancelled(session_id.to_string());
+        }
         match refusal {
             InstallError::Cancelled { reason } => {
-                debug!(
-                    target: "acp.supervisor",
-                    session = %session_id,
-                    %reason,
-                    "resume cancelled by a concurrent shutdown; runner torn down"
-                );
-                // The refused install left this lease stopping and owing the
-                // sweep, which holds off a replacement start until the settle.
-                self.settle_sweeping_if_owed(lease, settlement).await;
-                self.publish_next(session_id, &Event::Stopped { reason });
+                debug!(target: "acp.supervisor", session = %session_id, %reason,
+                        "resume cancelled by a concurrent shutdown; retiring matching construction");
             }
             InstallError::Stale => {
-                warn!(
-                    target: "acp.supervisor",
-                    session = %session_id,
-                    "resume completed under a stale lease; runner torn down"
-                );
-                self.worker_notify.notify_waiters();
+                warn!(target: "acp.supervisor", session = %session_id,
+                        "resume completed under a stale lease; retiring its frozen runner only");
+                lock_recover(&self.lifecycle).convert_to_stopping(lease);
+                lock_recover(&self.lifecycle).owe_sweep(lease);
             }
         }
+        let settlement =
+            super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
+        self.settle_sweeping_if_owed(lease, settlement).await;
         SupervisorError::SpawnCancelled(session_id.to_string())
     }
 
     /// Reattach to a runner left by a previous daemon by dialing its socket.
+    /// `sandbox` pairs the session's sandbox with its repo config path (`SpawnRequest::config_path`).
     pub async fn attach(
         &self,
         session_id: String,
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<SandboxInfo>,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
     ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
@@ -574,17 +861,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<SandboxInfo>,
-        reservation: ResumeReservation,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
+        mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
-        let record = match worker_registry::load(&session_id)
-            .map_err(|e| SupervisorError::Acp(AcpError::Spawn(format!("registry load: {e}"))))?
-        {
-            Some(r) if worker_registry::is_record_live(&r) => r,
+        let record = match reservation.attach_record.take() {
+            Some(record) if worker_registry::is_record_live(&record) => record,
             _ => return Err(SupervisorError::UnknownSession(session_id)),
         };
+        let (admission, claude_home) = capture_durable_launch(
+            record.source_profile.as_deref(),
+            &session_id,
+            reservation.expected_lifecycle_generation,
+            true,
+        )
+        .await?;
+        admit_durable_launch(admission.as_ref(), &session_id).await?;
         let identity = RunnerIdentity::from_record(&record);
-        lock_recover(&self.lifecycle).note_generation(&session_id, record.generation);
 
         let agent_key = if record.agent_key.is_empty() {
             record.agent_name.clone()
@@ -605,17 +897,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "detached structured view worker runs an agent that [acp] allowed_agents no longer \
                  permits; terminating it instead of reattaching"
             );
-            let id = session_id.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || worker_registry::terminate(&id)).await,
-                Ok(Ok(()))
-            ) {
-                warn!(
-                    target: "acp.supervisor",
-                    session = %session_id,
-                    "disallowed worker termination remains unproven; the next reconciler tick retries"
-                );
-            }
+            reservation.lease().claim_runner_ownership();
+            self.reap_failed_launch(reservation.lease()).await;
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
 
@@ -625,8 +908,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             )));
         };
         let sandbox_resources = match sandbox.as_ref() {
-            Some(info) => {
-                let info = info.clone();
+            Some((info, config_path)) => {
+                let (info, config_path) = (info.clone(), config_path.clone());
                 let cwd = cwd.clone();
                 let profile = record.source_profile.clone();
                 Some(
@@ -634,6 +917,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         crate::acp::acp_client::SessionSandbox::from_info(
                             &info,
                             cwd.as_path(),
+                            &config_path,
                             profile,
                         )
                     })
@@ -645,7 +929,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             None => None,
         };
-        let context_reset = if sandbox.as_ref().is_some_and(|info| info.enabled) {
+        let context_reset = if sandbox.as_ref().is_some_and(|(info, _)| info.enabled) {
             let profile = record.source_profile.clone().unwrap_or_default();
             let id = session_id.clone();
             let native_agent = if record.prime_runtime.is_some() {
@@ -684,22 +968,48 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
-        let mut client = AcpClient::attach(
-            record.socket_path.clone(),
-            cwd,
-            additional_dirs,
-            stored_acp_session_id,
-            in_flight_turn,
-            AcpSessionId(session_id.clone()),
-            sandbox_resources,
-            agent_key,
-            record.source_profile.clone(),
+        let client = await_resume(
+            reservation.cancellation(),
+            AcpClient::attach(
+                record.socket_path.clone(),
+                cwd,
+                additional_dirs,
+                stored_acp_session_id,
+                in_flight_turn,
+                AcpSessionId(session_id.clone()),
+                sandbox_resources,
+                agent_key,
+                record.source_profile.clone(),
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3)),
+                Some(reservation.lease().clone()),
+                claude_home,
+            ),
         )
-        .await?;
+        .await;
+        let mut client = match client {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => {
+                self.reap_failed_launch(reservation.lease()).await;
+                return Err(error.into());
+            }
+            Err(()) => return Err(self.cancelled_spawn(reservation.lease()).await),
+        };
 
         let inbound = client
             .take_inbound()
             .expect("freshly attached AcpClient always has inbound receiver");
+        let client = Arc::new(client);
+        reservation
+            .lease()
+            .retirement()
+            .record_client(&client, false);
+        if let Err(refused) = admit_durable_launch(admission.as_ref(), &session_id).await {
+            let lease = reservation.lease().clone();
+            super::teardown::retire_client(&self.lifecycle, &lease, &client, Some(identity)).await;
+            drop(client);
+            self.reap_failed_launch(&lease).await;
+            return Err(refused);
+        }
         self.install_worker(
             &session_id,
             reservation,
@@ -745,9 +1055,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             publish(Event::IncompatibleAgent {
                 detail: payload.detail.clone(),
             });
-            publish(Event::AgentStartupError {
-                message: payload.message.clone(),
-            });
+            publish(Event::startup_error(payload.message.clone()));
         }
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
@@ -763,34 +1071,160 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
     true
 }
 
-/// Recheck the stored row under its lifecycle lock: the caller's check ran before
-/// `spawn_config` awaited the `before_session` hook. Refuses an archived or trashed row, or one
-/// purged since. A request without a source profile has no stored row to check.
-async fn admit_durable_launch(req: &SpawnRequest) -> Result<(), SupervisorError> {
-    let Some(profile) = req.source_profile.clone() else {
-        return Ok(());
+async fn await_resume<T>(
+    cancellation: &CancellationToken,
+    future: impl Future<Output = T>,
+) -> Result<T, ()> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(()),
+        result = future => Ok(result),
+    }
+}
+
+/// Cancellation stops launch admission, but a started blocking commit must finish
+/// before its caller can release the old generation's ownership.
+pub(super) async fn await_resume_to_completion<T>(
+    cancellation: &CancellationToken,
+    future: impl Future<Output = T>,
+) -> Result<T, ()> {
+    if cancellation.is_cancelled() {
+        return Err(());
+    }
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => Ok(result),
+        _ = cancellation.cancelled() => {
+            let _ = future.await;
+            Err(())
+        }
+    }
+}
+
+async fn capture_durable_launch(
+    profile: Option<&str>,
+    session_id: &str,
+    expected: Option<u64>,
+    capture_store: bool,
+) -> Result<(Option<super::LaunchAdmission>, Option<PathBuf>), SupervisorError> {
+    let Some(profile) = profile.map(str::to_owned) else {
+        return Ok((None, None));
     };
-    let session_id = req.session_id.clone();
-    let spawn_error = |e: anyhow::Error| {
-        SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {e:#}")))
+    let id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let storage = crate::session::Storage::open_unwatched(&profile)
+            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
+        let _lock = storage
+            .acquire_instance_lifecycle_lock(&id)
+            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
+        let row = storage
+            .load()
+            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| SupervisorError::SessionGone(id.clone()))?;
+        let claude_home = if capture_store {
+            row.selected_claude_conversation()
+                .and_then(|(_, binding)| binding.stores.first())
+                .cloned()
+        } else {
+            None
+        };
+        Ok((
+            Some(super::LaunchAdmission {
+                store: std::sync::Arc::new(storage),
+                generation: expected.unwrap_or(row.lifecycle_generation),
+                namespace: None,
+            }),
+            claude_home,
+        ))
+    })
+    .await
+    .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+}
+
+fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
+    if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
+        SupervisorError::Blocked(*blocked)
+    } else if error.is::<crate::session::SessionGone>() {
+        SupervisorError::SessionGone(session_id.to_owned())
+    } else if error.is::<crate::session::LifecycleReservationError>() {
+        SupervisorError::SpawnCancelled(session_id.to_owned())
+    } else if error.is::<crate::session::NativeStoreUnavailable>() {
+        SupervisorError::NativeStoreUnavailable
+    } else {
+        SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {error:#}")))
+    }
+}
+
+/// Admit a launch with no captured admission, such as a crash respawn, against the row as stored now.
+pub(super) async fn admit_stored_row(
+    profile: Option<&str>,
+    session_id: &str,
+) -> Result<(), SupervisorError> {
+    let (admission, _) = capture_durable_launch(profile, session_id, None, false).await?;
+    admit_durable_launch(admission.as_ref(), session_id).await
+}
+
+/// Check the same authority and generation before hooks, after hooks and after handshake.
+async fn admit_durable_launch(
+    admission: Option<&super::LaunchAdmission>,
+    session_id: &str,
+) -> Result<(), SupervisorError> {
+    with_durable_launch(admission.cloned(), session_id.to_owned(), || Ok(())).await
+}
+
+/// The blocking producer owns the native birth check, child spawn and publication.
+pub(crate) async fn with_durable_launch<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+) -> Result<T, SupervisorError> {
+    let Some(mut admission) = admission else {
+        return operation().map_err(SupervisorError::Acp);
+    };
+    let namespace = match admission.namespace.take() {
+        Some(namespace) => Some(namespace.read_owned().await),
+        None => None,
     };
     tokio::task::spawn_blocking(move || {
-        let storage = crate::session::Storage::new_unwatched(&profile).map_err(spawn_error)?;
-        let _lock = storage
+        let _namespace = namespace;
+        let _lock = admission
+            .store
+            .storage()
             .acquire_instance_lifecycle_lock(&session_id)
-            .map_err(spawn_error)?;
-        let stored = storage
+            .map_err(|error| admission_error(error, &session_id))?;
+        let stored = admission
+            .store
             .load()
-            .map_err(spawn_error)?
+            .map_err(|error| admission_error(error, &session_id))?
             .into_iter()
             .find(|row| row.id == session_id);
         match stored {
             None => Err(SupervisorError::SessionGone(session_id)),
-            Some(row) => row.ensure_startable().map_err(SupervisorError::Blocked),
+            Some(row) => {
+                row.ensure_startable().map_err(SupervisorError::Blocked)?;
+                if row.lifecycle_generation != admission.generation
+                    || row.status == crate::session::Status::Stopped
+                    || row.is_idle_dormant()
+                {
+                    return Err(SupervisorError::SpawnCancelled(session_id));
+                }
+                if row.terminal_handoff.is_some()
+                    || !row.is_structured()
+                    || !row.launch_is_finalized()
+                {
+                    return Err(SupervisorError::Acp(AcpError::Spawn(
+                        "structured session launch is not finalized".into(),
+                    )));
+                }
+                operation().map_err(SupervisorError::Acp)
+            }
         }
     })
     .await
-    .map_err(|e| SupervisorError::Acp(AcpError::Spawn(format!("launch admission task: {e}"))))?
+    .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
 }
 
 /// Unsandboxed host environment as `(base, host)`: trusted global/profile `[environment]` pairs
@@ -854,6 +1288,100 @@ pub(super) fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, 
         env.push((key, value));
     }
 }
+/// Exports the selected target's declared `agent_config_dir` as its native agent's config-dir
+/// variable, as a terminal launch does. `target` is the selected backend's own key (a wrapper's
+/// name, not its base) and `native` the backend it resolves to. Returns the directory when the
+/// agent is Claude or Codex, for native MCP discovery.
+pub(super) fn apply_declared_config_dir(
+    environment: &mut Vec<(String, String)>,
+    cfg: &crate::session::Config,
+    tool: &str,
+    target: &str,
+    native: &str,
+) -> Option<std::path::PathBuf> {
+    let session = &cfg.session;
+    let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
+    // After an agent switch `tool` is unchanged but may name another backend: the tool's entry
+    // applies only to a target it launches itself (same key, a built-in alias, or its base).
+    // An explicit execution mapping to another backend keeps the target's own route.
+    let tool_runs_target = target == tool
+        || native_of(target).is_some_and(|built_in| {
+            session
+                .agent_execution_as
+                .get(tool)
+                .is_none_or(|base| native_of(base) == Some(built_in))
+                && (native_of(tool) == Some(built_in)
+                    || [&session.agent_execution_as, &session.agent_detect_as]
+                        .iter()
+                        .any(|map| {
+                            map.get(tool).is_some_and(|base| {
+                                base == native || native_of(base) == Some(built_in)
+                            })
+                        }))
+        });
+    let declared = |name: &str| {
+        session
+            .agent_config_dir
+            .get(name)
+            .is_some_and(|d| crate::session::config::is_resolvable_agent_config_dir(d))
+    };
+    // A compatible wrapper without a usable entry falls back to the target's.
+    let key = if tool_runs_target && (declared(tool) || !declared(target)) {
+        tool
+    } else {
+        target
+    };
+    let native = session
+        .agent_execution_as
+        .get(key)
+        .map_or(native, String::as_str);
+    let variable = match native_of(native)? {
+        "claude" => "CLAUDE_CONFIG_DIR",
+        "codex" => "CODEX_HOME",
+        "opencode" => "OPENCODE_CONFIG_DIR",
+        "pi" => "PI_CODING_AGENT_DIR",
+        _ => return None,
+    };
+    let home = environment
+        .iter()
+        .rev()
+        .find(|(name, value)| name == "HOME" && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .or_else(|| {
+            crate::session::environment::resolve_host_environment_value(&cfg.environment, "HOME")
+        })
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+        .filter(|home| home.is_absolute())?;
+    let dir = session.agent_config_dir_for(key, &home)?;
+    if variable == "CLAUDE_CONFIG_DIR" {
+        // Setting the variable moves `.claude.json` into the store, so an implicit default stays unset.
+        let ambient = environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name == variable)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(variable).ok())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
+        if crate::session::capture::is_default_claude_store(&dir, &home)
+            && !crate::session::capture::is_explicit_claude_store_route(
+                &dir,
+                &home,
+                Some(&dir),
+                ambient.as_deref(),
+            )
+        {
+            return None;
+        }
+    }
+    overlay_env(
+        environment,
+        vec![(variable.into(), dir.to_string_lossy().into_owned())],
+    );
+    matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
+}
+
 pub(super) fn apply_claude_store_pin(
     environment: &mut Vec<(String, String)>,
     pin: Option<&crate::session::capture::ClaudeStorePin>,
@@ -882,15 +1410,31 @@ pub(super) fn apply_claude_store_pin(
     }
 }
 
+/// The agent key native MCP discovery reads. A sandbox applies no directory override, so the
+/// base key would read a different account's store than the wrapper the container launches.
+pub(super) fn discovery_key<'a>(sandboxed: bool, agent: &'a str, native: &'a str) -> &'a str {
+    if sandboxed {
+        agent
+    } else {
+        native
+    }
+}
+
+/// `cwd` keys the native per-project lookup; project-local servers load from `config_path`.
+pub(super) struct McpPaths {
+    pub(super) cwd: PathBuf,
+    pub(super) config_path: PathBuf,
+}
+
 pub(super) async fn resolve_mcp_servers(
     agent_key: &str,
     session_id: &str,
     profile: Option<String>,
-    cwd: PathBuf,
+    paths: McpPaths,
     session_env: Vec<(String, String)>,
     native_config_override: Option<PathBuf>,
     failure: &'static str,
-) -> Vec<agent_client_protocol::schema::v1::McpServer> {
+) -> Vec<agent_client_protocol::v1::schema::McpServer> {
     let agent_key = agent_key.to_string();
     let session = session_id.to_string();
     tokio::task::spawn_blocking(move || {
@@ -898,7 +1442,8 @@ pub(super) async fn resolve_mcp_servers(
             &agent_key,
             &session,
             profile.as_deref(),
-            &cwd,
+            &paths.cwd,
+            &paths.config_path,
             &session_env,
             native_config_override.as_deref(),
         )
@@ -920,12 +1465,20 @@ fn resolve_mcp_layers(
     session_id: &str,
     profile: Option<&str>,
     cwd: &std::path::Path,
+    config_path: &std::path::Path,
     session_env: &[(String, String)],
     native_config_override: Option<&std::path::Path>,
-) -> Vec<agent_client_protocol::schema::v1::McpServer> {
+) -> Vec<agent_client_protocol::v1::schema::McpServer> {
     use crate::session::mcp::mcp_model::{resolve_effective, summarize};
 
-    let merged = resolve_effective(agent_key, profile, cwd, session_env, native_config_override);
+    let merged = resolve_effective(
+        agent_key,
+        profile,
+        cwd,
+        config_path,
+        session_env,
+        native_config_override,
+    );
     if !merged.is_empty() {
         info!(
             target: "acp.mcp",
@@ -935,7 +1488,7 @@ fn resolve_mcp_layers(
             "forwarding MCP servers"
         );
     }
-    crate::acp::mcp_config::project_servers_to_acp(merged.into_iter().map(|s| s.def).collect())
+    crate::acp::mcp_config::project_servers_to_acp(merged, session_env)
 }
 
 /// Apply current model pins and effort defaults to a cached respawn config,
@@ -980,8 +1533,132 @@ mod tests {
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::daemon::AcpWorkerState;
 
-    fn mcp_names(servers: &[agent_client_protocol::schema::v1::McpServer]) -> Vec<&str> {
-        use agent_client_protocol::schema::v1::McpServer;
+    #[tokio::test]
+    async fn cancellation_waits_for_started_work_to_finish() {
+        let cancellation = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let token = cancellation.clone();
+        let mut work = tokio::spawn(async move {
+            await_resume_to_completion(&token, async {
+                started_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        cancellation.cancel();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut work)
+                .await
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        assert!(work.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn lease_cancellation_releases_a_real_stalled_handshake() -> anyhow::Result<()> {
+        let _home = isolate_home();
+        let project = tempfile::tempdir()?;
+        let ready = project.path().join("request-received");
+        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(0);
+        let lease = lifecycle
+            .admit("stalled-handshake", ResumeKind::SpawnFirst)
+            .expect("fresh launch admission");
+        let mut config = runner_config(project.path().join("unused.sock"));
+        config.socket_path = None;
+        config.launch_lease = Some(lease.clone());
+        config.spec.command = "python3".into();
+        config.spec.args = vec![
+            "-c".into(),
+            r#"import json, os, sys, time
+request = json.loads(sys.stdin.readline())
+assert request['method'] == 'initialize'
+with open(sys.argv[1], 'w') as marker:
+    marker.write(str(os.getpid()))
+time.sleep(60)
+"#
+            .into(),
+            ready.to_string_lossy().into_owned(),
+        ];
+        let spawning = tokio::spawn(AcpClient::spawn(
+            config,
+            AcpSessionId("stalled-handshake".into()),
+        ));
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&ready)
+                    .unwrap_or_default()
+                    .parse::<u32>()
+                {
+                    break pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(worker_registry::is_pid_alive(pid));
+        lease.cancellation().cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), spawning).await??;
+        assert!(result.is_err());
+        assert!(!worker_registry::is_pid_alive(pid));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_spawn_is_rejected_while_restart_claim_is_held() {
+        let supervisor = Supervisor::new(VecSink::new());
+        let _restart = supervisor
+            .try_begin_restart_with_reason("s-restart")
+            .await
+            .expect("restart claims the session");
+
+        let result = supervisor
+            .spawn(
+                spawn_request("s-restart"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(SupervisorError::RestartInProgress(id)) if id == "s-restart"
+        ));
+        assert_eq!(
+            supervisor.worker_state("s-restart").await,
+            AcpWorkerState::Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_restart_claim_does_not_admit_a_replacement() {
+        let supervisor = Supervisor::new(VecSink::new());
+        let restart = supervisor
+            .try_begin_restart_with_reason("s-restart")
+            .await
+            .expect("restart claims the session");
+
+        supervisor.cancel_restart_request("s-restart").await;
+        let result = supervisor
+            .spawn_for_restart(
+                spawn_request("s-restart"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+                &restart,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(id)) if id == "s-restart"));
+        assert_eq!(
+            supervisor.worker_state("s-restart").await,
+            AcpWorkerState::Absent
+        );
+    }
+
+    fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {
+        use agent_client_protocol::v1::schema::McpServer;
         servers
             .iter()
             .map(|server| match server {
@@ -1012,6 +1689,380 @@ mod tests {
         ];
         assert_eq!(base, expected);
         assert_eq!(host, expected);
+    }
+
+    #[test]
+    fn declared_config_dir_is_exported_under_each_agents_variable() {
+        let cfg = |entries: &[(&str, &str)]| {
+            let mut cfg = crate::session::Config::default();
+            for (tool, dir) in entries {
+                cfg.session
+                    .agent_config_dir
+                    .insert((*tool).into(), (*dir).into());
+            }
+            cfg
+        };
+        let run = |cfg: &crate::session::Config, tool: &str, agent: &str| {
+            let mut env = vec![("CLAUDE_CONFIG_DIR".to_string(), "/hook".to_string())];
+            let claude_dir = apply_declared_config_dir(&mut env, cfg, tool, agent, agent);
+            (env, claude_dir)
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        // (config, tool, agent, expected env, expected Claude dir)
+        let cases = [
+            // A wrapper reaches its base through `agent_detect_as`.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-c", "/acct")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg
+                },
+                "claude-c",
+                "claude",
+                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
+                Some(PathBuf::from("/acct")),
+            ),
+            // A session pinned to the `claude-code` agent still runs its wrapper's account.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-c", "/acct")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg
+                },
+                "claude-c",
+                "claude-code",
+                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
+                Some(PathBuf::from("/acct")),
+            ),
+            // A wrapper without an entry keeps the pinned target's directory.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-code", "/target")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg
+                },
+                "claude-c",
+                "claude-code",
+                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
+                Some(PathBuf::from("/target")),
+            ),
+            // An unresolvable wrapper entry does not shadow the target's.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-c", "relative/dir"), ("claude-code", "/target")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg
+                },
+                "claude-c",
+                "claude-code",
+                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
+                Some(PathBuf::from("/target")),
+            ),
+            // With both entries the wrapper's wins.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-c", "/acct"), ("claude-code", "/target")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg
+                },
+                "claude-c",
+                "claude-code",
+                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
+                Some(PathBuf::from("/acct")),
+            ),
+            // A wrapper that executes as another backend does not leak into the pinned target.
+            (
+                {
+                    let mut cfg = cfg(&[("claude-c", "/codex"), ("claude-code", "/target")]);
+                    cfg.session
+                        .agent_detect_as
+                        .insert("claude-c".into(), "claude".into());
+                    cfg.session
+                        .agent_execution_as
+                        .insert("claude-c".into(), "codex".into());
+                    cfg
+                },
+                "claude-c",
+                "claude-code",
+                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
+                Some(PathBuf::from("/target")),
+            ),
+            (
+                cfg(&[("codex", "/acct")]),
+                "codex",
+                "codex",
+                vec![
+                    pair("CLAUDE_CONFIG_DIR", "/hook"),
+                    pair("CODEX_HOME", "/acct"),
+                ],
+                Some(PathBuf::from("/acct")),
+            ),
+            (
+                cfg(&[("opencode", "/acct")]),
+                "opencode",
+                "opencode",
+                vec![
+                    pair("CLAUDE_CONFIG_DIR", "/hook"),
+                    pair("OPENCODE_CONFIG_DIR", "/acct"),
+                ],
+                None,
+            ),
+            (
+                cfg(&[("pi", "/acct")]),
+                "pi",
+                "pi",
+                vec![
+                    pair("CLAUDE_CONFIG_DIR", "/hook"),
+                    pair("PI_CODING_AGENT_DIR", "/acct"),
+                ],
+                None,
+            ),
+            // A custom tool's declared native identity selects the variable.
+            (
+                {
+                    let mut cfg = cfg(&[("my-claude", "/acct")]);
+                    cfg.session
+                        .agent_execution_as
+                        .insert("my-claude".into(), "claude".into());
+                    cfg
+                },
+                "my-claude",
+                "my-claude",
+                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
+                Some(PathBuf::from("/acct")),
+            ),
+            // After a switch the tool's entry is not the new backend's: use the backend's own.
+            (
+                cfg(&[("claude", "/acct"), ("codex", "/codex")]),
+                "claude",
+                "codex",
+                vec![
+                    pair("CLAUDE_CONFIG_DIR", "/hook"),
+                    pair("CODEX_HOME", "/codex"),
+                ],
+                Some(PathBuf::from("/codex")),
+            ),
+            (
+                cfg(&[("claude", "/acct")]),
+                "claude",
+                "codex",
+                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
+                None,
+            ),
+            (
+                {
+                    let mut cfg = cfg(&[("my-claude", "/acct")]);
+                    cfg.session
+                        .agent_execution_as
+                        .insert("my-claude".into(), "claude".into());
+                    cfg
+                },
+                "my-claude",
+                "codex",
+                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
+                None,
+            ),
+            // No entry for the tool, and an agent with no config-dir variable.
+            (
+                cfg(&[("other", "/acct")]),
+                "claude",
+                "claude",
+                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
+                None,
+            ),
+            (
+                cfg(&[("gemini", "/acct")]),
+                "gemini",
+                "gemini",
+                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
+                None,
+            ),
+        ];
+        for (cfg, tool, agent, env, claude_dir) in cases {
+            assert_eq!(run(&cfg, tool, agent), (env, claude_dir), "{tool}");
+        }
+
+        // Switching into a custom target selects the target's own key and identity.
+        let into = |cfg: &crate::session::Config, tool: &str, target: &str, native: &str| {
+            let mut env = vec![];
+            let claude_dir = apply_declared_config_dir(&mut env, cfg, tool, target, native);
+            (env, claude_dir)
+        };
+        let mut explicit = cfg(&[
+            ("claude", "/acct"),
+            ("work-codex", "/work"),
+            ("codex", "/c"),
+        ]);
+        explicit
+            .session
+            .agent_execution_as
+            .insert("work-codex".into(), "codex".into());
+        assert_eq!(
+            into(&explicit, "claude", "work-codex", "work-codex"),
+            (
+                vec![pair("CODEX_HOME", "/work")],
+                Some(PathBuf::from("/work"))
+            )
+        );
+        let mut inherited = cfg(&[
+            ("claude", "/acct"),
+            ("work-codex", "/work"),
+            ("codex", "/c"),
+        ]);
+        inherited
+            .session
+            .agent_detect_as
+            .insert("work-codex".into(), "codex".into());
+        assert_eq!(
+            into(&inherited, "claude", "work-codex", "codex"),
+            (
+                vec![pair("CODEX_HOME", "/work")],
+                Some(PathBuf::from("/work"))
+            )
+        );
+        // `~` expands under the launch HOME, not the daemon's.
+        let mut env = vec![pair("HOME", "/accounts/work")];
+        assert_eq!(
+            apply_declared_config_dir(
+                &mut env,
+                &cfg(&[("codex", "~/.codex-work")]),
+                "codex",
+                "codex",
+                "codex"
+            ),
+            Some(PathBuf::from("/accounts/work/.codex-work"))
+        );
+        // An unrelated wrapper of the tool's own native agent keeps its own key too.
+        let mut sibling = cfg(&[("claude", "/acct"), ("claude-d", "/d")]);
+        sibling
+            .session
+            .agent_detect_as
+            .insert("claude-d".into(), "claude".into());
+        assert_eq!(
+            into(&sibling, "claude", "claude-d", "claude"),
+            (
+                vec![pair("CLAUDE_CONFIG_DIR", "/d")],
+                Some(PathBuf::from("/d"))
+            )
+        );
+
+        // The exact default store is implicit unless an ambient route names it.
+        let default_store = cfg(&[("claude", "~/.claude")]);
+        let mut env = vec![pair("HOME", "/home/u")];
+        assert_eq!(
+            apply_declared_config_dir(&mut env, &default_store, "claude", "claude", "claude"),
+            None
+        );
+        assert_eq!(env, vec![pair("HOME", "/home/u")]);
+        let mut env = vec![
+            pair("HOME", "/home/u"),
+            pair("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
+        ];
+        assert_eq!(
+            apply_declared_config_dir(&mut env, &default_store, "claude", "claude", "claude"),
+            Some(PathBuf::from("/home/u/.claude"))
+        );
+
+        // A relative effective HOME would resolve differently per process: no export.
+        let mut env = vec![pair("HOME", "account")];
+        let relative_home = cfg(&[("claude", "~/.claude-work")]);
+        assert_eq!(
+            apply_declared_config_dir(&mut env, &relative_home, "claude", "claude", "claude"),
+            None
+        );
+        assert_eq!(env, vec![pair("HOME", "account")]);
+
+        // `~` expands against the worker's effective HOME, not the configured one.
+        let mut cfg = cfg(&[("claude", "~/.claude-work")]);
+        cfg.environment = vec!["HOME=/home/operator".into()];
+        let mut env = vec![pair("HOME", "/srv/account")];
+        let claude_dir = apply_declared_config_dir(&mut env, &cfg, "claude", "claude", "claude");
+        assert_eq!(claude_dir, Some(PathBuf::from("/srv/account/.claude-work")));
+        assert_eq!(
+            env,
+            vec![
+                pair("HOME", "/srv/account"),
+                pair("CLAUDE_CONFIG_DIR", "/srv/account/.claude-work"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_session_exports_declared_config_dir_and_a_recorded_store_outranks_it() {
+        let (_home, temp) = isolate_home();
+        let declared = temp.path().join("declared");
+        let recorded = temp.path().join("recorded");
+        std::fs::create_dir_all(&declared).unwrap();
+        std::fs::create_dir_all(&recorded).unwrap();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            format!(
+                "[session.agent_config_dir]\nclaude-code = \"{}\"\n",
+                declared.display()
+            ),
+        )
+        .unwrap();
+        let exported = |config: &SpawnConfig| {
+            config
+                .host_environment
+                .iter()
+                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+                .map(|(_, value)| PathBuf::from(value))
+        };
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("fresh-declared");
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(exported(&config), Some(declared));
+
+        request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            store: recorded.clone(),
+            exported_default_store: Some(false),
+        });
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(exported(&config), Some(recorded));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn first_launch_forwards_a_workspace_launch_repo_project_mcp_servers() {
+        let (_home, temp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let repo = temp.path().join("repo");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            r#"{ "mcpServers": { "project-only": { "command": "pl" } } }"#,
+        )
+        .unwrap();
+        let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
+        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
+        crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("workspace-mcp");
+        request.cwd = workspace;
+        request.config_path = repo;
+
+        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        assert!(mcp_names(&config.mcp_servers).contains(&"project-only"));
     }
 
     #[tokio::test]
@@ -1066,6 +2117,70 @@ mod tests {
         assert!(config
             .host_environment
             .contains(&("HOOK_VALUE".into(), "kept".into())));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn declared_codex_wrapper_dir_controls_spawn_environment_and_native_mcp() {
+        let (_home, _temp, account) = codex_wrapper_fixture();
+        let supervisor = Supervisor::new(VecSink::new());
+        // A sandbox applies no override, so it must not read the base store or export CODEX_HOME.
+        for (sandboxed, expected, codex_home) in [
+            (
+                false,
+                vec!["account"],
+                account.join(".codex-work").to_str().map(String::from),
+            ),
+            (true, vec![], None),
+        ] {
+            let mut request = spawn_request("codex-wrapper");
+            request.agent = "work-codex".into();
+            request.tool = "work-codex".into();
+            if sandboxed {
+                let mut row = crate::session::Instance::new("codex-wrapper", "/tmp");
+                row.id = "codex-wrapper".into();
+                row.tool = "work-codex".into();
+                row.view = crate::session::View::Structured;
+                row.sandbox_info = Some(sandbox_info());
+                row.sandbox_store_generation =
+                    crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+                let app = crate::session::get_app_dir().unwrap();
+                for root in
+                    crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap()
+                {
+                    std::fs::create_dir_all(&root.path).unwrap();
+                    let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
+                    crate::migrations::v033_isolate_sandbox_content::certify_test_content(
+                        &app, &row.id, &root.path, &roles,
+                    )
+                    .unwrap();
+                }
+                request.sandbox_info = row.sandbox_info.clone();
+                crate::session::Storage::new_unwatched(&row.source_profile)
+                    .unwrap()
+                    .update(|rows, _| {
+                        *rows = vec![row];
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+            assert_eq!(
+                mcp_names(&config.mcp_servers),
+                expected,
+                "sandboxed={sandboxed}"
+            );
+            assert_eq!(
+                config
+                    .host_environment
+                    .iter()
+                    .find(|(key, _)| key == "CODEX_HOME")
+                    .map(|(_, value)| value.clone()),
+                codex_home,
+                "sandboxed={sandboxed}"
+            );
+        }
     }
 
     #[test]
@@ -1290,6 +2405,7 @@ mod tests {
         );
         let mut inst = crate::session::Instance::new("s-archived", "/tmp");
         inst.id = "s-archived".into();
+        inst.view = crate::session::View::Structured;
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
         storage
             .update(|rows, _| {
@@ -1309,7 +2425,21 @@ mod tests {
                 .await
             })
         };
-        gate.entered.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("structured launcher must reach its handshake");
+        let original = sup
+            .capture_retirement("s-archived")
+            .unwrap()
+            .identity
+            .expect("the producer records proof before the handshake gate");
+        assert_eq!(original, attested_test_identity(4545, original.generation));
+        assert!(
+            worker_registry::load_strict("s-archived")
+                .unwrap()
+                .is_none(),
+            "producer proof must not come from a later registry record"
+        );
 
         assert!(
             !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
@@ -1339,6 +2469,79 @@ mod tests {
             control.signals().iter().any(|(pid, _)| *pid == 4545),
             "the runner launched for the archived row must be torn down"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_terminal_handoff_cannot_forget_a_pending_runner() {
+        use crate::acp::runner_lifecycle::ProcessControl;
+        let _home = isolate_home();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(4646);
+        let gate = Gate::default();
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control.clone())
+                .with_launcher(gated_launcher(&gate, 4646)),
+        );
+        let mut row = crate::session::Instance::new("s-terminal-handoff", "/tmp");
+        row.id = "s-terminal-handoff".into();
+        row.view = crate::session::View::Structured;
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })
+            .unwrap();
+        let mut request = spawn_request(&row.id);
+        request.source_profile = Some(row.source_profile.clone());
+        let spawner = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move {
+                sup.spawn(
+                    request,
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+            })
+        };
+        gate.entered.notified().await;
+        let original = sup
+            .capture_retirement(&row.id)
+            .unwrap()
+            .identity
+            .expect("the producer records proof before the handshake gate");
+        assert_eq!(original, attested_test_identity(4646, original.generation));
+        assert!(
+            worker_registry::load_strict(&row.id).unwrap().is_none(),
+            "producer proof must not come from a later registry record"
+        );
+        storage
+            .update(|rows, _| {
+                rows[0].view = crate::session::View::Terminal;
+                rows[0].lifecycle_generation += 1;
+                Ok(())
+            })
+            .unwrap();
+        sup.shutdown(&row.id).await.unwrap();
+        sup.forget_session(&row.id)
+            .expect_err("a pending producer retains its matching teardown authority");
+        gate.open.notify_one();
+        assert!(matches!(
+            spawner.await.unwrap(),
+            Err(SupervisorError::SpawnCancelled(_))
+        ));
+        assert!(
+            control.signals().contains(&(4646, "TERM")),
+            "cancelled handoff must retain the matching teardown lease"
+        );
+        assert!(!control.is_alive(original));
+        assert!(worker_registry::load(&row.id).unwrap().is_none());
+        assert_eq!(sup.worker_state(&row.id).await, AcpWorkerState::Absent);
+        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
+        sup.retry_pending_teardowns().await;
+        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
     }
 
     #[tokio::test]
@@ -1493,9 +2696,19 @@ mod tests {
             r#""project-only": { "command": "pl" }, "shared": { "command": "from-project" }"#,
         );
 
-        let resolve = |profile: Option<&'static str>, cwd: std::path::PathBuf| async move {
+        let resolve = |profile: Option<&'static str>,
+                       cwd: std::path::PathBuf,
+                       config_path: std::path::PathBuf| async move {
             let merged = tokio::task::spawn_blocking(move || {
-                resolve_mcp_layers("claude", "resolve-test", profile, &cwd, &[], None)
+                resolve_mcp_layers(
+                    "claude",
+                    "resolve-test",
+                    profile,
+                    &cwd,
+                    &config_path,
+                    &[],
+                    None,
+                )
             })
             .await
             .unwrap();
@@ -1516,7 +2729,12 @@ mod tests {
             (names, shared)
         };
 
-        let (names, shared) = resolve(Some("work"), tmp.path().to_path_buf()).await;
+        let (names, shared) = resolve(
+            Some("work"),
+            tmp.path().to_path_buf(),
+            tmp.path().to_path_buf(),
+        )
+        .await;
         assert_eq!(
             names,
             ["global-only", "native-only", "profile-only", "shared"],
@@ -1528,7 +2746,7 @@ mod tests {
         // against the global layer: with no profile argument at all,
         // `resolve_default_profile` would pick "work" (the only profile on
         // disk) and its `shared` would win.
-        let (names, shared) = resolve(Some("empty"), repo.clone()).await;
+        let (names, shared) = resolve(Some("empty"), repo.clone(), repo.clone()).await;
         assert!(
             !names.contains(&"project-only".to_string()),
             "untrusted project is skipped"
@@ -1538,7 +2756,7 @@ mod tests {
         let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
         let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
         crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
-        let (names, shared) = resolve(Some("empty"), repo).await;
+        let (names, shared) = resolve(Some("empty"), repo.clone(), repo.clone()).await;
         assert!(
             names.contains(&"project-only".to_string()),
             "trusted project is forwarded"
@@ -1547,6 +2765,19 @@ mod tests {
             shared.as_deref(),
             Some("from-project"),
             "trusted project wins"
+        );
+
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (names, _) = resolve(Some("empty"), workspace.clone(), repo.clone()).await;
+        assert!(
+            names.contains(&"project-only".to_string()),
+            "a workspace forwards its launch repo's servers"
+        );
+        let (names, _) = resolve(Some("empty"), repo, workspace).await;
+        assert!(
+            !names.contains(&"project-only".to_string()),
+            "project servers come from config_path, not cwd"
         );
     }
 
@@ -1561,6 +2792,7 @@ mod tests {
         let approval = |nonce: &str| Approval {
             nonce: Nonce(nonce.into()),
             tool_call: ToolCall {
+                prompt: None,
                 id: nonce.into(),
                 name: "Bash".into(),
                 kind: "execute".into(),
@@ -1573,6 +2805,7 @@ mod tests {
             destructive: false,
             options: Vec::new(),
             choice: false,
+            plan: None,
             requested_at: chrono::Utc::now(),
             resolved: None,
         };
@@ -1664,6 +2897,7 @@ mod tests {
                 model: "claude".into(),
                 output_file: "/tmp/nonexistent.jsonl".into(),
                 started_at: chrono::Utc::now(),
+                workflow: None,
             },
         );
         sink.publish(
@@ -1727,15 +2961,11 @@ mod tests {
         sup.shutdown("s-startup").await.unwrap();
     }
 
-    /// Everything [`attach_with_orphaned_background_agent`] sets up. The
-    /// stand-in runner and its handshake task are reaped by `Drop`, so a
-    /// panicking assertion still cleans them up instead of leaking the child
-    /// process. The rest exists only to keep the connection alive until the
-    /// fixture drops.
+    /// Reaps the runner and aborts its handshake, including when attach fails.
     struct AttachBackgroundAgentFixture {
         store: Arc<crate::acp::event_store::EventStore>,
         rx: tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
-        _sup: Supervisor<super::super::ChannelSink>,
+        supervisor: Supervisor<super::super::ChannelSink>,
         runner_handshake: tokio::task::JoinHandle<()>,
         fake_runner: std::process::Child,
         _tmp: tempfile::TempDir,
@@ -1751,14 +2981,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_attach_retires_only_its_recorded_scope() {
+        use crate::acp::control_protocol::{self, ControlBody};
+        let (_home, tmp) = isolate_home();
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let id = "cancelled-scope-attach";
+        let socket = tmp.path().join("attach.sock");
+        let listener =
+            tokio::net::UnixListener::bind(crate::process::worker::control_socket_sibling(&socket))
+                .unwrap();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            control_protocol::write_frame(
+                &mut stream,
+                &ControlBody::Hello {
+                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                    session_id: id.into(),
+                },
+            )
+            .await
+            .unwrap();
+            loop {
+                if matches!(
+                    control_protocol::read_frame(&mut stream).await.unwrap(),
+                    Some(ControlBody::Initialize { .. })
+                ) {
+                    entered.send(()).unwrap();
+                    break;
+                }
+            }
+            let _ = control_protocol::read_frame(&mut stream).await;
+        });
+        let mut record = worker_registry::WorkerRecord::new(
+            id.into(),
+            pid,
+            socket,
+            "test-agent-acp".into(),
+            "test-agent".into(),
+            tmp.path().to_path_buf(),
+            None,
+            vec![],
+            vec![],
+            Some("original-native-id".into()),
+            None,
+        );
+        record.runner_identity = crate::process::process_birth_identity(pid).unwrap();
+        let unit = "aoe-original-attach.scope";
+        record.scope = crate::process::worker_registry::ScopeOwnership::Owned { unit: unit.into() };
+        worker_registry::save(&record).unwrap();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(pid);
+        control.fail_scope(unit);
+        let sup = Arc::new(Supervisor::new(VecSink::new()).with_process_control(control.clone()));
+        let attaching = tokio::spawn({
+            let sup = sup.clone();
+            let cwd = tmp.path().to_path_buf();
+            async move { sup.attach(id.into(), cwd, vec![], false, None).await }
+        });
+        observed.await.unwrap();
+        sup.shutdown(id).await.unwrap();
+        assert!(attaching.await.unwrap().is_err());
+        assert!(control.scope_units().iter().any(|scope| scope == unit));
+        assert!(
+            sup.is_owned(id).await,
+            "failed original scope release retains its lease"
+        );
+        control.exit_scope(unit);
+        sup.retry_pending_teardowns().await;
+        assert!(!sup.is_owned(id).await);
+        peer.abort();
+        drop(child);
+    }
+
     /// One `attach` fixture for the survivor and untrackable cases below: a
     /// fake runner behind a control socket, an unresolved
     /// `BackgroundAgentLaunched` (+`Progress`) already on disk, and the
     /// connection left by a successful `attach`. `output_file` is the launch
-    /// payload's transcript path, empty for the untrackable case.
+    /// payload's transcript path, empty for the untrackable case. `open_task`
+    /// also leaves a `BackgroundTaskStarted` of that id on disk.
     async fn attach_with_orphaned_background_agent(
         session_id: &str,
         output_file: &str,
+        open_task: Option<&str>,
     ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;
@@ -1777,6 +3090,7 @@ mod tests {
                 model: "claude".into(),
                 output_file: output_file.into(),
                 started_at: chrono::Utc::now(),
+                workflow: None,
             },
         );
         sink.publish(
@@ -1792,6 +3106,55 @@ mod tests {
                 at: chrono::Utc::now(),
             },
         );
+        if let Some(task_id) = open_task {
+            let store = tmp.path().join("captured-claude");
+            let project = store.join("projects/-enc");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("acp-sid.jsonl"), "").unwrap();
+            let mut row =
+                crate::session::Instance::new("resumed task", tmp.path().to_str().unwrap());
+            row.id = session_id.into();
+            row.source_profile = "default".into();
+            row.tool = "claude".into();
+            row.view = crate::session::View::Structured;
+            row.agent_session_id = Some("acp-sid".into());
+            row.acp_session_id = Some("acp-sid".into());
+            let binding = crate::session::ConversationBinding {
+                session_id: "acp-sid".into(),
+                execution: Some(crate::session::ExecutionBinding {
+                    agent: "claude".into(),
+                    stores: vec![store],
+                    configuration: Vec::new(),
+                    cwd: tmp.path().to_path_buf(),
+                    cwd_filesystem: "host".into(),
+                    filesystem: "host".into(),
+                    exported_default_store: Some(false),
+                }),
+                provenance: crate::session::ConversationProvenance::Observed,
+                transcript_path: None,
+            };
+            row.agent_session_binding = Some(binding.clone());
+            row.resume_intent = crate::session::ResumeIntent::Use("acp-sid".into());
+            row.resume_binding = Some(binding);
+            crate::session::Storage::new_unwatched("default")
+                .unwrap()
+                .update(|rows, _| {
+                    rows.push(row);
+                    Ok(())
+                })
+                .unwrap();
+            sink.publish(
+                session_id,
+                3,
+                &Event::BackgroundTaskStarted {
+                    task_id: task_id.into(),
+                    tool_call_id: Some("toolu_task".into()),
+                    description: "sleep".into(),
+                    workflow: None,
+                    started_at: None,
+                },
+            );
+        }
 
         // `is_record_live` requires a live pid; `sleep 60` as its own process
         // group leader keeps the cleanup kill off the test process.
@@ -1839,7 +3202,7 @@ mod tests {
         // An agent key absent from the registry resolves to
         // `ExpectedAgent::Other`, skipping the per-adapter compat gate: this
         // fixture tests attach wiring, not agent compatibility.
-        let record = worker_registry::WorkerRecord::new(
+        let mut record = worker_registry::WorkerRecord::new(
             session_id.to_string(),
             fake_runner.id(),
             socket,
@@ -1852,15 +3215,28 @@ mod tests {
             Some("acp-sid".into()),
             None,
         );
+        if open_task.is_some() {
+            record.source_profile = Some("default".into());
+        }
         worker_registry::save(&record).unwrap();
 
         let sup = Supervisor::new(sink);
         sup.hydrate_seqs(store.all_session_seqs());
+        let fixture = AttachBackgroundAgentFixture {
+            store,
+            rx,
+            supervisor: sup,
+            runner_handshake,
+            fake_runner,
+            _tmp: tmp,
+            _store_tmp,
+            _home,
+        };
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            sup.attach(
+            fixture.supervisor.attach(
                 session_id.to_string(),
-                tmp.path().to_path_buf(),
+                fixture._tmp.path().to_path_buf(),
                 vec![],
                 false,
                 None,
@@ -1869,17 +3245,7 @@ mod tests {
         .await
         .expect("attach must not hang")
         .expect("attach must succeed against the fake runner");
-
-        AttachBackgroundAgentFixture {
-            store,
-            rx,
-            _sup: sup,
-            runner_handshake,
-            fake_runner,
-            _tmp: tmp,
-            _store_tmp,
-            _home,
-        }
+        fixture
     }
 
     async fn await_background_agent_resolved(
@@ -1911,8 +3277,8 @@ mod tests {
             AgentName("claude".into()),
             None,
         );
-        for (_, event) in fixture.store.replay_from(session_id, 0) {
-            state.apply_event(event).unwrap();
+        for (seq, event) in fixture.store.replay_from(session_id, 0) {
+            state.apply_event(seq, event).unwrap();
         }
         state
     }
@@ -1939,6 +3305,7 @@ mod tests {
         let mut fixture = attach_with_orphaned_background_agent(
             "s-attach-survivor",
             &transcript.path().to_string_lossy(),
+            None,
         )
         .await;
         let state = await_background_agent_resolved(
@@ -1968,7 +3335,8 @@ mod tests {
     async fn attach_still_detaches_a_background_agent_with_no_transcript_path() {
         use crate::acp::state::BackgroundAgentStatus;
 
-        let mut fixture = attach_with_orphaned_background_agent("s-attach-untrackable", "").await;
+        let mut fixture =
+            attach_with_orphaned_background_agent("s-attach-untrackable", "", None).await;
         let state = await_background_agent_resolved(
             &mut fixture,
             "s-attach-untrackable",
@@ -1981,6 +3349,50 @@ mod tests {
             state.background_agents[0].status,
             BackgroundAgentStatus::Detached
         );
+    }
+
+    /// A task left open when the daemon restarted may have ended meanwhile:
+    /// `attach` resumes its transcript tailer, which reads the end already on
+    /// disk instead of leaving the session busy for good.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attach_resumes_tailing_a_background_task_that_ended_during_the_restart() {
+        let session_id = "s-attach-task";
+        let mut fixture =
+            attach_with_orphaned_background_agent(session_id, "", Some("task-1")).await;
+        assert_eq!(
+            fixture.store.unresolved_background_task_ids(session_id),
+            ["task-1".to_string()],
+            "precondition: the task is open before the tailer runs"
+        );
+        // The fake runner's native session is `acp-sid`; its transcript holds
+        // the end of the task.
+        let home = fixture._tmp.path().join("captured-claude");
+        let dir = home.join("projects/-enc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("acp-sid.jsonl"),
+            r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>task-1</task-id>\n<tool-use-id>toolu_task</tool-use-id>\n<status>completed</status>\n</task-notification>"}"#
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !fixture
+                .store
+                .unresolved_background_task_ids(session_id)
+                .is_empty()
+            {
+                match fixture.rx.recv().await {
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("broadcast channel closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the resumed tailer must finish the task");
     }
 
     #[tokio::test]
@@ -2062,5 +3474,184 @@ mod tests {
             exit.code().is_none(),
             "the runner must exit from a signal: {exit:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn borrowed_attach_timeout_and_drop_preserve_the_original_turn_for_retry() {
+        for drop_waiter in [false, true] {
+            let (_home, tmp) = isolate_home();
+            let id = "borrowed-attach-retry";
+            let mut runner = HeldAttachRunner::new(id, tmp.path(), 17, None);
+            let bytes = std::fs::read(worker_registry::record_path(id).unwrap()).unwrap();
+            let (sink, store, mut rx, _store_tmp) = channel_sink();
+            sink.publish(
+                id,
+                1,
+                &Event::UserPromptSent {
+                    merged_prompt_ids: Vec::new(),
+                    text: "continue the original turn".into(),
+                    attachments: vec![],
+                    prompt_id: None,
+                    synthesized: false,
+                    origin_plugin: None,
+                },
+            );
+            let control = Arc::new(ObservedProcessControl::default());
+            let sup = Arc::new(Supervisor::new(sink).with_process_control(control.clone()));
+            sup.hydrate_seqs(store.all_session_seqs());
+            let attaching = tokio::spawn({
+                let sup = sup.clone();
+                let cwd = tmp.path().to_path_buf();
+                async move { sup.attach(id.into(), cwd, vec![], true, None).await }
+            });
+            runner.entered().await;
+            if drop_waiter {
+                attaching.abort();
+                assert!(attaching.await.unwrap_err().is_cancelled());
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(3)).await;
+                tokio::time::resume();
+                assert!(matches!(
+                    attaching.await.unwrap(),
+                    Err(SupervisorError::Acp(AcpError::AttachTimedOut))
+                ));
+            }
+            runner.disconnected().await;
+            assert!(control.signals().is_empty(), "drop_waiter={drop_waiter}");
+            assert!(control.scopes().is_empty(), "drop_waiter={drop_waiter}");
+            assert_eq!(
+                std::fs::read(worker_registry::record_path(id).unwrap()).unwrap(),
+                bytes,
+                "the original registry record must survive unchanged"
+            );
+            assert!(worker_registry::is_record_live(&runner.record));
+            assert!(store.has_in_flight_turn(id));
+            assert!(
+                !sup.is_owned(id).await,
+                "observation releases its reservation"
+            );
+            assert!(!store.replay_from(id, 0).iter().any(|(_, event)| matches!(
+                event,
+                Event::Stopped { .. } | Event::SessionContextReset { .. }
+            )));
+
+            sup.attach(id.into(), tmp.path().into(), vec![], true, None)
+                .await
+                .unwrap();
+            assert_eq!(sup.running_identity(id), Some(runner.identity));
+            assert!(control.signals().is_empty());
+            runner.complete_turn();
+            // The turn's Stopped is stored before the reattached runner's
+            // last chunk, so wait for that chunk as well.
+            let completed = || {
+                store.replay_from(id, 0).iter().any(|(_, event)| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "original producer completed")
+                })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while store.has_in_flight_turn(id) || !completed() {
+                    rx.recv().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            let events = store.replay_from(id, 0);
+            assert!(events.iter().any(|(_, event)| matches!(
+                event,
+                Event::AcpSessionAssigned { acp_session_id }
+                    if Some(acp_session_id) == runner.record.stored_acp_session_id.as_ref()
+            )));
+            assert!(events.iter().any(|(_, event)| matches!(
+                event,
+                Event::AgentMessageChunk { text, .. } if text == "original producer completed"
+            )));
+            let stops: Vec<_> = events
+                .iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason } => Some(reason.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops, ["prompt_complete"]);
+            assert_eq!(
+                crate::process::process_birth_identity(runner.identity.pid)
+                    .unwrap()
+                    .unwrap()
+                    .fingerprint(),
+                runner.identity.birth_fingerprint.unwrap()
+            );
+            sup.detach_all().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn captured_stop_retires_original_across_attach_deadline_and_drop_not_replacement() {
+        use crate::acp::runner_lifecycle::ProcessControl as _;
+
+        for stop_before_deadline in [true, false] {
+            let (_home, tmp) = isolate_home();
+            let id = "borrowed-attach-stop-race";
+            let mut original = HeldAttachRunner::new(id, tmp.path(), 17, None);
+            let control = Arc::new(ObservedProcessControl::default());
+            let sup =
+                Arc::new(Supervisor::new(VecSink::new()).with_process_control(control.clone()));
+            let attaching = tokio::spawn({
+                let sup = sup.clone();
+                let cwd = tmp.path().to_path_buf();
+                async move { sup.attach(id.into(), cwd, vec![], true, None).await }
+            });
+            original.entered().await;
+            let target = sup.capture_retirement(id).unwrap();
+            let replacement = HeldAttachRunner::new(id, tmp.path(), 18, None);
+            let replacement_bytes =
+                std::fs::read(worker_registry::record_path(id).unwrap()).unwrap();
+            let mut replacement_observer = None;
+            if stop_before_deadline {
+                // This claims the frozen original before waking the handshake.
+                sup.shutdown(id).await.unwrap();
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(3)).await;
+                tokio::time::resume();
+                assert!(attaching.await.unwrap().is_err());
+            } else {
+                attaching.abort();
+                assert!(attaching.await.unwrap_err().is_cancelled());
+                // A stale automatic tick reserved its own observation after timeout.
+                // Its replacement authority must never become the captured stop target.
+                replacement_observer = Some(reserve(
+                    sup.begin_resume(
+                        id,
+                        ResumeKind::Attach,
+                        worker_registry::ResumeAuthority::Automatic,
+                    )
+                    .await,
+                ));
+            }
+            original.disconnected().await;
+            sup.shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            drop(replacement_observer);
+            assert!(!control.is_alive(original.identity));
+            assert!(control.is_alive(replacement.identity));
+            assert!(control
+                .signals()
+                .iter()
+                .any(|(identity, _)| *identity == original.identity));
+            assert!(control
+                .signals()
+                .iter()
+                .all(|(identity, _)| *identity == original.identity));
+            assert!(control.scopes().contains(&original.record.scope));
+            assert!(!control.scopes().contains(&replacement.record.scope));
+            assert_eq!(
+                std::fs::read(worker_registry::record_path(id).unwrap()).unwrap(),
+                replacement_bytes
+            );
+            assert!(worker_registry::is_record_live(&replacement.record));
+        }
     }
 }

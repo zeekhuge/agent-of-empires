@@ -2,9 +2,9 @@
 
 use super::FieldDescriptor;
 use crate::session::config::{
-    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, SessionConfig, SkillsConfig,
-    SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig, WebConfig,
-    WorktreeConfig,
+    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, ServeConfig, SessionConfig,
+    SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig,
+    WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -34,6 +34,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(StatusHookConfig::settings_descriptors());
     out.extend(WebConfig::settings_descriptors());
     out.extend(AuthConfig::settings_descriptors());
+    out.extend(ServeConfig::settings_descriptors());
     out.extend(AcpConfig::settings_descriptors());
     out.extend(DiffConfig::settings_descriptors());
     out.extend(SkillsConfig::settings_descriptors());
@@ -68,6 +69,36 @@ pub fn section_in_schema(section: &str) -> bool {
 mod tests {
     use super::*;
     use crate::session::config::settings_schema::{ValidationKind, WebWritePolicy, WidgetKind};
+
+    #[test]
+    fn split_terminal_settings_expose_defaults_and_validate_bounds() {
+        let config: SessionConfig = toml::from_str("").unwrap();
+        let defaults = serde_json::to_value(config).unwrap();
+        for (field, default, min, max) in [
+            ("split_terminal_height_percent", 50, 1, 99),
+            ("split_terminal_min_width", 100, 0, 1000),
+            ("split_terminal_min_height", 30, 0, 1000),
+        ] {
+            assert_eq!(defaults[field], default, "{field}");
+            let d = descriptor("session", field).unwrap();
+            assert!(!d.profile_overridable, "{field}");
+            assert_eq!(
+                d.widget,
+                WidgetKind::Number {
+                    min: Some(min),
+                    max: Some(max),
+                },
+                "{field}"
+            );
+            for (value, valid) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+                assert_eq!(
+                    super::super::validate_value(&d.validation, &serde_json::json!(value)).is_ok(),
+                    valid,
+                    "{field}: {value}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn notice_timeout_is_capped_below_the_browser_timer_limit() {
@@ -216,6 +247,42 @@ mod tests {
             assert!(d["web_write"].get("policy").is_some());
             assert!(d["validation"].get("rule").is_some());
         }
+    }
+
+    /// The schema row for `section.field`, as `GET /api/settings/schema` serves it.
+    fn served_row(path: &str) -> serde_json::Value {
+        let json = serde_json::to_value(schema()).expect("schema serializes");
+        json.as_array()
+            .expect("schema is a JSON array")
+            .iter()
+            .find(|d| {
+                format!(
+                    "{}.{}",
+                    d["section"].as_str().unwrap(),
+                    d["field"].as_str().unwrap()
+                ) == path
+            })
+            .unwrap_or_else(|| panic!("no schema row for {path}"))
+            .clone()
+    }
+
+    #[test]
+    fn a_declared_summary_is_served_beside_the_description() {
+        let row = served_row("session.delete_to_trash");
+        assert_eq!(
+            row["summary"],
+            "Trashed Sessions can be restored until they're purged. Turn off to erase them immediately."
+        );
+        assert_eq!(row["label"], "Use Trash");
+        // The doc comment stays the description, for developers and the docs site.
+        assert_ne!(row["description"], row["summary"]);
+    }
+
+    #[test]
+    fn a_field_without_a_summary_serializes_without_the_key() {
+        let row = served_row("session.sidebar_position");
+        assert!(row.as_object().unwrap().get("summary").is_none(), "{row}");
+        assert_eq!(row["label"], "Sidebar position");
     }
 
     #[test]

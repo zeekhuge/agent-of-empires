@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -53,6 +53,10 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
             (
                 "src/toolKind.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/toolKind.ts"),
+            ),
+            (
+                "src/transport.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/transport.ts"),
             ),
             (
                 "src/transcript.ts",
@@ -347,7 +351,9 @@ fn publish(tmp: &Path, final_dir: &Path) -> std::io::Result<()> {
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::rename(&backup, final_dir);
+            if let Err(error) = std::fs::rename(&backup, final_dir) {
+                error!(target: "acp.adapters", %error, backup = %backup.display(), "failed to restore adapter backup");
+            }
             let _ = std::fs::remove_dir_all(tmp);
             Err(e)
         }
@@ -393,11 +399,12 @@ fn prepend_dir_to_path(cmd: &mut std::process::Command, dir: Option<&Path>) {
     }
 }
 
+/// Fixtures for an install under a test app dir.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_fixtures {
     use super::*;
 
-    fn touch_bin(app_dir: &Path, binary: &str) {
+    pub(crate) fn touch_bin(app_dir: &Path, binary: &str) {
         let bin = bin_dir(app_dir, binary);
         std::fs::create_dir_all(&bin).unwrap();
         let name = if cfg!(windows) {
@@ -408,7 +415,8 @@ mod tests {
         std::fs::write(bin.join(name), b"#!/usr/bin/env node\n").unwrap();
     }
 
-    fn write_digest(app_dir: &Path, binary: &str) {
+    /// Marks the install current, as a finished `install` does.
+    pub(crate) fn write_digest(app_dir: &Path, binary: &str) {
         let adapter = lookup(binary).unwrap();
         std::fs::write(
             adapter_dir(app_dir, binary).join(DIGEST_FILE),
@@ -416,6 +424,12 @@ mod tests {
         )
         .unwrap();
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::{touch_bin, write_digest};
+    use super::*;
 
     #[test]
     fn installation_is_current_requires_matching_digest_and_binary() {

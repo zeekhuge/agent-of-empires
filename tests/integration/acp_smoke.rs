@@ -30,6 +30,7 @@ async fn shim_agent_round_trips_approval_allow() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -43,18 +44,21 @@ async fn shim_agent_round_trips_approval_allow() {
             description: "test shim".into(),
             env_allowlist: None,
         },
+        config_path: cwd.clone(),
         cwd,
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -113,7 +117,7 @@ async fn shim_agent_round_trips_approval_allow() {
         )
     });
     let saw_yes_outcome = events.iter().any(|e| match e {
-        Event::AgentMessageChunk { text } => text.contains("permission_outcome=yes"),
+        Event::AgentMessageChunk { text, .. } => text.contains("permission_outcome=yes"),
         _ => false,
     });
 
@@ -145,6 +149,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
     let shim = shim_path();
 
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         generation: 0,
         wrapper_substitution: None,
@@ -160,17 +165,20 @@ async fn shim_agent_round_trips_a_question_option_list() {
             env_allowlist: None,
         },
         cwd: std::env::temp_dir(),
+        config_path: std::env::temp_dir(),
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         artifact_dir: None,
         sandbox_info: None,
         source_profile: None,
@@ -235,7 +243,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
     );
     assert!(
         events.iter().any(|e| match e {
-            Event::AgentMessageChunk { text } => text.contains("choice_outcome=choice-2"),
+            Event::AgentMessageChunk { text, .. } => text.contains("choice_outcome=choice-2"),
             _ => false,
         }),
         "agent should have received the picked option, not the first; got {events:?}"
@@ -256,6 +264,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
     let shim = shim_path();
 
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         generation: 0,
         wrapper_substitution: None,
@@ -271,17 +280,20 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
             env_allowlist: None,
         },
         cwd: std::env::temp_dir(),
+        config_path: std::env::temp_dir(),
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         artifact_dir: None,
         sandbox_info: None,
         source_profile: None,
@@ -324,7 +336,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
 
     assert!(
         events.iter().any(|e| match e {
-            Event::AgentMessageChunk { text } => text.contains("choice_outcome=cancelled"),
+            Event::AgentMessageChunk { text, .. } => text.contains("choice_outcome=cancelled"),
             _ => false,
         }),
         "a dismissal must not answer with an option; got {events:?}"
@@ -345,6 +357,7 @@ async fn shim_agent_round_trips_fs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let cwd = temp.path().to_path_buf();
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -359,17 +372,20 @@ async fn shim_agent_round_trips_fs() {
             env_allowlist: None,
         },
         cwd: cwd.clone(),
+        config_path: cwd.clone(),
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -406,7 +422,7 @@ async fn shim_agent_round_trips_fs() {
     let _ = client.shutdown().await;
 
     let saw_read = events.iter().any(|e| match e {
-        Event::AgentMessageChunk { text } => text.starts_with("fs_read=hello from shim"),
+        Event::AgentMessageChunk { text, .. } => text.starts_with("fs_read=hello from shim"),
         _ => false,
     });
     assert!(
@@ -434,6 +450,7 @@ async fn shim_agent_round_trips_terminal() {
     let temp = tempfile::tempdir().expect("tempdir");
     let cwd = temp.path().to_path_buf();
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -448,17 +465,20 @@ async fn shim_agent_round_trips_terminal() {
             env_allowlist: None,
         },
         cwd: cwd.clone(),
+        config_path: cwd.clone(),
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -495,7 +515,7 @@ async fn shim_agent_round_trips_terminal() {
     let _ = client.shutdown().await;
 
     let saw_terminal = events.iter().any(|e| match e {
-        Event::AgentMessageChunk { text } => {
+        Event::AgentMessageChunk { text, .. } => {
             text.contains("terminal_output=terminal-roundtrip-ok") && text.contains("exit=0")
         }
         _ => false,
@@ -535,6 +555,7 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -548,18 +569,21 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
             description: "test shim".into(),
             env_allowlist: None,
         },
+        config_path: cwd.clone(),
         cwd,
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,
@@ -620,6 +644,7 @@ async fn shim_agent_emits_rate_limit_event() {
 
     let cwd = std::env::temp_dir();
     let config = SpawnConfig {
+        launch_lease: None,
         provider_routing: Vec::new(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -633,18 +658,21 @@ async fn shim_agent_emits_rate_limit_event() {
             description: "test shim".into(),
             env_allowlist: None,
         },
+        config_path: cwd.clone(),
         cwd,
         additional_dirs: vec![],
         provider_env: vec![],
         host_environment: vec![],
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         socket_path: None,
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        prior_conversation: false,
         generation: 0,
         artifact_dir: None,
         sandbox_info: None,

@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
+import type { CreateStage } from "../../lib/types";
+import { agentsView, initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
 
 function makeState(data: Partial<WizardData> = {}): WizardState {
   return {
     data: { ...initialData, ...data },
     isSubmitting: false,
     error: null,
+    failure: null,
     agents: [],
+    agentsStatus: "ready",
+    agentsFor: null,
+    agentsProject: null,
     groups: [],
+    groupsFor: null,
     profiles: [],
     dockerAvailable: false,
+    dockerRuntimeName: null,
     dockerChecked: false,
   };
 }
@@ -21,6 +28,7 @@ const defaults = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS"
   yoloMode: false,
   sandboxEnabled: false,
   worktreeEnabled: false,
+  workspaceByDefault: false,
   tool: "claude",
   extraEnv: [],
   skipIfDirty: true,
@@ -29,6 +37,17 @@ const defaults = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS"
 const run = (state: WizardState, ...actions: Action[]) => actions.reduce(reducer, state);
 
 describe("APPLY_PROFILE_DEFAULTS", () => {
+  it("seeds the workspace toggle until it is edited, and a profile pick resets the edit", () => {
+    const seed = defaults({ workspaceByDefault: true });
+    expect(reducer(makeState(), seed).data.useWorkspace).toBe(true);
+    const edited = reducer(reducer(makeState(), seed), { type: "SET_FIELD", field: "useWorkspace", value: false });
+    expect(reducer(edited, seed).data.useWorkspace).toBe(false);
+    expect(reducer(edited, { ...seed, skipIfDirty: false }).data).toMatchObject({
+      useWorkspace: true,
+      workspaceDirty: false,
+    });
+  });
+
   it("seeds profile defaults and clears profileDirty", () => {
     const next = reducer(
       makeState(),
@@ -106,13 +125,68 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
       defaults({ useStructuredView: false, skipIfDirty: undefined }),
       false,
     ],
+    [
+      "view edited after confirmed profile selection",
+      {},
+      [set("useStructuredView", false), { type: "RESET_STRUCTURED_VIEW_DIRTY" }, set("useStructuredView", true)],
+      defaults({ useStructuredView: false, skipIfDirty: undefined }),
+      true,
+    ],
     ["import", { importAcpSessionId: "abc" }, [], defaults({ useStructuredView: false }), true],
+    [
+      "off outranks a hand-set view",
+      {},
+      [set("useStructuredView", true)],
+      defaults({ useStructuredView: false, structuredViewOffered: false }),
+      false,
+    ],
   ] as const)("seeds the configured view: %s", (_, data, edits, seed, view) => {
     expect(run(makeState(data), ...edits, seed).data.useStructuredView).toBe(view);
   });
 });
 
+describe("structuredViewOffered", () => {
+  it("follows the latest profile defaults, and an omitted flag keeps the last one", () => {
+    const off = reducer(makeState(), defaults({ structuredViewOffered: false }));
+    expect(off.data.structuredViewOffered).toBe(false);
+    expect(reducer(off, defaults()).data.structuredViewOffered).toBe(false);
+    expect(reducer(off, defaults({ structuredViewOffered: true })).data.structuredViewOffered).toBe(true);
+  });
+});
+
+describe("leaving an import under structured_view off", () => {
+  // An import deliberately holds structured while the toggle is hidden; ending it must not leak that.
+  it.each([
+    ["another project", set("path", "/other")],
+    ["Scratch", set("scratch", true)],
+  ])("clears the structured choice when moving to %s", (_, edit) => {
+    const importing = makeState({
+      importAcpSessionId: "abc",
+      useStructuredView: true,
+      structuredViewOffered: false,
+    });
+    const next = reducer(importing, edit);
+    expect(next.data.importAcpSessionId).toBe("");
+    expect(next.data.useStructuredView).toBe(false);
+  });
+
+  it("keeps the choice when structured is offered", () => {
+    const importing = makeState({ importAcpSessionId: "abc", useStructuredView: true });
+    expect(reducer(importing, set("path", "/other")).data.useStructuredView).toBe(true);
+  });
+});
+
 describe("SET_FIELD mutual exclusion", () => {
+  it("switching agent drops the previous agent's seeded model and effort", () => {
+    const seeded = makeState({ tool: "pi", agentModel: "p/m", agentEffort: "high" });
+    expect(reducer(seeded, set("tool", "claude")).data).toMatchObject({
+      tool: "claude",
+      agentModel: "",
+      agentEffort: "",
+    });
+    expect(reducer(seeded, set("tool", "pi")).data).toMatchObject({ agentModel: "p/m", agentEffort: "high" });
+  });
+
   it("enabling scratch clears path sources, worktree, import id and a stale non-repo probe", () => {
     const seeded = makeState({
       path: "/old",
@@ -129,6 +203,18 @@ describe("SET_FIELD mutual exclusion", () => {
       importAcpSessionId: "",
       pathIsGitRepo: true,
     });
+  });
+
+  it("adding extra repos turns attach-existing off, removing them leaves it alone", () => {
+    const attached = makeState({ attachExisting: true, worktreeBranch: "feat/x", worktreeBranchDirty: true });
+    expect(reducer(attached, set("extraRepoPaths", ["/lib"])).data).toMatchObject({
+      attachExisting: false,
+      worktreeBranch: "",
+      worktreeBranchDirty: false,
+    });
+    expect(reducer(attached, set("extraRepoPaths", [])).data.attachExisting).toBe(true);
+    const creating = makeState({ worktreeBranch: "mine", worktreeBranchDirty: true });
+    expect(reducer(creating, set("extraRepoPaths", ["/lib"])).data.worktreeBranch).toBe("mine");
   });
 
   it.each([
@@ -220,6 +306,50 @@ describe("SEED_PROJECT_OVERRIDES", () => {
   });
 });
 
+describe("native import defaults", () => {
+  it.each([true, false])("clears host-incompatible state and ignores late defaults (skipIfDirty %s)", (skipIfDirty) => {
+    const imported = run(
+      makeState({
+        path: "/repo",
+        scratch: true,
+        useWorktree: true,
+        sandboxEnabled: true,
+        attachExisting: true,
+        extraRepoPaths: ["/other"],
+        repoBases: { "/other": "main" },
+        worktreeBranch: "feature",
+        baseBranch: "main",
+        projectWorktreeOverride: true,
+        projectSandboxOverride: true,
+      }),
+      set("importAcpSessionId", "native"),
+    );
+    const late = run(
+      imported,
+      {
+        type: "SEED_PROJECT_OVERRIDES",
+        path: "/repo",
+        overrides: { worktree_enabled: true, sandbox_enabled: true },
+      },
+      defaults({ sandboxEnabled: true, worktreeEnabled: true, skipIfDirty }),
+      set("title", "Imported title"),
+    );
+    expect(late.data).toMatchObject({
+      importAcpSessionId: "native",
+      scratch: false,
+      useWorktree: false,
+      sandboxEnabled: false,
+      attachExisting: false,
+      extraRepoPaths: [],
+      repoBases: {},
+      worktreeBranch: "",
+      baseBranch: "",
+      projectWorktreeOverride: undefined,
+      projectSandboxOverride: undefined,
+    });
+  });
+});
+
 describe("SEED_PROJECT_OVERRIDES sandbox", () => {
   const seed = (sandbox: boolean | undefined): Action => ({
     type: "SEED_PROJECT_OVERRIDES",
@@ -279,5 +409,97 @@ describe("SEED_PROJECT_OVERRIDES sandbox", () => {
     expect(withB.data).toMatchObject({ sandboxEnabled: false, projectSandboxOverride: false });
     const switched = reducer(withB, defaults({ sandboxEnabled: true, skipIfDirty: false }));
     expect(switched.data).toMatchObject({ sandboxEnabled: false, sandboxDirty: false });
+  });
+});
+
+describe("agent list per profile and project", () => {
+  const claude = { name: "claude", acp_create_ready: false } as WizardState["agents"][number];
+  const failed = (agentsFor: string, missing = false): Action => ({ type: "AGENTS_FAILED", agentsFor, missing });
+  // Each row starts from a list loaded for alpha in /p. `ready` is the agent's acp_create_ready.
+  it.each([
+    ["alpha's list reads as itself for alpha", [], "alpha", "/p", "ready", 1, false],
+    ["alpha's list is still loading for beta", [], "beta", "/p", "loading", 0, undefined],
+    ["a failed load for beta drops alpha's list", [failed("beta")], "beta", "/p", "failed", 0, undefined],
+    ["a missing beta drops alpha's list", [failed("beta", true)], "beta", "/p", "missing", 0, undefined],
+    ["a failed refetch for alpha keeps alpha's list", [failed("alpha")], "alpha", "/q", "ready", 1, undefined],
+    ["a missing alpha keeps alpha's list", [failed("alpha", true)], "alpha", "/p", "missing", 1, false],
+    ["another project keeps the agents but not their readiness", [], "alpha", "/q", "ready", 1, undefined],
+  ] as const)("%s", (_label, actions, profile, project, status, count, ready) => {
+    const loaded = reducer(
+      { ...makeState(), agentsStatus: "loading" },
+      { type: "SET_AGENTS", agents: [claude], agentsFor: "alpha", agentsProject: "/p" },
+    );
+    const view = agentsView(actions.reduce<WizardState>(reducer, loaded), profile, project);
+    expect(view.agentsStatus).toBe(status);
+    expect(view.agents).toHaveLength(count);
+    expect(view.agents[0]?.acp_create_ready).toBe(ready);
+  });
+});
+
+describe("submit failures", () => {
+  const failure = { code: "hook_failed", message: "m", stage: "running_hooks" as const, reference: "r" };
+  it.each<[string, Action, Partial<WizardState>]>([
+    ["a refused create is kept for the box", { type: "SUBMIT_FAILED", failure }, { failure, error: null }],
+    ["a new Launch clears it", { type: "SUBMIT_START" }, { failure: null, isSubmitting: true }],
+    ["a plain error replaces it", { type: "SUBMIT_ERROR", error: "e" }, { failure: null, error: "e" }],
+  ])("%s", (_label, action, expected) => {
+    const failed = reducer(makeState(), { type: "SUBMIT_FAILED", failure });
+    expect(reducer(action.type === "SUBMIT_FAILED" ? makeState() : failed, action)).toMatchObject(expected);
+  });
+
+  const field = (name: string, value: unknown): Action => ({ type: "SET_FIELD", field: name, value });
+  it.each<[string, string, CreateStage | null, Action, boolean]>([
+    [
+      "a new Project clears a missing Working directory",
+      "working_dir_missing",
+      null,
+      field("path", "/elsewhere"),
+      true,
+    ],
+    ["a new image clears a failed pull", "sandbox_image_pull_failed", null, field("sandboxImage", "img:2"), true],
+    [
+      "the Sandbox turned off clears an unavailable runtime",
+      "sandbox_unavailable",
+      null,
+      field("sandboxEnabled", false),
+      true,
+    ],
+    [
+      "a Profile that turns the Sandbox off clears an unavailable runtime",
+      "sandbox_unavailable",
+      null,
+      defaults({ sandboxEnabled: false, skipIfDirty: false }),
+      true,
+    ],
+    ["a new image leaves an unavailable runtime", "sandbox_unavailable", null, field("sandboxImage", "img:2"), false],
+    [
+      "the Sandbox leaves a missing Working directory",
+      "working_dir_missing",
+      null,
+      field("sandboxEnabled", false),
+      false,
+    ],
+    ["a new Project clears a failed hook", "hook_failed", null, field("path", "/elsewhere"), true],
+    [
+      "a new image clears a container that failed to start",
+      "create_failed",
+      "starting_container",
+      field("sandboxImage", "img:2"),
+      true,
+    ],
+    [
+      "a new image leaves a create that failed while preparing",
+      "create_failed",
+      "preparing",
+      field("sandboxImage", "img:2"),
+      false,
+    ],
+  ])("%s", (_label, code, stage, action, cleared) => {
+    const failure = { code, message: "m", stage, reference: "r" };
+    const failed = reducer(makeState({ path: "/repo", sandboxEnabled: true, sandboxImage: "img:1" }), {
+      type: "SUBMIT_FAILED",
+      failure,
+    });
+    expect(reducer(failed, action).failure).toBe(cleared ? null : failure);
   });
 });

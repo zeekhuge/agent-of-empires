@@ -1,14 +1,106 @@
 //! macOS-specific process utilities.
 
-pub(crate) const HAS_CODEX_MANAGED_PREFERENCES: bool = true;
 use anyhow::Context as _;
 use std::collections::HashMap;
 use std::process::Command;
 
 pub(super) use super::unix::{
     close_frozen_payload, configure_process_group, exec_command, kill_process_group,
-    restore_environment_value, terminate_process_group,
+    restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
+
+pub(crate) const HAS_CODEX_MANAGED_PREFERENCES: bool = true;
+
+const CODEX_PREFERENCES_DOMAIN: &str = "com.openai.codex";
+
+/// Whether CFPreferences holds a Codex managed configuration or requirements
+/// value. Forced or not: Codex before openai/codex#46032 read either.
+pub(crate) fn codex_managed_preferences_present() -> bool {
+    codex_managed_preferences_present_with(|key| {
+        preference_value_present(key, CODEX_PREFERENCES_DOMAIN)
+    })
+}
+
+fn codex_managed_preferences_present_with(present: impl Fn(&str) -> bool) -> bool {
+    ["config_toml_base64", "requirements_toml_base64"]
+        .into_iter()
+        .any(present)
+}
+
+fn preference_value_present(key: &str, application: &str) -> bool {
+    use core_foundation::base::{CFType, TCFType as _};
+    use core_foundation::string::CFString;
+    let (key, application) = (CFString::new(key), CFString::new(application));
+    // SAFETY: both arguments are live CFStrings.
+    let value = unsafe {
+        core_foundation_sys::preferences::CFPreferencesCopyAppValue(
+            key.as_concrete_TypeRef(),
+            application.as_concrete_TypeRef(),
+        )
+    };
+    if value.is_null() {
+        return false;
+    }
+    // SAFETY: the copy rule hands ownership of a non-null result to the wrapper.
+    drop(unsafe { CFType::wrap_under_create_rule(value) });
+    true
+}
+/// Prove only the absence of the Linux scope backend on this kernel.
+/// Native process, worker and tmux custody must still pass their own guards.
+pub(super) fn legacy_scope_inventory_clear(
+    known: &[crate::process::worker_registry::ScopeOwnership],
+) -> anyhow::Result<bool> {
+    use crate::process::worker_registry::ScopeOwnership;
+    anyhow::ensure!(
+        !known
+            .iter()
+            .any(|scope| matches!(scope, ScopeOwnership::Owned { .. })),
+        "Captured Linux scope authority cannot be recovered on this platform"
+    );
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: uname receives writable storage of the required size.
+    if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("Reading the native kernel identity");
+    }
+    // SAFETY: uname succeeded and initializes NUL-terminated sysname.
+    let name = unsafe { name.assume_init() };
+    let kernel = unsafe { std::ffi::CStr::from_ptr(name.sysname.as_ptr()) };
+    anyhow::ensure!(
+        kernel.to_bytes() == b"Darwin",
+        "Cannot prove the Linux scope backend absent on this kernel"
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod legacy_scope_recovery_tests {
+    use super::*;
+    use crate::process::worker_registry::ScopeOwnership;
+
+    #[test]
+    fn native_darwin_proof_does_not_discard_a_captured_linux_unit() {
+        assert!(legacy_scope_inventory_clear(&[]).unwrap());
+        assert!(legacy_scope_inventory_clear(&[ScopeOwnership::Unscoped]).unwrap());
+        assert!(legacy_scope_inventory_clear(&[ScopeOwnership::Owned {
+            unit: "aoe-session-old-original.scope".into(),
+        }])
+        .is_err());
+    }
+}
+
+pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
 pub(super) fn rename_exclusive(
     source_dir: &std::os::fd::OwnedFd,
     source: &std::ffi::OsStr,
@@ -37,6 +129,21 @@ pub(super) fn rename_exclusive(
     result.map_err(std::io::Error::from)
 }
 
+/// tokio reads the peer through `LOCAL_PEERCRED`, the macOS counterpart of Linux `SO_PEERCRED`.
+pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+    Ok(stream.peer_cred()?.uid())
+}
+
+#[cfg(test)]
+mod peer_uid_tests {
+    #[tokio::test]
+    async fn connected_pair_reports_the_process_uid() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        assert_eq!(super::unix_peer_uid(&a).unwrap(), uid);
+        assert_eq!(super::unix_peer_uid(&b).unwrap(), uid);
+    }
+}
 /// Run the child at background priority so a mass file delete does not saturate
 /// `fseventsd` and stall the rest of the machine.
 pub(super) fn throttle_child(cmd: &mut Command) {
@@ -81,7 +188,16 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
     children_map
 }
 
-/// `-E` appends each owned process's environment; if `ps` rejects it, every candidate is `false`.
+/// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
+/// whether a live process belongs to it: a whitespace-delimited token exactly
+/// equals `env_needles[i]` (anchored, matching the `KEY=VAL` env tokens `-E`
+/// appends), and the line contains `cmdline_needles[i]` when both are supplied.
+/// An executable needle matches an exact argv-token basename. A candidate with
+/// one signal uses that one; otherwise every supplied signal must match.
+/// `-ww` disables column
+/// truncation; `-E` appends each owner-owned process's environment. If a `ps`
+/// build rejects `-E`, the call fails closed to all `false` and recovery falls
+/// back to the ledger. Best-effort: a failed `ps` yields all `false`.
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
@@ -244,6 +360,11 @@ pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     Ok(audit_token(pid)?.as_ref().map(audit_start_id))
 }
 
+/// False once `pid` is gone, or exited and not yet reaped (SZOMB).
+pub(super) fn process_executing(pid: u32) -> anyhow::Result<bool> {
+    Ok(process_membership(pid)?.is_some_and(|info| info.pbi_status != libc::SZOMB))
+}
+
 pub(super) struct ProcessHandle(AuditToken);
 
 impl ProcessHandle {
@@ -289,7 +410,8 @@ impl ProcessHandle {
             .context("incarnation-bound signalling unavailable on this macOS version")?;
         let mut token = self.0;
         let result = unsafe { function(&mut token, signal) };
-        if result != 0 && result != libc::ESRCH {
+        // The kernel reports EPERM when the target starts exiting during the call.
+        if result != 0 && result != libc::ESRCH && !(result == libc::EPERM && self.exited()?) {
             return Err(std::io::Error::from_raw_os_error(result))
                 .context("signalling owned audit token");
         }
@@ -391,6 +513,67 @@ pub(super) fn foreign_runner_group_absent(pid: u32) -> anyhow::Result<bool> {
     let ruid = unsafe { libc::getuid() };
     Ok((info.pbsi_uid != uid || info.pbsi_ruid != ruid) && !runner_group_executing(pid)?)
 }
+pub(super) fn process_tree_samples(
+    root: &super::PrimeProcessIdentity,
+) -> anyhow::Result<Vec<super::PrimeProcessSample>> {
+    let mut command = Command::new("ps");
+    command.args(["-A", "-o", "pid=,ppid=,stat="]);
+    let output = crate::session::capture::run_with_timeout_limit(
+        command,
+        std::time::Duration::from_secs(2),
+        "tool process census",
+        1024 * 1024,
+    )?;
+    let mut candidates = Vec::new();
+    for line in std::str::from_utf8(&output)?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let pid = fields.next().context("missing process PID")?.parse()?;
+        let parent = fields.next().context("missing process parent")?.parse()?;
+        if !fields
+            .next()
+            .context("missing process state")?
+            .starts_with('Z')
+        {
+            candidates.push(super::PrimeProcessSample {
+                identity: super::PrimeProcessIdentity {
+                    pid,
+                    start_id: if pid == root.pid {
+                        root.start_id.clone()
+                    } else {
+                        String::new()
+                    },
+                },
+                parent,
+                marked: false,
+            });
+        }
+    }
+    let selected = super::prime_selection_mask(&candidates, std::slice::from_ref(root));
+    let mut samples = Vec::new();
+    for (mut sample, selected) in candidates.into_iter().zip(selected) {
+        if !selected {
+            continue;
+        }
+        let pid = sample.identity.pid;
+        let Some(token) = audit_token(pid)? else {
+            continue;
+        };
+        let membership = process_membership(pid)?.context("tool process membership unavailable")?;
+        anyhow::ensure!(
+            audit_token(pid)? == Some(token),
+            "tool process incarnation changed during census"
+        );
+        sample.identity.start_id = audit_start_id(&token);
+        sample.parent = membership.pbi_ppid;
+        samples.push(sample);
+    }
+    anyhow::ensure!(
+        samples.iter().any(|sample| sample.identity == *root),
+        "tool root omitted from census"
+    );
+    Ok(samples)
+}
+
 pub(super) fn prime_processes(
     marker: &str,
     socket: &std::path::Path,
@@ -590,6 +773,9 @@ fn prime_launch_marker(
             .any(|entry| entry == marker.as_bytes()))
 }
 
+/// Sample system memory via `sysctl` and `vm_stat`, matching this module's
+/// existing shell-out convention. Populates total/available RAM and the native
+/// memory-pressure level; PSI has no macOS analogue and stays `None`.
 pub(super) fn sample_memory() -> super::metrics::MemorySample {
     // A vm_stat failure alone would otherwise read as a false 100% used.
     let (total_bytes, available_bytes) = match (
@@ -812,19 +998,26 @@ Pages wired down:                        300000.
 
 /// `kern.boottime` shifts on clock steps; the session UUID does not.
 pub(super) fn boot_id() -> Option<String> {
-    let out = Command::new("sysctl")
-        .args(["-n", "kern.bootsessionuuid"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut uuid = [0u8; 37];
+    let mut length = uuid.len();
+    // SAFETY: the name is NUL-terminated; buffer and length match its capacity.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            uuid.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    let value = std::ffi::CStr::from_bytes_with_nul(uuid.get(..length)?)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArguments> {
@@ -956,6 +1149,8 @@ fn find_process_in_group(pgrp: u32) -> Option<u32> {
     None
 }
 
+/// Prevents user-idle system sleep by holding a `caffeinate` child. `-i`
+/// inhibits system idle sleep only, so the display still sleeps normally.
 pub(super) struct CaffeinateInhibitor {
     child: Option<std::process::Child>,
 }
@@ -1010,6 +1205,24 @@ impl super::SleepInhibit for CaffeinateInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_managed_preferences_refuse_either_key() {
+        for (config, requirements, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let present = codex_managed_preferences_present_with(|key| match key {
+                "config_toml_base64" => config,
+                "requirements_toml_base64" => requirements,
+                _ => unreachable!("{key}"),
+            });
+            assert_eq!(present, expected, "{config} {requirements}");
+        }
+        let unused = format!("dev.aoe.test.{}", uuid::Uuid::new_v4());
+        assert!(!preference_value_present("config_toml_base64", &unused));
+    }
 
     #[test]
     fn foreign_runner_probe_requires_an_empty_original_group_and_keeps_native_tokens_strict() {
@@ -1128,6 +1341,8 @@ mod tests {
         let mut child = OwnedChild(
             Command::new("sh")
                 .args(["-c", "printf 'ready\n'; IFS= read -r line"])
+                .arg("sh")
+                .arg(&socket)
                 .env("TMPDIR", root.path())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -1168,5 +1383,95 @@ mod tests {
         let remaining = prime_processes(&marker, &socket, std::slice::from_ref(&owned)).unwrap();
         assert!(!remaining.contains(&owned));
         assert!(child.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn attested_runner_root_is_retained_once_across_refreshes() {
+        use std::os::unix::process::CommandExt as _;
+        struct Leader(std::process::Child);
+        impl Drop for Leader {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let leader = Leader(
+            Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = leader.0.id();
+        let birth = super::super::runner_birth_identity(pid)
+            .unwrap()
+            .expect("live leader has a birth identity");
+        let root = super::super::PrimeProcessIdentity {
+            pid,
+            start_id: birth.start_id.clone(),
+        };
+        assert!(
+            runner_group_identities(pid).unwrap().contains(&root),
+            "enumeration must include the live leader"
+        );
+
+        let guard =
+            super::super::RunnerProcessGuard::capture(pid, Some(birth.fingerprint())).unwrap();
+        let roots = |guard: &super::super::RunnerProcessGuard| {
+            guard
+                .members
+                .lock()
+                .iter()
+                .filter(|(identity, _)| identity.pid == pid)
+                .count()
+        };
+        assert_eq!(roots(&guard), 1, "root duplicated by capture");
+        for _ in 0..3 {
+            guard.refresh(&mut guard.members.lock()).unwrap();
+            assert_eq!(roots(&guard), 1, "root duplicated by refresh");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn captured_process_custody_survives_an_unavailable_sysctl_command() {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = OwnedChild(
+            Command::new("sh")
+                .args(["-c", "printf 'ready\\n'; IFS= read -r line"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        std::io::BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let birth = super::super::process_birth_identity(child.0.id())
+            .unwrap()
+            .unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let sysctl = tools.path().join("sysctl");
+        std::fs::write(&sysctl, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&sysctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(tools.path());
+        let captured = super::super::CapturedProcess::capture(child.0.id(), &birth)
+            .unwrap()
+            .expect("an unavailable utility must not discard custody of a live process");
+        assert!(!captured.exited().unwrap());
+        child.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        assert!(child.0.wait().unwrap().success());
+        assert!(captured.exited().unwrap());
     }
 }

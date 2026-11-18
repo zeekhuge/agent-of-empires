@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import type { LiveClientMessage, LiveServerMessage } from "../../src/lib/generated/liveWire";
 import { sessionResponse } from "./sessions";
 
 export interface MockHandle {
@@ -8,17 +9,13 @@ export interface MockHandle {
   liveInput: Buffer[];
   waitForLiveReady: () => Promise<void>;
   /** Switch to explicit frames and await the real reducer's debug frame counter. */
-  pushLiveFrame: (frame: {
-    content: string;
-    rows: number;
-    history: number;
-    cursor?: { x: number; y: number } | null;
-    altScreen?: boolean;
-    mouse?: boolean;
-    mouseSgr?: boolean;
-  }) => Promise<void>;
+  pushLiveFrame: (frame: LiveFrameFields) => Promise<void>;
   pushLiveClipboard: (text: string) => void;
 }
+
+type LiveFrameMessage = Extract<LiveServerMessage, { type: "frame" }>;
+type LiveFrameDefaults = Pick<LiveFrameMessage, "cursor" | "altScreen" | "mouse" | "mouseSgr" | "pane0">;
+type LiveFrameFields = Omit<LiveFrameMessage, "type" | "seq" | keyof LiveFrameDefaults> & Partial<LiveFrameDefaults>;
 
 /** `history` numbered scrollback lines, then a `rows`-tall screen with a prompt on its first line. */
 export function makeLiveFrame(
@@ -43,6 +40,19 @@ export function makeLiveFrame(
   };
 }
 
+function liveFrameMessage(seq: number, frame: LiveFrameFields): LiveServerMessage {
+  return {
+    ...frame,
+    type: "frame",
+    seq,
+    cursor: frame.cursor ?? null,
+    altScreen: frame.altScreen ?? false,
+    mouse: frame.mouse ?? false,
+    mouseSgr: frame.mouseSgr ?? false,
+    pane0: frame.pane0 ?? null,
+  };
+}
+
 export async function mockTerminalApis(
   page: Page,
   opts: {
@@ -56,6 +66,8 @@ export async function mockTerminalApis(
     sessionFields?: Record<string, unknown>;
     pendingPaste?: boolean;
     onLiveMessage?: (url: string, message: Buffer) => void;
+    /** Another window holds control until an explicit `claim`; `owner` is #5543's kind, absent when unknown. */
+    viewOnly?: { owner?: "tui" | "web"; transportReason?: "pipe_owned" };
   } = {},
 ): Promise<MockHandle> {
   await page.addInitScript(() => {
@@ -63,7 +75,7 @@ export async function mockTerminalApis(
     url.searchParams.set("livedebug", "1");
     history.replaceState(null, "", url);
   });
-  const liveSockets: Array<{ send: (data: string) => void; frames: number }> = [];
+  const liveSockets: Array<{ send: (message: LiveServerMessage) => void; frames: number }> = [];
   let customFrames = false;
   const consumedFrames = () =>
     page
@@ -83,10 +95,9 @@ export async function mockTerminalApis(
     },
     pushLiveFrame: async (frame) => {
       customFrames = true;
-      const payload = JSON.stringify({ type: "frame", cursor: null, ...frame });
       for (const ws of liveSockets) {
         try {
-          ws.send(payload);
+          ws.send(liveFrameMessage(ws.frames + 1, frame));
           ws.frames++;
         } catch {
           // closed socket at test teardown; ignore
@@ -97,20 +108,20 @@ export async function mockTerminalApis(
       await expect.poll(consumedFrames).toBe(expected);
     },
     pushLiveClipboard: (text) => {
-      const payload = JSON.stringify({ type: "clipboard", text });
       for (const ws of liveSockets) {
         try {
-          ws.send(payload);
+          ws.send({ type: "clipboard", text });
         } catch {
           // closed socket at test teardown; ignore
         }
       }
     },
   };
-  await page.route("**/api/login/status", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
-  await page.route("**/api/sessions", (r) => {
+  await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() === "POST") return r.fulfill({ status: 400 });
     return r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
       json: {
         sessions: [
           sessionResponse({
@@ -146,7 +157,9 @@ export async function mockTerminalApis(
     r.fulfill({ json: { files: [], per_repo_bases: [], warning: null } }),
   );
   for (const path of ["settings", "themes", "agents", "profiles", "groups", "devices", "docker/status", "about"]) {
-    await page.route(`**/api/${path}`, (r) => r.fulfill({ json: path === "docker/status" ? {} : [] }));
+    await page.route(`**/api/${path}`, (r) =>
+      r.fulfill({ json: path === "about" ? { profile: "default" } : path === "docker/status" ? {} : [] }),
+    );
   }
   await page.routeWebSocket(/\/sessions\/.*\/(ws|container-ws)$/, (ws) => {
     ws.onMessage((msg) => {
@@ -163,19 +176,27 @@ export async function mockTerminalApis(
   });
   // Replies to resize and window messages with a sized frame, like src/server/live_ws.rs.
   await page.routeWebSocket(/\/sessions\/.*\/live-ws(\?.*)?$/, (ws) => {
-    const socket = { send: (data: string) => ws.send(data), frames: 0 };
+    const send = (message: LiveServerMessage) => ws.send(JSON.stringify(message));
+    const socket = { send, frames: 0 };
     liveSockets.push(socket);
+    let owned = !opts.viewOnly;
+    // `owner` arrives with #5543, ahead of the generated wire type.
+    const sendOwner = () =>
+      ws.send(
+        JSON.stringify({ type: "size_owner", is_owner: owned, ...(owned ? {} : { owner: opts.viewOnly?.owner }) }),
+      );
+    if (opts.viewOnly?.transportReason) send({ type: "transport", grid: false, reason: opts.viewOnly.transportReason });
     let rows = 24;
     let window = 24;
     const history = opts.liveHistory ?? 120;
     const reply = (responseRows = rows, responseWindow = window) => {
       if (customFrames) return;
       try {
-        ws.send(
-          JSON.stringify({
-            type: "frame",
-            ...makeLiveFrame({ rows: responseRows, history, window: responseWindow, line: opts.liveHistoryLine }),
-          }),
+        send(
+          liveFrameMessage(
+            socket.frames + 1,
+            makeLiveFrame({ rows: responseRows, history, window: responseWindow, line: opts.liveHistoryLine }),
+          ),
         );
         socket.frames++;
       } catch {
@@ -191,13 +212,19 @@ export async function mockTerminalApis(
         return;
       }
       try {
-        const control = JSON.parse(String(msg)) as { type?: string; rows?: number; lines?: number };
+        const control = JSON.parse(String(msg)) as LiveClientMessage;
         if (control.type === "claim_if_vacant") {
-          ws.send(JSON.stringify({ type: "size_owner", is_owner: true }));
+          sendOwner();
+        } else if (control.type === "claim") {
+          owned = true;
+          sendOwner();
         } else if (control.type === "resize" && control.rows) {
-          rows = control.rows;
-          window = Math.max(window, rows);
-          ws.send(JSON.stringify({ type: "size_owner", is_owner: true }));
+          // A view-only socket draws the owner's grid; only the owner's resize takes.
+          if (owned) {
+            rows = control.rows;
+            window = Math.max(window, rows);
+          }
+          sendOwner();
           reply();
         } else if (control.type === "window" && control.lines) {
           const shrinking = control.lines < window;
@@ -259,6 +286,7 @@ export async function seedSettings(
     persistentTerminals?: boolean;
     mobileToolbarKeys?: Array<string | { key: string; mods?: string[] }>;
     showArrowJoystick?: boolean;
+    showForwardScrollbar?: boolean;
   },
 ) {
   await page.evaluate((settings) => {

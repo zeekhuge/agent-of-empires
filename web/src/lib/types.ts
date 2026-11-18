@@ -1,18 +1,28 @@
 import type { RateLimitInfo } from "./acpTypes";
 import type { RepoColor } from "./repoAppearance";
 import type { AgentLifecycleInfo } from "./agentProfiles";
+import type { SchemaSettings } from "./generated/settingsKeys";
 
 export interface SessionResponse {
   id: string;
+  idempotency_key?: string | null;
+  parent_session_id?: string | null;
   title: string;
   project_path: string;
   /** Host path of the session's managed artifact directory. */
   artifact_dir: string;
   group_path: string;
+  sort_index?: number | null;
   tool: string;
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
+  lifecycle_generation: number;
+  lifecycle_reservation?: {
+    op: "launch" | "capture" | "stop" | "purge" | "restore" | "trash";
+    generation: number;
+    at: string;
+  } | null;
   yolo_mode: boolean;
   created_at: string;
   last_accessed_at: string | null;
@@ -26,6 +36,10 @@ export interface SessionResponse {
   /** Per-session diff base override. */
   base_branch_override?: string | null;
   is_sandboxed: boolean;
+  /** The Working directory is not a Repository, so Diff does not auto-open. */
+  outside_repository?: boolean;
+  /** Created with its `on_create` hooks skipped, so their setup never ran. */
+  created_without_setup?: boolean;
   /** True when the session was created in scratch mode (`aoe add
    *  --scratch` or the wizard toggle). The `project_path` points
    *  at an auto-provisioned directory under `<app_dir>/scratch/<id>/`,
@@ -42,6 +56,7 @@ export interface SessionResponse {
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
   trashed_at?: string | null;
+  trash_lifecycle_id?: string | null;
   /** Needs attention (unreviewed finished turn or manual flag). */
   unread?: boolean;
   has_managed_worktree: boolean;
@@ -66,12 +81,16 @@ export interface SessionResponse {
   /** The provider rate limit the daemon has this session parked on. */
   rate_limit?: RateLimitInfo;
   rate_limit_auto_resume?: boolean;
+  /** Account tool name the daemon is about to fail this parked session over to; absent when none. */
+  rate_limit_failover_to?: string;
   smart_rename?: "inactive" | "pending" | "running";
   /** Still carries its auto-generated name (more reliable than `smart_rename`). */
   default_name?: boolean;
   acp_capable?: boolean;
   /** Captured ACP session id; required for a structured fork. */
   acp_session_id?: string;
+  /** An import whose history arrives once its Agent loads it; its `acp_session_id` is set from creation. */
+  import_pending?: boolean;
   /** Resolved ACP registry key, used as the current agent before any `AgentSwitched`. */
   acp_agent?: string;
   /** Pinned LLM backend ("api" | "bedrock" | "vertex"); absent means the host decides. */
@@ -80,12 +99,18 @@ export interface SessionResponse {
   keeps_context?: boolean;
   /** Slash commands that reset the conversation for this agent. */
   clear_aliases?: string[];
+  /** Slash commands that compact the conversation for this agent. */
+  compact_aliases?: string[];
   /** The agent implements ACP `session/fork` (resume-only agents do not). */
   acp_can_fork?: boolean;
+  /** The agent binary was replaced after launch and a restart is safe to offer now. */
+  update_restart?: boolean;
+  /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
+  structured_view_off?: boolean;
   /** Claude's fullscreen renderer is on, so mobile skips copy-mode scrollback workarounds. */
   claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
-  /** Only on the create-session response. */
+  /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];
   plan_summary?: PlanSummary;
   /** When the agent's pending `ScheduleWakeup` fires. */
@@ -205,7 +230,10 @@ export interface RichDiffFile {
 export interface RepoBase {
   /** Omitted for single-repo sessions. */
   repo_name?: string;
-  base_branch: string;
+  /** Absent when `outside_repository`. */
+  base_branch?: string;
+  /** The Working directory is not a Repository, so there is nothing to diff. */
+  outside_repository?: boolean;
   /** Worktree path this repo's diff was computed in. */
   repo_path: string;
   base_override?: string;
@@ -276,16 +304,25 @@ export interface Workspace {
 
 export interface AgentInfo {
   name: string;
-  kind: "builtin" | "custom";
+  /** How copy names the agent; the registry id for custom agents. */
+  display_name: string;
+  kind: "builtin" | "custom" | "plugin";
   binary: string;
   host_only: boolean;
+  /** Always runs in Yolo mode in a terminal session, so the wizard locks the switch on. */
+  always_yolo?: boolean;
+  /** The same for a structured session, which can run a custom agent's own adapter instead. */
+  acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
-  /** The ACP adapter binary is resolvable on the host. */
+  /** The ACP adapter resolves on the host now; `on_create`/`on_launch` hooks don't count. Import and usage-limit alternatives need this. */
   acp_installed: boolean;
+  /** A non-sandboxed structured create will accept this agent, in the requested profile and project
+   *  (`path`, or `scratch`), counting their config and hooks. Without a project only the profile's count. */
+  acp_create_ready?: boolean;
   /** Allowed by `[acp] allowed_agents`; `acp_capable` stays the intrinsic fact. Absent means permitted. */
   acp_allowed?: boolean;
   /** Built-in ACP launch command after `${aoe_data_dir}` substitution; absent for custom agents. */
@@ -293,6 +330,10 @@ export interface AgentInfo {
   acp_args?: string[];
   /** Omitted for Active agents. Mirrors `AgentLifecycle` in src/agents.rs. */
   lifecycle?: AgentLifecycleInfo;
+  /** Resolved binary on the daemon's PATH, for installed built-in agents. */
+  path?: string;
+  /** Installs the missing ACP adapter, when known. */
+  acp_install_command?: string;
 }
 
 export interface ProfileInfo {
@@ -309,11 +350,10 @@ export interface HooksOverride {
 }
 
 /** Serialized ProfileConfig; only the fields the dashboard reads are typed. */
-export interface ProfileSettingsResponse {
+export type ProfileSettingsResponse = SchemaSettings & {
   description?: string | null;
   hooks?: HooksOverride;
-  [key: string]: unknown;
-}
+};
 
 export interface DirEntry {
   name: string;
@@ -329,13 +369,17 @@ export interface BrowseResponse {
 
 export interface GroupInfo {
   path: string;
+  /** Sessions directly in this group, not in its children. */
   session_count: number;
+  archived?: boolean;
 }
 
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
+  /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
+  plugin_settings?: Record<string, Record<string, unknown>>;
 }
 
 export interface ProjectInfo {
@@ -352,6 +396,15 @@ export interface ProjectInfo {
 export interface DockerStatusResponse {
   available: boolean;
   runtime: string | null;
+  /** The configured runtime's display name ("Apple Container"), also when it is down. */
+  runtime_name?: string | null;
+}
+
+export interface CreationTrustFingerprint {
+  project_path: string;
+  base_hooks_hash: string;
+  hooks_hash: string | null;
+  mcp_hash: string | null;
 }
 
 export interface CreateSessionRequest {
@@ -364,12 +417,16 @@ export interface CreateSessionRequest {
   worktree_enabled?: boolean;
   worktree_branch?: string;
   create_new_branch?: boolean;
+  /** Start in a workspace directory even with no `extra_repo_paths`. Requires worktree mode. */
+  workspace?: boolean;
   /** Only honored when `create_new_branch` is true; empty means repo default. */
   base_branch?: string;
   sandbox?: boolean;
   extra_args?: string;
   sandbox_image?: string;
   extra_env?: string[];
+  /** Host-only env for `host_hooks.before_start`; sandbox only, never enters the container. */
+  hook_env?: string[];
   extra_repo_paths?: string[];
   /** Per-repo base (`repo` is a directory name or path); outranks `base_branch`. */
   repo_bases?: { repo: string; base_branch: string }[];
@@ -384,6 +441,10 @@ export interface CreateSessionRequest {
   scratch?: boolean;
   /** Approve repo lifecycle hooks, like CLI `--trust-hooks`. */
   trust_hooks?: boolean;
+  /** Fingerprint of the exact hook/MCP configuration reviewed before approval. */
+  trust_review?: CreationTrustFingerprint;
+  /** Skip every `on_create` hook; the session is tagged `created_without_setup` when there were any. */
+  skip_on_create?: boolean;
   /** Claude Code session id to import; `path` must be its original cwd. */
   import_acp_session_id?: string;
   /** Agent or ACP session id to fork from. */
@@ -395,11 +456,23 @@ export interface CreateSessionRequest {
   retry_origin?: string;
 }
 
+export type CreateStage = "preparing" | "starting_container" | "running_hooks" | "starting";
+
 export interface CreateProgress {
-  stage: "preparing" | "starting_container" | "running_hooks" | "starting";
+  stage: CreateStage;
   /** The `on_create` command currently running. */
   hook: string | null;
   output: string[];
+}
+
+/** A create the server refused, in the credential-free terms it sends to any client. */
+export interface CreateFailure {
+  code: string;
+  message: string;
+  /** Unknown for a refusal made before the create started. */
+  stage: CreateStage | null;
+  /** Finds the failure's line in the Daemon log; null when the server sent none. */
+  reference: string | null;
 }
 
 export interface ImportableSession {
@@ -512,4 +585,6 @@ export interface SettingsFieldDescriptor {
   tui_only?: boolean;
   /** Present only on plugin fields, which have no stored value until saved. */
   default?: unknown;
+  /** Plugin field that can also be set per registered project. */
+  per_project?: boolean;
 }

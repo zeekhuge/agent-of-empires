@@ -7,10 +7,9 @@ use ratatui::widgets::*;
 
 use crossterm::event::{KeyCode, KeyEvent};
 
-use super::daemon::error_mentions_tailscale;
 use super::{
-    Flash, PendingConfirm, ServeMode, ServeMouse, ServeView, ServeViewState, TransportStatus,
-    TunnelTransport, FLASH_TTL,
+    funnel_reset_applies, Flash, LinkChange, Logins, PendingConfirm, RestartEffect, ServeMode,
+    ServeMouse, ServeView, ServeViewState, TransportStatus, TunnelTransport, FLASH_TTL,
 };
 use crate::tui::components::hint_buttons::scan_spaced_hints;
 use crate::tui::components::hover::paint_hover_bg;
@@ -26,48 +25,105 @@ pub(super) fn render(view: &ServeView, frame: &mut Frame, area: Rect, theme: &Th
     let mut mouse = view.mouse.borrow_mut();
     mouse.keys.clear();
     mouse.copies.clear();
-    match &view.state {
-        ServeViewState::ModePicker {
-            selected,
-            tunnel_available,
-            local_available,
-            flash,
-        } => render_mode_picker(
+    if view.stop_requested {
+        render_starting(
             frame,
             area,
             theme,
             &mut mouse,
-            *selected,
-            (*local_available, *tunnel_available),
-            flash_text(flash),
-        ),
-        ServeViewState::Confirm {
-            selected,
-            tailscale,
-            cloudflare,
-            flash,
-        } => render_confirm(
-            frame,
-            area,
-            theme,
-            &mut mouse,
-            *selected,
-            (*tailscale, *cloudflare),
-            flash_text(flash),
-        ),
-        ServeViewState::Starting {
-            mode, started_at, ..
-        } => render_starting(frame, area, theme, &mut mouse, *mode, started_at.elapsed()),
-        ServeViewState::Active { mode, .. } => {
-            render_active(view, frame, area, theme, &mut mouse);
-            if view.show_help {
-                // Any click closes the overlay, so nothing beneath is a target.
-                mouse.keys.clear();
-                mouse.copies.clear();
-                render_help_overlay(frame, area, theme, *mode);
+            ServeMode::Local,
+            Duration::ZERO,
+            true,
+        );
+        return;
+    }
+    if let Some(banner) = view
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.kind.banner())
+    {
+        render_pending(frame, area, theme, &mut mouse, " Checking... ", banner);
+    } else {
+        match &view.state {
+            ServeViewState::ModePicker {
+                selected,
+                tunnel_available,
+                local_available,
+                flash,
+            } => render_mode_picker(
+                frame,
+                area,
+                theme,
+                &mut mouse,
+                (*selected, *local_available, *tunnel_available),
+                &view.local_primary,
+                flash_text(flash),
+            ),
+            ServeViewState::Confirm {
+                selected,
+                tailscale,
+                cloudflare,
+                flash,
+            } => render_confirm(
+                frame,
+                area,
+                theme,
+                &mut mouse,
+                *selected,
+                (*tailscale, *cloudflare),
+                flash_text(flash),
+            ),
+            ServeViewState::Checking { .. } => render_pending(
+                frame,
+                area,
+                theme,
+                &mut mouse,
+                " Checking... ",
+                "Looking for a running daemon",
+            ),
+            ServeViewState::Starting {
+                mode, started_at, ..
+            } => render_starting(
+                frame,
+                area,
+                theme,
+                &mut mouse,
+                *mode,
+                started_at.elapsed(),
+                false,
+            ),
+            ServeViewState::Active {
+                mode, urls, funnel, ..
+            } => {
+                render_active(view, frame, area, theme, &mut mouse);
+                if view.show_help {
+                    // Any click closes the overlay, so nothing beneath is a target.
+                    mouse.keys.clear();
+                    mouse.copies.clear();
+                    let effect = RestartEffect::of(
+                        *mode,
+                        urls,
+                        *funnel,
+                        &view.restart_probe,
+                        view.running_persists,
+                    );
+                    render_help_overlay(frame, area, theme, *mode, effect);
+                }
             }
+            ServeViewState::Error {
+                message,
+                mode,
+                transport,
+            } => render_error(
+                frame,
+                area,
+                theme,
+                &mut mouse,
+                message,
+                view.control_error.as_deref(),
+                &error_recovery_keys(*mode, *transport),
+            ),
         }
-        ServeViewState::Error(msg) => render_error(frame, area, theme, &mut mouse, msg),
     }
     if let Some(rect) = mouse.hover.current_in(&mouse.rects()) {
         paint_hover_bg(frame, rect, theme.selection);
@@ -88,6 +144,16 @@ fn card_key(selected: bool, select: KeyCode) -> KeyEvent {
 
 fn flash_text(flash: &Flash) -> &str {
     flash.as_ref().map_or("", |(m, _)| m.as_str())
+}
+
+/// The view's name, matching the footer's web entry. A build without the dashboard bundle
+/// serves the API only.
+fn view_title() -> &'static str {
+    if cfg!(feature = "web") {
+        "Web dashboard"
+    } else {
+        "Remote API access"
+    }
 }
 
 /// Clear `area`, draw a titled rounded border, and return the inner area.
@@ -173,11 +239,12 @@ fn render_mode_picker(
     area: Rect,
     theme: &Theme,
     mouse: &mut ServeMouse,
-    selected: ServeMode,
-    (local_available, tunnel_available): (bool, bool),
+    (selected, local_available, tunnel_available): (ServeMode, bool, bool),
+    local_primary: &str,
     flash: &str,
 ) {
-    let inner = render_page(frame, area, " Remote Access ", theme.accent, theme.accent);
+    let title = format!(" {} ", view_title());
+    let inner = render_page(frame, area, &title, theme.accent, theme.accent);
     // The head is the question plus a spacer row.
     let (question, [local, tunnel], flash_area, keys) = card_page(inner, (72, 13), 2, 7);
     centered_line(
@@ -187,15 +254,6 @@ fn render_mode_picker(
         Style::default().fg(theme.title).bold(),
     );
 
-    let local_primary = crate::server::discover_tagged_ips()
-        .into_iter()
-        .next()
-        .map(|(kind, ip)| match kind {
-            crate::server::IpKind::Tailscale => format!("{} (Tailscale)", ip),
-            crate::server::IpKind::Lan => format!("{} (LAN)", ip),
-            crate::server::IpKind::Loopback => format!("{} (loopback)", ip),
-        })
-        .unwrap_or_else(|| "only localhost available".to_string());
     let tunnel_status = if tunnel_available {
         "reachable from your phone"
     } else {
@@ -216,7 +274,7 @@ fn render_mode_picker(
             "Internet (HTTPS)",
             ServeMode::Tunnel,
             tunnel_available,
-            tunnel_status.to_string(),
+            tunnel_status,
             [
                 "Token + passphrase (2FA).",
                 "Pick transport on next screen.",
@@ -226,8 +284,8 @@ fn render_mode_picker(
     ];
     for (card_area, title, mode, available, headline, body_lines, unavailable_note) in cards {
         let select = match mode {
-            ServeMode::Local => KeyCode::Char('h'),
-            ServeMode::Tunnel => KeyCode::Char('l'),
+            ServeMode::Local => KeyCode::Left,
+            ServeMode::Tunnel => KeyCode::Right,
         };
         mouse
             .keys
@@ -262,7 +320,7 @@ fn render_mode_picker(
     centered_line(
         frame,
         keys,
-        "[←/→] choose   [L] Local   [T] Tunnel   [Enter] confirm   [Esc] cancel",
+        "[←/→] choose  [Enter] continue  [Esc] cancel",
         Style::default().fg(theme.dimmed),
     );
     record_hints(frame, mouse, keys);
@@ -345,13 +403,14 @@ fn render_confirm(
     ];
     for (card_area, title, transport, status, body_lines, not_installed) in cards {
         let select = match transport {
-            TunnelTransport::Tailscale => KeyCode::Char('h'),
-            TunnelTransport::Cloudflare => KeyCode::Char('l'),
+            TunnelTransport::Tailscale => KeyCode::Left,
+            TunnelTransport::Cloudflare => KeyCode::Right,
         };
         mouse
             .keys
             .push((card_key(selected == transport, select), card_area));
-        let ready = status == TransportStatus::Ready;
+        // A timed-out provider is still selectable: its status line carries the warning.
+        let ready = matches!(status, TransportStatus::Ready | TransportStatus::TimedOut);
         let (card_inner, body) =
             render_card(frame, card_area, theme, title, selected == transport, ready);
         let mut lines = vec![Line::from("")];
@@ -366,6 +425,11 @@ fn render_confirm(
             TransportStatus::NotInstalled => {
                 ("\u{26A0}", not_installed, Style::default().fg(theme.dimmed))
             }
+            TransportStatus::TimedOut => (
+                "\u{26A0}",
+                "Timed out, checking again",
+                Style::default().fg(theme.waiting).bold(),
+            ),
             TransportStatus::FunnelNotEnabled => (
                 "\u{26A0}",
                 "Funnel not enabled for this node",
@@ -388,10 +452,37 @@ fn render_confirm(
     centered_line(
         frame,
         keys,
-        "[←/→] select  [T] Tailscale  [C] Cloudflare  [R] refresh  [Enter] confirm  [Esc] cancel",
+        "[←/→] choose  [T] Tailscale  [C] Cloudflare  [Enter] start  [Esc] cancel",
         Style::default().fg(theme.dimmed),
     );
     record_hints(frame, mouse, keys);
+}
+
+fn render_pending(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    mouse: &mut ServeMouse,
+    title: &str,
+    line: &str,
+) {
+    let inner = render_page(frame, area, title, theme.border, theme.title);
+    let banner = vec![
+        Line::styled(line, Style::default().fg(theme.text)),
+        Line::from(""),
+        Line::styled("[Esc] cancel", Style::default().fg(theme.dimmed)),
+    ];
+    let banner_area = centered_rect(inner, inner.width, 3);
+    frame.render_widget(
+        Paragraph::new(banner).alignment(Alignment::Center),
+        banner_area,
+    );
+    let keys_row = Rect {
+        y: banner_area.bottom().saturating_sub(1),
+        height: 1,
+        ..banner_area
+    };
+    record_hints(frame, mouse, keys_row);
 }
 
 fn render_starting(
@@ -401,18 +492,27 @@ fn render_starting(
     mouse: &mut ServeMouse,
     mode: ServeMode,
     elapsed: Duration,
+    stopping: bool,
 ) {
-    let (title, wait_line1, wait_line2) = match mode {
-        ServeMode::Tunnel => (
-            " Starting HTTPS tunnel... ",
-            "Waiting for the daemon to bring the tunnel up",
-            "(first-time Tailscale cert provisioning can take 30\u{2013}60s).",
-        ),
-        ServeMode::Local => (
-            " Starting local server... ",
-            "Binding on 0.0.0.0 and discovering interfaces",
-            "(usually under a second).",
-        ),
+    let (title, wait_line1, wait_line2) = if stopping {
+        (
+            " Stopping daemon... ",
+            "Waiting for the owned launch to settle, then stop",
+            "No reconnect or mutation will be replayed.",
+        )
+    } else {
+        match mode {
+            ServeMode::Tunnel => (
+                " Starting HTTPS tunnel... ",
+                "Waiting for the daemon to bring the tunnel up",
+                "(first-time Tailscale cert provisioning can take 30\u{2013}60s).",
+            ),
+            ServeMode::Local => (
+                " Starting local server... ",
+                "Binding on 0.0.0.0 and discovering interfaces",
+                "(usually under a second).",
+            ),
+        }
     };
     let inner = render_page(frame, area, title, theme.border, theme.title);
     let text = Style::default().fg(theme.text);
@@ -422,7 +522,11 @@ fn render_starting(
         Line::styled(wait_line2, text),
         Line::from(""),
         Line::styled(
-            format!("Elapsed: {}s    [Esc close]  [S stop]", elapsed.as_secs()),
+            if stopping {
+                "[Esc close]".to_owned()
+            } else {
+                format!("Elapsed: {}s    [Esc close]  [S stop]", elapsed.as_secs())
+            },
             Style::default().fg(theme.dimmed),
         ),
     ];
@@ -473,6 +577,7 @@ fn render_active(
         urls,
         url_index,
         passphrase,
+        funnel,
         opened_at,
         ..
     } = &view.state
@@ -486,6 +591,8 @@ fn render_active(
             theme,
             mouse,
             "Daemon started but no URL available yet.",
+            None,
+            &[],
         );
         return;
     };
@@ -498,7 +605,24 @@ fn render_active(
     let [header, content, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(10),
-        Constraint::Length(3),
+        // A pending confirm can wrap to three rows on a narrow terminal, five with the Funnel
+        // sentence.
+        Constraint::Length(match view.pending_confirm {
+            None => 3,
+            Some(_)
+                if RestartEffect::of(
+                    *mode,
+                    urls,
+                    *funnel,
+                    &view.restart_probe,
+                    view.running_persists,
+                )
+                .retakes_funnel =>
+            {
+                6
+            }
+            Some(_) => 4,
+        }),
     ])
     .areas(area);
 
@@ -514,11 +638,7 @@ fn render_active(
         theme.title
     };
     let mode_label = if is_tunnel { "tunnel" } else { "local" };
-    let title = if cfg!(feature = "web") {
-        format!(" Remote Access ({mode_label})")
-    } else {
-        format!(" Remote API Access ({mode_label})")
-    };
+    let title = format!(" {} ({mode_label})", view_title());
     let mut header_spans = vec![
         Span::styled(title, Style::default().fg(title_color).bold()),
         Span::styled(format!("  open {}", format_elapsed(elapsed)), dimmed),
@@ -538,11 +658,7 @@ fn render_active(
     frame.render_widget(Paragraph::new(Line::from(header_spans)), header_inner);
 
     let url = active_url.url.as_str();
-    let qr_text = render_qr(url);
-    let qr_lines: Vec<Line> = qr_text
-        .lines()
-        .map(|l| Line::styled(l, Style::default().fg(theme.text)))
-        .collect();
+    let notice = crate::cli::serve::funnel_notice(*funnel);
     let center = |line: Line<'static>| Paragraph::new(line).alignment(Alignment::Center);
     let labeled = |label: &'static str, value: String, style: Style| {
         center(Line::from(vec![
@@ -553,11 +669,30 @@ fn render_active(
 
     // Each row may carry `(label, drawn value width, value a click copies)`.
     type Copy = Option<(&'static str, u16, String)>;
-    let mut rows: Vec<(u16, Paragraph, Copy)> = vec![(
-        qr_lines.len() as u16,
-        Paragraph::new(qr_lines).alignment(Alignment::Center),
-        None,
-    )];
+    // A withdrawn Funnel leaves only a loopback URL, which no phone can scan.
+    let first_row = match notice {
+        Some(text) => {
+            let width = content.width.saturating_sub(2).max(1) as usize;
+            (
+                text.chars().count().div_ceil(width) as u16 + 1,
+                Paragraph::new(text)
+                    .style(Style::default().fg(theme.waiting))
+                    .wrap(Wrap { trim: true })
+                    .alignment(Alignment::Center),
+            )
+        }
+        None => {
+            let qr_lines: Vec<Line> = render_qr(url)
+                .lines()
+                .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
+                .collect();
+            (
+                qr_lines.len() as u16,
+                Paragraph::new(qr_lines).alignment(Alignment::Center),
+            )
+        }
+    };
+    let mut rows: Vec<(u16, Paragraph, Copy)> = vec![(first_row.0, first_row.1, None)];
     if !cfg!(feature = "web") {
         rows.push((
             API_ONLY_ROWS,
@@ -569,7 +704,11 @@ fn render_active(
         ));
     }
     rows.push((1, Paragraph::new(""), None));
-    if let Some(label) = &active_url.label {
+    if let Some(label) = active_url
+        .label
+        .as_deref()
+        .or(notice.map(|_| "this machine only"))
+    {
         rows.push((
             1,
             center(Line::styled(format!("via {}", label), dimmed.italic())),
@@ -636,13 +775,55 @@ fn render_active(
         .border_style(Style::default().fg(theme.border));
     let footer_inner = footer_block.inner(footer);
     frame.render_widget(footer_block, footer);
-    let footer_line = match view.pending_confirm.map(|(action, _)| action) {
+    let footer_text = match view.pending_confirm.map(|(action, _)| action) {
         Some(action) => {
-            let text = match action {
-                PendingConfirm::NewPassphrase => "Press G again to confirm new passphrase (clients will need it). Any other key cancels.",
-                PendingConfirm::Restart => "Press R again to confirm restart (clears all sessions). Any other key cancels.",
+            let effect = RestartEffect::of(
+                *mode,
+                urls,
+                *funnel,
+                &view.restart_probe,
+                view.running_persists,
+            );
+            let (first, effect_text) = match action {
+                PendingConfirm::NewPassphrase => (
+                    "Press G again for a new passphrase.",
+                    "Every Device signs out.",
+                ),
+                PendingConfirm::Restart if effect.link == LinkChange::Replaced => {
+                    ("Press R again to restart.", "Agents keep running.")
+                }
+                PendingConfirm::Restart => (
+                    "Press R again to restart.",
+                    match effect.logins {
+                        Logins::Kept => "Devices stay signed in; agents keep running.",
+                        Logins::Lost => "Every Device signs out; agents keep running.",
+                        Logins::Unknown => {
+                            "Devices may have to sign in again; agents keep running."
+                        }
+                    },
+                ),
             };
-            Line::styled(text, Style::default().fg(theme.waiting).bold())
+            let link = match effect.link {
+                LinkChange::Same => None,
+                LinkChange::Replaced if effect.passphrase => {
+                    Some("The link changes: re-scan and sign in again.")
+                }
+                LinkChange::Replaced | LinkChange::Moved => Some("The link changes: re-scan it."),
+            };
+            let funnel_back = (action == PendingConfirm::Restart && effect.retakes_funnel).then_some(
+                "The Funnel link comes back only if no other server holds it; otherwise the Daemon stops and says why.",
+            );
+            let rest = [effect_text]
+                .into_iter()
+                .chain(link)
+                .chain(funnel_back)
+                .chain(["Any other key cancels."]);
+            let mut spans = vec![Span::styled(
+                first,
+                Style::default().fg(theme.waiting).bold(),
+            )];
+            spans.extend(rest.map(|s| Span::styled(format!(" {s}"), dimmed)));
+            Text::from(Line::from(spans))
         }
         None => {
             let mut keys = Vec::new();
@@ -658,24 +839,53 @@ fn render_active(
                 ("?", ": help  "),
                 ("Esc", ": close"),
             ]);
-            Line::from(
+            Text::from(Line::from(
                 keys.into_iter()
                     .flat_map(|(key, desc)| [Span::styled(key, accent), Span::styled(desc, dimmed)])
                     .collect::<Vec<_>>(),
-            )
+            ))
         }
     };
+    // A confirm may wrap onto the footer's second line.
     frame.render_widget(
-        Paragraph::new(footer_line).alignment(Alignment::Center),
+        Paragraph::new(footer_text)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
         footer_inner,
     );
     record_hints(frame, mouse, footer_inner);
 }
 
-fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: ServeMode) {
+/// The help row for R, matching the confirm's sentences.
+fn restart_help(effect: RestartEffect) -> String {
+    let logins = match effect.logins {
+        Logins::Kept => "Devices stay signed in",
+        Logins::Lost => "every Device signs out",
+        Logins::Unknown => "Devices may have to sign in again",
+    };
+    let what = match effect.link {
+        LinkChange::Replaced if effect.passphrase => "new link, sign in again".to_string(),
+        LinkChange::Replaced => "new link".to_string(),
+        LinkChange::Moved => format!("new link; {logins}"),
+        LinkChange::Same if effect.retakes_funnel => {
+            format!("takes the Funnel link back if no other server holds it; {logins}")
+        }
+        LinkChange::Same if effect.may_change => format!("link may change; {logins}"),
+        LinkChange::Same => logins.to_string(),
+    };
+    format!("Restart the Daemon ({what}; agents keep running)")
+}
+
+fn render_help_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    mode: ServeMode,
+    effect: RestartEffect,
+) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 20 } else { 14 }).min(area.height.saturating_sub(4));
+    let height = (if is_tunnel { 20 } else { 15 }).min(area.height.saturating_sub(4));
     let dialog_area = centered_rect(area, width, height);
 
     let heading = Style::default()
@@ -687,21 +897,22 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
-        .title(" Remote Access Help ")
+        .title(format!(" {} help ", view_title()))
         .title_style(heading);
     let inner = block.inner(dialog_area);
     frame.render_widget(block, dialog_area);
 
     let text = Style::default().fg(theme.text);
+    let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
     if is_tunnel {
-        shortcuts.push(("G", "New random passphrase and restart server"));
+        shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
-        ("R", "Restart server (clears all client sessions)"),
-        ("S", "Stop server, return to mode picker"),
+        ("R", restart.as_str()),
+        ("S", "Stop the Daemon, return to mode picker"),
         ("Tab", "Cycle URLs (when multiple available)"),
-        ("Esc / q", "Close this view (server keeps running)"),
+        ("Esc / q", "Close this view (the Daemon keeps running)"),
         ("?", "Toggle this help"),
     ]);
 
@@ -710,12 +921,26 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme, mode: Serve
         Line::styled("Keyboard Shortcuts", heading),
         Line::from(""),
     ];
-    lines.extend(shortcuts.into_iter().map(|(key, desc)| {
-        Line::from(vec![
-            Span::styled(format!("  {:14}", key), Style::default().fg(theme.waiting)),
-            Span::styled(desc, text),
-        ])
-    }));
+    // A long description continues under itself, not under the key column.
+    const KEY_COL: u16 = 16;
+    for (key, desc) in shortcuts {
+        let mut rows = Vec::new();
+        crate::tui::markdown::wrap_line_into(
+            Line::styled(desc.to_string(), text),
+            inner.width.saturating_sub(KEY_COL),
+            &mut rows,
+        );
+        for (i, row) in rows.into_iter().enumerate() {
+            let lead = if i == 0 {
+                format!("  {key:14}")
+            } else {
+                " ".repeat(KEY_COL as usize)
+            };
+            let mut spans = vec![Span::styled(lead, Style::default().fg(theme.waiting))];
+            spans.extend(row.spans);
+            lines.push(Line::from(spans));
+        }
+    }
     lines.push(Line::from(""));
     if is_tunnel {
         lines.extend([
@@ -749,23 +974,68 @@ fn split_url_and_token(url: &str) -> (String, Option<&str>) {
     (url.to_string(), None)
 }
 
-fn render_error(frame: &mut Frame, area: Rect, theme: &Theme, mouse: &mut ServeMouse, msg: &str) {
+/// The keys `error_key` handles for this failure, shown before the way out.
+fn error_recovery_keys(mode: ServeMode, transport: Option<TunnelTransport>) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    if mode == ServeMode::Tunnel {
+        keys.push("[P] Pick provider");
+    }
+    if funnel_reset_applies(mode, transport) {
+        keys.push("[R] Reset Funnel");
+    }
+    keys
+}
+
+fn render_error(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    mouse: &mut ServeMouse,
+    message: &str,
+    control_error: Option<&str>,
+    recovery: &[&str],
+) {
     let inner = render_page(frame, area, " Serve failed ", theme.error, theme.error);
-    let [body, keys] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
-        .margin(1)
-        .areas(inner);
+    let rest = ["[S] Force stop", "[Enter] Back to sessions"];
+    const GAP: &str = "    ";
+    let one_line = recovery
+        .iter()
+        .chain(&rest)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(GAP);
+    // Too wide for one row, recovery keys and the way out take a row each.
+    let rows: Vec<String> = if one_line.chars().count() <= inner.width.saturating_sub(2) as usize
+        || recovery.is_empty()
+    {
+        vec![one_line]
+    } else {
+        vec![recovery.join(GAP), rest.join(GAP)]
+    };
+    let [body, keys] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(rows.len() as u16)])
+            .margin(1)
+            .areas(inner);
+    let mut content = Text::from(message);
+    if let Some(error) = control_error {
+        content.lines.push(Line::default());
+        content.lines.push(Line::styled(
+            "Recovery controls unavailable",
+            Style::default().fg(theme.error),
+        ));
+        content.lines.extend(error.lines().map(Line::raw));
+    }
     frame.render_widget(
-        Paragraph::new(msg)
+        Paragraph::new(content)
             .wrap(Wrap { trim: true })
             .style(Style::default().fg(theme.text)),
         body,
     );
-    let keybinds = if error_mentions_tailscale(msg) {
-        "[S] Force-stop daemon    [R] Reset tailscale funnel    [Enter] Close"
-    } else {
-        "[S] Force-stop daemon    [Enter] Close"
-    };
-    centered_line(frame, keys, keybinds, Style::default().fg(theme.dimmed));
+    let hint = Style::default().fg(theme.dimmed);
+    for (i, row) in rows.iter().enumerate() {
+        let line = Rect::new(keys.x, keys.y + i as u16, keys.width, 1);
+        centered_line(frame, line, row, hint);
+    }
     record_hints(frame, mouse, keys);
 }
 
@@ -818,25 +1088,19 @@ mod tests {
     /// bundle must say the endpoint is API-only instead of drawing a code nothing answers.
     #[test]
     fn active_screen_matches_the_dashboard_feature() {
-        let view = ServeView {
-            state: ServeViewState::Active {
-                mode: ServeMode::Local,
-                transport: None,
-                urls: vec![ServeUrl {
-                    label: Some("lan".to_string()),
-                    url: "http://192.168.1.42:8080/?t=abc123def456".to_string(),
-                }],
-                url_index: 0,
-                passphrase: None,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            },
-            pending_passphrase: String::new(),
-            pending_confirm: None,
-            show_help: false,
-            mouse: Default::default(),
-            copied: None,
-        };
+        let view = view(ServeViewState::Active {
+            mode: ServeMode::Local,
+            transport: None,
+            urls: vec![ServeUrl {
+                label: Some("lan".to_string()),
+                url: "http://192.168.1.42:8080/?t=abc123def456".to_string(),
+            }],
+            url_index: 0,
+            passphrase: None,
+            funnel: crate::server::tunnel::FunnelReach::Ours,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
         let mut term = Terminal::new(TestBackend::new(72, 26)).unwrap();
         term.draw(|f| render(&view, f, f.area(), &Theme::default()))
             .unwrap();
@@ -861,24 +1125,24 @@ mod tests {
             .chars()
             .any(|c| ['\u{2588}', '\u{2580}', '\u{2584}'].contains(&c));
         assert_eq!(qr_drawn, cfg!(feature = "web"), "{screen}");
-        for needle in ["Remote API Access", "No dashboard bundle in this build:"] {
+        for needle in ["Remote API access", "No dashboard bundle in this build:"] {
             assert_eq!(
                 screen.contains(needle),
                 !cfg!(feature = "web"),
                 "{needle:?}\n{screen}"
             );
         }
+        assert_eq!(
+            screen.contains("Web dashboard (local)"),
+            cfg!(feature = "web"),
+            "{screen}"
+        );
     }
 
     fn view(state: ServeViewState) -> ServeView {
-        ServeView {
-            state,
-            pending_passphrase: String::new(),
-            pending_confirm: None,
-            show_help: false,
-            mouse: Default::default(),
-            copied: None,
-        }
+        let mut view = ServeView::for_test(state);
+        view.running_persists = Some(true);
+        view
     }
 
     fn draw(view: &ServeView) -> ratatui::buffer::Buffer {
@@ -889,6 +1153,30 @@ mod tests {
         crate::tui::dialogs::test_render::draw(width, 40, |f, _| {
             render(view, f, f.area(), &Theme::default())
         })
+    }
+
+    #[test]
+    fn a_timed_out_provider_card_shows_selection_and_the_retry_hint() {
+        use crate::tui::dialogs::test_render::{find, text};
+        let theme = Theme::default();
+        assert_ne!(theme.accent, theme.title);
+        for (selected, title_color) in [
+            (TunnelTransport::Tailscale, theme.accent),
+            (TunnelTransport::Cloudflare, theme.title),
+        ] {
+            let buf = draw_at(
+                &view(ServeViewState::Confirm {
+                    selected,
+                    tailscale: TransportStatus::TimedOut,
+                    cloudflare: TransportStatus::Ready,
+                    flash: None,
+                }),
+                100,
+            );
+            assert!(text(&buf).contains("Timed out, checking again"));
+            let (x, y) = find(&buf, "Tailscale Funnel");
+            assert_eq!(buf[(x, y)].fg, title_color, "{selected:?}");
+        }
     }
 
     #[test]
@@ -919,6 +1207,7 @@ mod tests {
                 }],
                 url_index: 0,
                 passphrase: Some("correct-horse".to_string()),
+                funnel: crate::server::tunnel::FunnelReach::Ours,
                 opened_at: Instant::now(),
                 log_offset: 0,
             });
@@ -945,6 +1234,7 @@ mod tests {
             }],
             url_index: 0,
             passphrase: None,
+            funnel: crate::server::tunnel::FunnelReach::Ours,
             opened_at: Instant::now(),
             log_offset: 0,
         });
@@ -959,28 +1249,610 @@ mod tests {
         assert_eq!(view.handle_click(0, 0).map(|k| k.code), Some(KeyCode::Esc));
     }
 
+    /// The text drawn in `rect`, rows joined and box borders blanked, so a wrapped sentence matches.
+    fn text_in(buf: &ratatui::buffer::Buffer, rect: Rect) -> String {
+        let rows: Vec<String> = (rect.y..rect.bottom())
+            .map(|y| {
+                (rect.x..rect.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .map(|sym| {
+                        if "│─╭╮╰╯".contains(sym) {
+                            " "
+                        } else {
+                            sym
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn draws_qr(buf: &ratatui::buffer::Buffer) -> bool {
+        buf.content()
+            .iter()
+            .any(|cell| ["\u{2588}", "\u{2580}", "\u{2584}"].contains(&cell.symbol()))
+    }
+
     #[test]
-    fn a_card_click_selects_it_then_confirms_it() {
-        let mut view = view(ServeViewState::ModePicker {
+    fn a_withdrawn_funnel_shows_why_instead_of_a_qr_code() {
+        use crate::server::tunnel::FunnelReach;
+        let loopback = "http://127.0.0.1:8080/?token=t";
+        let funnel = "https://host.tailnet.ts.net/?token=t";
+        let qr = draws_qr;
+        // (Funnel state, the URL serve.url leads with)
+        for (reach, url) in [
+            (FunnelReach::Lost, loopback),
+            (FunnelReach::Unknown, loopback),
+            (FunnelReach::Ours, funnel),
+        ] {
+            let view = view(ServeViewState::Active {
+                mode: ServeMode::Tunnel,
+                transport: Some(TunnelTransport::Tailscale),
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: url.to_string(),
+                }],
+                url_index: 0,
+                passphrase: Some("correct-horse".to_string()),
+                funnel: reach,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            for width in [60, 100] {
+                let buf = draw_at(&view, width);
+                let screen = text_in(&buf, buf.area);
+                let notice = crate::cli::serve::funnel_notice(reach);
+                if let Some(notice) = notice {
+                    assert!(screen.contains(notice), "{reach:?} at {width}: {screen}");
+                }
+                assert_eq!(
+                    screen.contains("via this machine only"),
+                    notice.is_some(),
+                    "{reach:?} at {width}: {screen}"
+                );
+                assert!(screen.contains(url), "{reach:?} at {width}: {screen}");
+                assert_eq!(
+                    qr(&buf),
+                    notice.is_none() && cfg!(feature = "web"),
+                    "{reach:?} at {width}"
+                );
+            }
+        }
+    }
+
+    /// Reattach and a launch open Active through `running`. A read between the daemon's two
+    /// writes (no marker yet, the loopback-only URL) shows the Unknown notice, never a QR
+    /// code for the loopback address.
+    #[test]
+    fn a_half_published_read_opens_active_with_the_unknown_notice() {
+        use crate::server::tunnel::FunnelReach;
+        let loopback = "http://127.0.0.1:8080/?token=t";
+        let view = view(super::super::ServeViewState::running(
+            ServeMode::Tunnel,
+            Some(TunnelTransport::Tailscale),
+            Some("correct-horse".to_string()),
+            vec![ServeUrl {
+                label: None,
+                url: loopback.to_string(),
+            }],
+            FunnelReach::Ours,
+            0,
+        ));
+        let notice = crate::cli::serve::funnel_notice(FunnelReach::Unknown).unwrap();
+        for width in [60, 100] {
+            let buf = draw_at(&view, width);
+            let screen = text_in(&buf, buf.area);
+            assert!(screen.contains(notice), "at {width}: {screen}");
+            assert!(screen.contains(loopback), "at {width}: {screen}");
+            assert!(!draws_qr(&buf), "at {width}: a QR for the loopback URL");
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_funnel_restart_says_it_takes_the_link_back() {
+        use super::super::{RestartProbe, TokenWindow};
+        use crate::server::tunnel::FunnelReach;
+        let back = "The Funnel link comes back only if no other server holds it; otherwise the Daemon stops and says why.";
+        let tunnel = |on_funnel| RestartProbe {
+            on_funnel,
+            persists: true,
+            local_token: TokenWindow::Reused,
+            ..RestartProbe::default()
+        };
+        // (Funnel state, URL, the restart takes the Funnel path, says the link comes back)
+        let cases = [
+            (
+                FunnelReach::Lost,
+                "http://127.0.0.1:8080/?token=t",
+                true,
+                true,
+            ),
+            (
+                FunnelReach::Unknown,
+                "http://127.0.0.1:8080/?token=t",
+                true,
+                true,
+            ),
+            // A restart onto Cloudflare opens a new link, as it does with the Funnel ours.
+            (
+                FunnelReach::Lost,
+                "http://127.0.0.1:8080/?token=t",
+                false,
+                false,
+            ),
+            (
+                FunnelReach::Ours,
+                "https://host.tailnet.ts.net/?token=t",
+                true,
+                false,
+            ),
+        ];
+        for (reach, url, on_funnel, says_back) in cases {
+            let case = format!("{reach:?} on_funnel={on_funnel}");
+            let mut view = view(ServeViewState::Active {
+                mode: ServeMode::Tunnel,
+                transport: Some(TunnelTransport::Tailscale),
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: url.to_string(),
+                }],
+                url_index: 0,
+                passphrase: Some("correct-horse".to_string()),
+                funnel: reach,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            view.restart_probe = tunnel(on_funnel);
+            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
+            for width in [60, 80, 120] {
+                let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, theme| {
+                    render(&view, f, f.area(), theme)
+                });
+                let footer = text_in(&buf, Rect::new(0, 17, width, 7));
+                assert!(
+                    footer.ends_with("Any other key cancels."),
+                    "{case} at {width}: {footer}"
+                );
+                assert_eq!(
+                    footer.contains(back),
+                    says_back,
+                    "{case} at {width}: {footer}"
+                );
+                assert_eq!(
+                    footer.contains("re-scan"),
+                    !on_funnel,
+                    "{case} at {width}: {footer}"
+                );
+            }
+            let ServeViewState::Active { urls, .. } = &view.state else {
+                unreachable!()
+            };
+            let help = restart_help(RestartEffect::of(
+                ServeMode::Tunnel,
+                urls,
+                reach,
+                &view.restart_probe,
+                view.running_persists,
+            ));
+            assert_eq!(
+                help.contains("takes the Funnel link back if no other server holds it"),
+                says_back,
+                "{case}: {help}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_and_passphrase_copy_say_what_happens_to_devices() {
+        use super::super::{RestartProbe, TokenWindow};
+        use PendingConfirm::{NewPassphrase as G, Restart as R};
+        use ServeMode::{Local, Tunnel};
+        let lan = "http://192.168.1.42:8080/?token=t";
+        let loopback = "http://127.0.0.1:8080/?token=t";
+        let funnel = "https://host.tailnet.ts.net/?token=t";
+        let named = "https://aoe.example.com/?token=t";
+        let quick = "https://a-b-c.trycloudflare.com/?token=t";
+        let kept = "Devices stay signed in; agents keep running";
+        let link = "The link changes: re-scan and sign in again.";
+        let rescan = "The link changes: re-scan it.";
+        let moved = (
+            format!("Agents keep running. {link}"),
+            "new link, sign in again; agents keep running".to_string(),
+        );
+        let stays = (format!("{kept}."), kept.to_string());
+        let signs_out = (
+            "Every Device signs out; agents keep running.".to_string(),
+            "every Device signs out; agents keep running".to_string(),
+        );
+        let unknown = (
+            "Devices may have to sign in again; agents keep running.".to_string(),
+            "Devices may have to sign in again; agents keep running".to_string(),
+        );
+        let local_moved = (format!("{kept}. {rescan}"), format!("new link; {kept}"));
+        let on = Some(true);
+        // What the next start does: (takes the Funnel path, port it reuses (None = random),
+        // still has the link's LAN address, inherits AOE_SERVE_PASSPHRASE, persist_sessions,
+        // mints a new token).
+        let probe =
+            |on_funnel, port, same_host: bool, local_passphrase, persists, renews| RestartProbe {
+                on_funnel,
+                persists,
+                port,
+                local_hosts: vec![
+                    if same_host {
+                        "192.168.1.42"
+                    } else {
+                        "10.0.0.7"
+                    }
+                    .to_string(),
+                    "localhost".to_string(),
+                ],
+                local_passphrase,
+                local_token: if renews {
+                    TokenWindow::Renews
+                } else {
+                    TokenWindow::Reused
+                },
+                named_host: None,
+            };
+        let tunnel = |on_funnel, persists| probe(on_funnel, None, true, false, persists, false);
+        // (mode, url, next start, running daemon's persist_sessions (None = reattached), key
+        //  pressed once, confirm after the first sentence, help R)
+        let cases = [
+            // Without a passphrase, Local signs in with the stable token in the link, so only
+            // the link itself can change.
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, false, false, false),
+                None,
+                R,
+                stays.clone(),
+            ),
+            // In the token's last hour the confirm is exact, but a standing help screen can't be.
+            (
+                Local,
+                lan,
+                RestartProbe {
+                    local_token: TokenWindow::Boundary,
+                    ..probe(false, Some(8080), true, false, false, false)
+                },
+                None,
+                R,
+                (format!("{kept}."), format!("link may change; {kept}")),
+            ),
+            // A CLI-started Local daemon on another port, or no saved port, moves the link.
+            (
+                Local,
+                lan,
+                probe(false, Some(51234), true, false, false, false),
+                None,
+                R,
+                local_moved.clone(),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, None, true, false, true, false),
+                on,
+                R,
+                local_moved.clone(),
+            ),
+            // The interface lost its address: the old host's cookie is never sent again.
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), false, false, true, false),
+                on,
+                R,
+                (
+                    format!("Agents keep running. {rescan}"),
+                    "new link; agents keep running".to_string(),
+                ),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), false, true, true, false),
+                on,
+                R,
+                moved.clone(),
+            ),
+            // The restart binds 0.0.0.0, so a loopback link survives with its LAN host gone.
+            (
+                Local,
+                loopback,
+                probe(false, Some(8080), false, false, true, false),
+                on,
+                R,
+                stays.clone(),
+            ),
+            (
+                Local,
+                loopback,
+                probe(false, Some(51234), false, false, true, false),
+                on,
+                R,
+                local_moved.clone(),
+            ),
+            // A Local daemon behind AOE_SERVE_PASSPHRASE has LAN Devices sign in, so the same
+            // host and port keep them only when the sign-ins persist.
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, true, false, false),
+                on,
+                R,
+                signs_out.clone(),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, true, true, false),
+                Some(false),
+                R,
+                signs_out.clone(),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, true, true, false),
+                None,
+                R,
+                unknown.clone(),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, true, true, false),
+                on,
+                R,
+                stays.clone(),
+            ),
+            // The cookie isn't scoped by port, so a new port loses only what persistence loses.
+            (
+                Local,
+                lan,
+                probe(false, None, true, true, false, false),
+                on,
+                R,
+                (
+                    format!("Every Device signs out; agents keep running. {rescan}"),
+                    "new link; every Device signs out; agents keep running".to_string(),
+                ),
+            ),
+            // A Local daemon never refreshes serve.token, so a restart a day on mints a new
+            // one: a token-only Device's cookie stops matching, while a passphrase sign-in
+            // still lets it in.
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, false, true, true),
+                on,
+                R,
+                (
+                    format!("Agents keep running. {rescan}"),
+                    "new link; agents keep running".to_string(),
+                ),
+            ),
+            (
+                Local,
+                lan,
+                probe(false, Some(8080), true, true, true, true),
+                on,
+                R,
+                local_moved,
+            ),
+            (Tunnel, funnel, tunnel(true, true), on, R, stays.clone()),
+            // Tailscale went away (or Cloudflare was picked): the restart opens a quick tunnel.
+            (Tunnel, funnel, tunnel(false, true), on, R, moved.clone()),
+            // spawn_daemon never re-creates a named tunnel, whether or not Funnel replaces it.
+            (Tunnel, named, tunnel(false, true), on, R, moved.clone()),
+            (Tunnel, named, tunnel(true, true), on, R, moved.clone()),
+            // A recorded named tunnel is replayed, so its link stays whatever Funnel does.
+            (
+                Tunnel,
+                named,
+                RestartProbe {
+                    named_host: Some("aoe.example.com".to_string()),
+                    ..tunnel(false, true)
+                },
+                on,
+                R,
+                stays.clone(),
+            ),
+            (
+                Tunnel,
+                quick,
+                RestartProbe {
+                    named_host: Some("aoe.example.com".to_string()),
+                    ..tunnel(true, true)
+                },
+                on,
+                R,
+                moved.clone(),
+            ),
+            (Tunnel, quick, tunnel(false, true), on, R, moved.clone()),
+            (
+                Tunnel,
+                funnel,
+                tunnel(true, false),
+                on,
+                R,
+                signs_out.clone(),
+            ),
+            // Logins the running daemon held only in memory are gone, whatever the next start reads.
+            (
+                Tunnel,
+                funnel,
+                tunnel(true, true),
+                Some(false),
+                R,
+                signs_out,
+            ),
+            // A reattached daemon's persistence is unknown.
+            (Tunnel, funnel, tunnel(true, true), None, R, unknown),
+            (
+                Tunnel,
+                funnel,
+                tunnel(true, true),
+                on,
+                G,
+                ("Every Device signs out.".to_string(), kept.to_string()),
+            ),
+            (
+                Tunnel,
+                quick,
+                tunnel(false, true),
+                on,
+                G,
+                (format!("Every Device signs out. {link}"), String::new()),
+            ),
+        ];
+        let theme = crate::tui::styles::load_theme("empire");
+        for (mode, url, probe, running, key, (effects, help_restart)) in cases {
+            let case = format!("{mode:?} {url} {probe:?} running={running:?} {key:?}");
+            let mut view = view(ServeViewState::Active {
+                mode,
+                transport: None,
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: url.to_string(),
+                }],
+                url_index: 0,
+                passphrase: (mode == Tunnel).then(|| "correct-horse".to_string()),
+                funnel: crate::server::tunnel::FunnelReach::Ours,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            view.restart_probe = probe;
+            view.running_persists = running;
+            view.pending_confirm = Some((key, Instant::now()));
+            let first = match key {
+                G => "Press G again for a new passphrase.",
+                R => "Press R again to restart.",
+            };
+            // 60 columns wraps the longest confirm onto a third footer row.
+            for width in [60, 80, 120] {
+                let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, theme| {
+                    render(&view, f, f.area(), theme)
+                });
+                let footer = text_in(&buf, Rect::new(0, 21, width, 3));
+                assert_eq!(
+                    footer,
+                    format!("{first} {effects} Any other key cancels."),
+                    "{case} at {width}"
+                );
+                let (x, y) = crate::tui::dialogs::test_render::find(&buf, first);
+                assert_eq!(buf[(x, y)].fg, theme.waiting, "{case}");
+                let (x, y) = crate::tui::dialogs::test_render::find(&buf, "cancels.");
+                assert_eq!(buf[(x, y)].fg, theme.dimmed, "{case}");
+            }
+
+            if help_restart.is_empty() {
+                continue;
+            }
+            view.pending_confirm = None;
+            view.show_help = true;
+            let buf = crate::tui::dialogs::test_render::draw(80, 24, |f, theme| {
+                render(&view, f, f.area(), theme)
+            });
+            let help = text_in(
+                &buf,
+                centered_rect(
+                    Rect::new(0, 0, 80, 24),
+                    72,
+                    if mode == Tunnel { 20 } else { 15 },
+                ),
+            );
+            for want in [
+                format!("R Restart the Daemon ({help_restart})"),
+                "Esc / q Close this view (the Daemon keeps running)".to_string(),
+                "Press any key to close".to_string(),
+            ] {
+                assert!(help.contains(&want), "{case}: {want:?}\n{help}");
+            }
+            // A wrapped description continues under its own column, not under the key.
+            let (desc_x, desc_y) =
+                crate::tui::dialogs::test_render::find(&buf, "Restart the Daemon");
+            let cell = |x: u16| buf[(x, desc_y + 1)].symbol().trim().to_string();
+            let wrapped =
+                crate::tui::dialogs::test_render::find(&buf, "Stop the Daemon").1 > desc_y + 1;
+            assert!(
+                !wrapped || (cell(desc_x - 1).is_empty() && !cell(desc_x).is_empty()),
+                "{case}\n{help}"
+            );
+            assert_eq!(
+                help.contains("G New passphrase (signs every Device out)"),
+                mode == Tunnel,
+                "{case}\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn card_clicks_select_by_arrow_then_confirm_and_footers_match_their_keys() {
+        let picker = ServeViewState::ModePicker {
             selected: ServeMode::Local,
             tunnel_available: true,
             local_available: true,
             flash: None,
-        });
-        let buf = draw(&view);
-        let (x, y) = crate::tui::dialogs::test_render::find(&buf, "Internet (HTTPS)");
-        assert_eq!(
-            view.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('l'))
-        );
-        view.handle_key(KeyEvent::from(KeyCode::Char('l')));
-        draw(&view);
-        assert_eq!(
-            view.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Enter)
-        );
-        let buf = draw(&view);
-        let (x, y) = crate::tui::dialogs::test_render::find(&buf, "[Esc] cancel");
-        assert_eq!(view.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
+        };
+        let providers = ServeViewState::Confirm {
+            selected: TunnelTransport::Cloudflare,
+            tailscale: TransportStatus::Ready,
+            cloudflare: TransportStatus::Ready,
+            flash: None,
+        };
+        for (state, card, arrow, footer, hints) in [
+            (
+                picker,
+                "Internet (HTTPS)",
+                KeyCode::Right,
+                "[←/→] choose  [Enter] continue  [Esc] cancel",
+                vec![("[Enter]", KeyCode::Enter), ("[Esc]", KeyCode::Esc)],
+            ),
+            (
+                providers,
+                "Tailscale Funnel",
+                KeyCode::Left,
+                "[←/→] choose  [T] Tailscale  [C] Cloudflare  [Enter] start  [Esc] cancel",
+                vec![
+                    ("[T]", KeyCode::Char('T')),
+                    ("[C]", KeyCode::Char('C')),
+                    ("[Enter]", KeyCode::Enter),
+                    ("[Esc]", KeyCode::Esc),
+                ],
+            ),
+        ] {
+            let mut view = view(state);
+            let buf = draw(&view);
+            crate::tui::dialogs::test_render::find(&buf, footer);
+            for (hint, code) in hints {
+                let (x, y) = crate::tui::dialogs::test_render::find(&buf, hint);
+                assert_eq!(
+                    view.handle_click(x, y).map(|k| k.code),
+                    Some(code),
+                    "{hint}"
+                );
+            }
+            let (x, y) = crate::tui::dialogs::test_render::find(&buf, card);
+            assert_eq!(
+                view.handle_click(x, y).map(|k| k.code),
+                Some(arrow),
+                "{card}"
+            );
+            view.handle_key(KeyEvent::from(arrow));
+            draw(&view);
+            assert_eq!(
+                view.handle_click(x, y).map(|k| k.code),
+                Some(KeyCode::Enter),
+                "{card}"
+            );
+        }
     }
 }

@@ -3,7 +3,7 @@
 use rusqlite::{params, OptionalExtension};
 use tracing::warn;
 
-use super::{decode, logged, EventStore};
+use super::{decode_logged, logged, EventStore};
 use crate::acp::state::{Event, RateLimitInfo, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
@@ -37,8 +37,36 @@ impl EventStore {
             .optional()
             .ok()
             .flatten()?;
-        match decode(&json)? {
+        match decode_logged(&json, session_id, "latest_rate_limit_event")? {
             Event::RateLimit { info } => Some((info, created_at)),
+            _ => None,
+        }
+    }
+
+    /// The newest startup error and its recorded time (epoch ms), unless a session
+    /// assignment followed it: an assigned worker got past login.
+    pub fn unassigned_startup_error(&self, session_id: &str) -> Option<(String, i64)> {
+        let (json, created_at, assigned): (String, i64, bool) = self
+            .conn()
+            .query_row(
+                "SELECT event_json, created_at, EXISTS(
+                     SELECT 1 FROM acp_events a
+                     WHERE a.session_id = ?1 AND a.seq > e.seq
+                       AND a.discriminant = 'AcpSessionAssigned')
+                 FROM acp_events e
+                 WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
+                 ORDER BY e.seq DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        if assigned {
+            return None;
+        }
+        match decode_logged(&json, session_id, "unassigned_startup_error")? {
+            Event::AgentStartupError { message, .. } => Some((message, created_at)),
             _ => None,
         }
     }
@@ -61,10 +89,12 @@ impl EventStore {
                 None
             });
         let (anchor_seq, info, recorded_at_ms) = match latest_rate_limit {
-            Some((seq, json, created_at)) => match decode(&json) {
-                Some(Event::RateLimit { info }) => (seq, Some(info), created_at),
-                _ => (seq, None, created_at),
-            },
+            Some((seq, json, created_at)) => {
+                match decode_logged(&json, session_id, "rate_limit_park") {
+                    Some(Event::RateLimit { info }) => (seq, Some(info), created_at),
+                    _ => (seq, None, created_at),
+                }
+            }
             // Retention may have pruned the `RateLimit` row while its stop survives.
             None => conn
                 .query_row(
@@ -150,16 +180,17 @@ impl EventStore {
             session_id,
         )
         .flatten()?;
-        let (text, attachments) = match decode(&prompt_json)? {
-            Event::UserPromptSent {
-                text, attachments, ..
-            } => (text, attachments),
-            // The agent received only the assembled markdown.
-            Event::UserDiffCommentsPrompt {
-                assembled_markdown, ..
-            } => (assembled_markdown, Vec::new()),
-            _ => return None,
-        };
+        let (text, attachments) =
+            match decode_logged(&prompt_json, session_id, "rate_limited_turn_prompt")? {
+                Event::UserPromptSent {
+                    text, attachments, ..
+                } => (text, attachments),
+                // The agent received only the assembled markdown.
+                Event::UserDiffCommentsPrompt {
+                    assembled_markdown, ..
+                } => (assembled_markdown, Vec::new()),
+                _ => return None,
+            };
         let terminator: Option<String> = logged(
             conn.query_row(
                 "SELECT event_json FROM acp_events
@@ -177,7 +208,9 @@ impl EventStore {
             session_id,
         )
         .flatten();
-        match terminator.and_then(|json| decode(&json)) {
+        match terminator
+            .and_then(|json| decode_logged(&json, session_id, "rate_limited_turn_prompt"))
+        {
             Some(Event::Stopped { reason }) if reason == "rate_limited" => {
                 Some((text, attachments))
             }
@@ -438,12 +471,7 @@ mod tests {
             ("bare park", vec![], true, false),
             (
                 "failed resume",
-                vec![
-                    auto_resume(),
-                    Event::AgentStartupError {
-                        message: "spawn failed".into(),
-                    },
-                ],
+                vec![auto_resume(), Event::startup_error("spawn failed")],
                 true,
                 false,
             ),
@@ -538,6 +566,7 @@ mod tests {
             size: 42,
         };
         let with_attachment = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "look at this".into(),
             attachments: vec![attachment.clone()],
@@ -662,9 +691,7 @@ mod tests {
                 rate_limit_event(0),
                 stopped("rate_limited"),
                 auto_resume(),
-                Event::AgentStartupError {
-                    message: "boom".into(),
-                },
+                Event::startup_error("boom"),
             ],
         );
         assert_eq!(streak(), 1, "a resume whose spawn failed spends nothing");
@@ -802,7 +829,10 @@ mod tests {
 
     #[test]
     fn interrupted_agent_turn_needs_agent_work_and_no_prompt() {
-        let chunk = || Event::AgentMessageChunk { text: "x".into() };
+        let chunk = || Event::AgentMessageChunk {
+            text: "x".into(),
+            message_id: None,
+        };
         let diff_comments = || Event::UserDiffCommentsPrompt {
             intro: String::new(),
             outro: String::new(),

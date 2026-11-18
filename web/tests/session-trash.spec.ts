@@ -145,8 +145,10 @@ test.describe("Multi-session workspace trash", () => {
       .locator('[data-testid="stop-session-dialog"]')
       .getByRole("button", { name: /^Stop$/ })
       .click();
+    // Both gamma sessions are stopped, so Start asks which one; the second proves it is not the first.
     await menu(gamma, "start");
-    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["stop sess-b", "start sess-c"]);
+    await page.locator('[data-testid="sidebar-context-menu-start-target"]').nth(1).click();
+    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["stop sess-b", "start sess-d"]);
 
     const dialog = await openDeleteDialogFromRow(page, gamma);
     await expect(affected(dialog).list).not.toContainText("sess-a");
@@ -268,6 +270,51 @@ test.describe("Empty Trash", () => {
     await expect(trashToggle(page)).toHaveCount(0, { timeout: 10_000 });
   });
 
+  test("a Busy workspace stays in Trash after another is purged, with retry guidance", async ({ page }) => {
+    const handle = await installTrashMocks(
+      page,
+      [
+        { id: "sess-a", branch: "feat/a", mainRepoPath: "/tmp/sess-a", trashed: true },
+        { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
+      ],
+      { busyDeleteIds: ["sess-b"] },
+    );
+    await page.goto("/");
+    await openTrash(page, 2);
+
+    const dialog = await confirmEmptyTrash(page);
+    await dialog.locator('[data-testid="empty-trash-confirm"]').click();
+
+    await expect(page.getByRole("alert")).toContainText("busy with another operation", { timeout: 10_000 });
+    await expect.poll(() => [...handle.deletedIds], { timeout: 10_000 }).toEqual(["sess-a"]);
+    expect(handle.deleteBodies.length).toBe(2);
+    await expect(trashToggle(page)).toHaveCount(1, { timeout: 10_000 });
+  });
+
+  test("Busy and a failed workspace both keep their rows and the toast names both", async ({ page }) => {
+    const handle = await installTrashMocks(
+      page,
+      [
+        { id: "sess-a", branch: "feat/a", mainRepoPath: "/tmp/sess-a", trashed: true },
+        { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
+      ],
+      { failDeleteIds: ["sess-a"], busyDeleteIds: ["sess-b"] },
+    );
+    await page.goto("/");
+    await openTrash(page, 2);
+
+    const dialog = await confirmEmptyTrash(page);
+    await dialog.locator('[data-testid="empty-trash-confirm"]').click();
+
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("could not be deleted", { timeout: 10_000 });
+    await expect(alert).toContainText("busy with another operation");
+    expect(handle.deletedIds).toEqual([]);
+    expect(handle.deleteBodies.length).toBe(2);
+    await expect(trashToggle(page)).toHaveCount(1, { timeout: 10_000 });
+    await openTrash(page, 2);
+  });
+
   test("a partial failure keeps the failed workspace in Trash and toasts one summary (#3167)", async ({ page }) => {
     const handle = await installTrashMocks(
       page,
@@ -318,4 +365,38 @@ test.describe("Delete active session", () => {
     await expect(page).not.toHaveURL(/\/session\/sess-active/, { timeout: 10_000 });
     await expect(row).toHaveCount(0, { timeout: 10_000 });
   });
+});
+
+test("mixed workspace recovery targets only its unfinished Trash member", async ({ page }) => {
+  const shared = { projectPath: "/tmp/mixed-recovery", branch: "main", groupPath: "/tmp" };
+  const handle = await installTrashMocks(
+    page,
+    [
+      {
+        ...shared,
+        id: "mixed-pending",
+        title: "pending member",
+        trashed: true,
+        pendingTrash: true,
+      },
+      { ...shared, id: "mixed-live", title: "live member", trashed: false },
+    ],
+    { groupAxis: true },
+  );
+  await page.goto("/session/mixed-live");
+  const live = page.getByRole("navigation", { name: "Sessions sidebar" }).locator('a[href="/session/mixed-live"]');
+  await expect(live).toBeVisible();
+  await openTrash(page);
+  const pending = trashRows(page).filter({ hasText: "pending member" });
+  await expect(pending).toBeVisible();
+  await expect(trashRows(page).filter({ hasText: "live member" })).toHaveCount(0);
+  await pending.getByTestId("sidebar-trash-retry").click();
+  await expect.poll(() => handle.trashedIds).toEqual(["mixed-pending"]);
+  await expect(pending.getByTestId("sidebar-trash-retry")).toBeEnabled();
+  await expect(live).toBeVisible();
+  await expect(page).toHaveURL(/\/session\/mixed-live/);
+  expect(handle.restoredIds).toEqual([]);
+  expect(handle.deletedIds).toEqual([]);
+  await expect(pending.getByTestId("sidebar-trash-forget")).toHaveCount(0);
+  await expect(page).toHaveURL(/\/session\/mixed-live/);
 });

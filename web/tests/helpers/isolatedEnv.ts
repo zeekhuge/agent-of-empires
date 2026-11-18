@@ -1,6 +1,4 @@
-// The live daemon inherits process.env, so any variable naming config, data, or credentials would point it at
-// real agent state. Path-shaped names are dropped wholesale, a few needed ones are kept, and host state under
-// unsuffixed names is dropped or pinned by name (#3657). isolatedEnv.test.ts enforces the contract against src/.
+// Keep daemon subprocesses and private test controls inside the fixture namespace.
 
 import { join } from "node:path";
 
@@ -35,22 +33,35 @@ export const HOST_STATE_VARS = new Set([
   // Discovery must not prefer a host endpoint over the private daemon.
   "AOE_DAEMON_TOKEN",
   "AOE_DAEMON_URL",
+  // Browser origin used to resolve plugin-relative links. A host value would
+  // point the private daemon's own navigation at a host dashboard.
+  "AOE_DASHBOARD_URL",
   // A host passphrase would let discovery log in against a host daemon's
   // session store instead of the private one the harness spawned.
   "AOE_DAEMON_PASSPHRASE",
+  // A host opt-out would make the harness's CLI calls fail instead of starting
+  // the private daemon.
+  "AOE_NO_AUTOSTART",
   // Private fixture files and subprocess controls cannot come from the host.
   "AOE_E2E_INPUT_BARRIER",
+  "AOE_E2E_RUNTIME_STATE",
   "AOE_E2E_PARTIAL_FRAME_FILE",
   "AOE_E2E_PROMPT_COMPLETED_FILE",
   "AOE_E2E_STORAGE_LOCK_CONTENDED",
+  "AOE_PROJECT_FIFO_TEST_CHILD",
+  "AOE_PROJECT_FIFO_TEST_ENTERED",
+  "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE",
   "AOE_PRIME_CENSUS_CHILD",
   "AOE_RUNNER_EXPIRY_CHILD",
   "AOE_TUI_TEST_CHILD",
   "AOE_TUI_TEST_ENTERED",
+  "AOE_UDS_UMASK_TEST_CHILD",
+  "AOE_UDS_UMASK_TEST_ENTERED",
   "AOE_GITHUB_CLONE_BASE", // redirects plugin clones at a host path or tree
   "AOE_OPEN_URL_TO", // appends every URL the TUI opens to a host file
   "AOE_SERVE_INSTANCE_ID", // identifies a host daemon process as this one
   "AOE_SERVE_PASSPHRASE", // host credential for the daemon's own auth
+  "AOE_SERVE_PORT", // would move the private daemon off the port the harness probes
   // Names one launch's publication. The launch routes its own value into the
   // pane, so a host shell exporting it would only make a hook or an
   // `extract-session-id` call read a launch that is not this run's.
@@ -70,11 +81,15 @@ export const HOST_STATE_VARS = new Set([
   "AOE_OMP_LAUNCH_ID",
   "TMUX",
   "TMUX_PANE",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "INVOCATION_ID",
+  "NOTIFY_SOCKET", // the host service manager's notification endpoint
   // Re-pinned to the private socket by spawnAoeServe.
+  "DBUS_SESSION_BUS_ADDRESS",
   "AOE_TMUX_SOCKET",
 ]);
 
-/** Kept path variables: toolchain and system locations. XDG_RUNTIME_DIR names host sockets, not data. */
+/** Kept path variables name toolchain and system locations, never host sockets. */
 export const INHERITED_PATH_VARS = new Set([
   "CARGO_HOME",
   "DYLD_FALLBACK_LIBRARY_PATH",
@@ -82,7 +97,6 @@ export const INHERITED_PATH_VARS = new Set([
   "LD_LIBRARY_PATH",
   "RUSTUP_HOME",
   "SSL_CERT_DIR",
-  "XDG_RUNTIME_DIR",
 ]);
 
 /** Pinned rather than dropped, since git falls back to /etc/gitconfig and $HOME/.gitconfig; keeps daemon writes in the test home. */
@@ -90,6 +104,8 @@ export function pinnedVars(paths: IsolatedPaths): Record<string, string> {
   return {
     GIT_CONFIG_GLOBAL: join(paths.home, ".gitconfig"),
     GIT_CONFIG_SYSTEM: "/dev/null",
+    XDG_RUNTIME_DIR: join(paths.home, "runtime"),
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null",
   };
 }
 

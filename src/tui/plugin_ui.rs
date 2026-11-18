@@ -1,19 +1,26 @@
 //! Pure selectors for rendering the daemon's plugin UI-state snapshot in the
-//! native TUI (#2402), mirroring `web/src/lib/pluginUi.ts` narrowed to what a
-//! terminal can render: `StatusBar` / `DetailBadge` text, `Notification` toasts,
-//! `Pane` / `HomePane` blocks in a toggleable overlay (#2467), and `RowColumn`
-//! text on remote-home rows (#2948). Icons, tooltips, hrefs and the
-//! `Card`/`RowBadge`/`SortKey`/`FilterFacet` slots have no TUI surface.
+//! native TUI (#2402), mirroring `web/src/lib/pluginUi.ts` but narrowed to what
+//! a terminal can render: structured-view `StatusBar` / `DetailBadge` text,
+//! `Notification` toasts, and `Pane` / `HomePane` blocks in a toggleable
+//! overlay (#2467); session-scoped `RowColumn` text and `RowBadge` labels,
+//! including itemized badges, in both home session lists; and `SortKey`
+//! ordering in the remote-home picker. Icon glyphs are omitted; tooltips are
+//! fallback labels for icon-only badges. Other slots have no native TUI surface.
 //!
 //! Side-effect-free, so the render layer can borrow the snapshot and the
 //! filtering / tone-mapping is unit-testable without a daemon.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use aoe_plugin_api::UiSlot;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use crate::plugin::ui_state::{Notification, Tone, UiEntry, UiSnapshot};
+use crate::plugin::ui_state::{
+    BadgePresentation, Notification, SortValue, Tone, UiEntry, UiSnapshot,
+};
 use crate::tui::styles::Theme;
 
 /// Global entries for `slot`: those a plugin pushed without a `session_id`.
@@ -77,13 +84,147 @@ pub fn entry_tone(entry: &UiEntry) -> Option<Tone> {
         .and_then(|v| serde_json::from_value::<Tone>(v.clone()).ok())
 }
 
-/// This session's `RowColumn` cells as `(text, tone)`, in snapshot order
-/// (#2948). One session can carry several, one per plugin, rendered side by
-/// side. Entries with no renderable text drop out; `tooltip` has no surface.
-pub fn row_column_cells(snapshot: &UiSnapshot, session_id: &str) -> Vec<(String, Option<Tone>)> {
-    session_entries(snapshot, UiSlot::RowColumn, session_id)
-        .filter_map(|e| entry_text(e).map(|t| (t.to_string(), entry_tone(e))))
+/// A plugin's `sort-key`: which `row-column` to order by, and which way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortSpec {
+    pub plugin_id: String,
+    pub entry_id: String,
+    pub label: String,
+    column: String,
+    pub descending: bool,
+}
+
+/// Global `SortKey` entries in snapshot order. Entries missing a label or
+/// column are skipped; direction defaults to ascending.
+pub fn sort_specs(snapshot: &UiSnapshot) -> Vec<SortSpec> {
+    let text = |e: &UiEntry, key: &str| {
+        e.payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    global_entries(snapshot, UiSlot::SortKey)
+        .filter_map(|e| {
+            Some(SortSpec {
+                plugin_id: e.plugin_id.clone(),
+                entry_id: e.id.clone(),
+                label: text(e, "label")?,
+                column: text(e, "column")?,
+                descending: e.payload.get("direction").and_then(Value::as_str) == Some("desc"),
+            })
+        })
         .collect()
+}
+
+/// `session_id` to the referenced `row-column`'s `sort_value`. Sessions without
+/// a finite number or string are absent, and sink in [`compare_sort_values`].
+pub fn sort_values<'a>(snapshot: &'a UiSnapshot, spec: &SortSpec) -> HashMap<&'a str, SortValue> {
+    snapshot
+        .entries
+        .iter()
+        .filter(|e| {
+            e.slot == UiSlot::RowColumn && e.plugin_id == spec.plugin_id && e.id == spec.column
+        })
+        .filter_map(|e| {
+            let value = match e.payload.get("sort_value")? {
+                Value::Number(n) => SortValue::Number(n.as_f64().filter(|f| f.is_finite())?),
+                Value::String(s) => SortValue::String(s.clone()),
+                _ => return None,
+            };
+            Some((e.session_id.as_deref()?, value))
+        })
+        .collect()
+}
+
+/// Missing values sink in both directions; numbers sort before strings when
+/// mixed.
+pub fn compare_sort_values(
+    a: Option<&SortValue>,
+    b: Option<&SortValue>,
+    descending: bool,
+) -> Ordering {
+    let ord = match (a, b) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (Some(SortValue::Number(x)), Some(SortValue::Number(y))) => x.total_cmp(y),
+        (Some(SortValue::String(x)), Some(SortValue::String(y))) => x.cmp(y),
+        (Some(SortValue::Number(_)), Some(SortValue::String(_))) => Ordering::Less,
+        (Some(SortValue::String(_)), Some(SortValue::Number(_))) => Ordering::Greater,
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// Session-scoped `RowColumn` text and `RowBadge` labels, including itemized
+/// badges. Icon-only badges use their tooltip; unlabeled icons stay omitted.
+pub fn session_row_statuses<'a>(
+    snapshot: &'a UiSnapshot,
+    session_id: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, Option<Tone>, BadgePresentation)> + Clone {
+    snapshot
+        .entries
+        .iter()
+        .filter(move |entry| {
+            entry.session_id.as_deref() == Some(session_id)
+                && matches!(entry.slot, UiSlot::RowBadge | UiSlot::RowColumn)
+        })
+        .flat_map(|entry| {
+            let items = entry.payload.get("items").and_then(Value::as_array);
+            let item_statuses =
+                items
+                    .into_iter()
+                    .flat_map(|items| items.iter())
+                    .filter_map(move |item| {
+                        let text = item
+                            .get("text")
+                            .or_else(|| item.get("tooltip"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())?;
+                        let tone = item
+                            .get("tone")
+                            .and_then(|value| serde_json::from_value(value.clone()).ok());
+                        let presentation = row_badge_presentation(item, item.get("text").is_some());
+                        Some((entry.plugin_id.as_str(), text, tone, presentation))
+                    });
+            let fallback = std::iter::once(entry)
+                .filter(move |_| items.is_none())
+                .filter_map(|entry| {
+                    let label = entry_text(entry);
+                    let text = label.or_else(|| {
+                        (entry.slot == UiSlot::RowBadge)
+                            .then(|| entry.payload.get("tooltip").and_then(Value::as_str))
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                    })?;
+                    let presentation = if entry.slot == UiSlot::RowBadge {
+                        row_badge_presentation(&entry.payload, label.is_some())
+                    } else {
+                        BadgePresentation::Text
+                    };
+                    Some((
+                        entry.plugin_id.as_str(),
+                        text,
+                        entry_tone(entry),
+                        presentation,
+                    ))
+                });
+            item_statuses.chain(fallback)
+        })
+}
+
+fn row_badge_presentation(payload: &Value, uses_text: bool) -> BadgePresentation {
+    if uses_text && payload.get("presentation").and_then(Value::as_str) == Some("glyph") {
+        BadgePresentation::Glyph
+    } else {
+        BadgePresentation::Text
+    }
 }
 
 /// Map a tone to a foreground style against the active theme. `None` renders
@@ -771,6 +912,74 @@ mod tests {
         // session_id / body omitted on the wire (skip_serializing_if) must
         // still decode, not error.
         let snap = snapshot(
+            json!([{
+                "plugin_id": "p",
+                "slot": "status-bar",
+                "id": "x",
+                "payload": {"text": "ok", "tone": "success"}
+            }]),
+            json!([{"seq": 1, "plugin_id": "p", "tone": "info", "title": "hi"}]),
+        );
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries[0].session_id.is_none());
+        assert!(snap.notifications[0].body.is_none());
+    }
+
+    #[test]
+    fn global_entries_exclude_per_session() {
+        let snap = snapshot(
+            json!([
+                {"plugin_id": "p", "slot": "status-bar", "id": "g", "payload": {"text": "global"}},
+                {"plugin_id": "p", "slot": "status-bar", "id": "s", "session_id": "sess-1", "payload": {"text": "scoped"}}
+            ]),
+            json!([]),
+        );
+        let got: Vec<&str> = global_entries(&snap, UiSlot::StatusBar)
+            .filter_map(entry_text)
+            .collect();
+        assert_eq!(got, vec!["global"]);
+    }
+
+    #[test]
+    fn session_row_statuses_selects_badges_and_columns_for_exact_session() {
+        let snap = snapshot(
+            json!([
+                {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s1","payload":{"items":[{"text":"#42","icon":"git","tone":"success"},{"text":"✓","icon":"check","presentation":"glyph"},{"icon":"check","tooltip":"CI failed","presentation":"glyph","tone":"danger"},{"icon":"check"}]}},
+                {"plugin_id":"gh","slot":"row-badge","id":"top","session_id":"s1","payload":{"text":"◐","presentation":"glyph"}},
+                {"plugin_id":"gh","slot":"row-badge","id":"fallback","session_id":"s1","payload":{"tooltip":"fallback","presentation":"glyph"}},
+                {"plugin_id":"linear","slot":"row-column","id":"issue","session_id":"s1","payload":{"text":"In Progress","tone":"info"}},
+                {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s2","payload":{"text":"other"}},
+                {"plugin_id":"gh","slot":"row-badge","id":"global","payload":{"text":"global"}}
+            ]),
+            json!([]),
+        );
+        let got: Vec<_> = session_row_statuses(&snap, "s1").collect();
+        assert_eq!(
+            got,
+            vec![
+                ("gh", "#42", Some(Tone::Success), BadgePresentation::Text),
+                ("gh", "✓", None, BadgePresentation::Glyph),
+                (
+                    "gh",
+                    "CI failed",
+                    Some(Tone::Danger),
+                    BadgePresentation::Text
+                ),
+                ("gh", "◐", None, BadgePresentation::Glyph),
+                ("gh", "fallback", None, BadgePresentation::Text),
+                (
+                    "linear",
+                    "In Progress",
+                    Some(Tone::Info),
+                    BadgePresentation::Text
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_entries_require_exact_match() {
+        let snap = snapshot(
             json!([
                 {"plugin_id": "p", "slot": "status-bar", "id": "g", "payload": {"text": "global", "tone": "danger"}},
                 {"plugin_id": "p", "slot": "status-bar", "id": "s", "session_id": "sess-1", "payload": {"text": "scoped"}},
@@ -871,72 +1080,76 @@ mod tests {
         snapshot(entries, json!([]))
     }
 
-    #[test]
-    fn row_column_cells_read_text_and_tone_for_this_session_only() {
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "gh", "slot": "row-column", "id": "st", "session_id": "s1",
-             "payload": {"text": "CI failing", "tone": "danger", "tooltip": "dropped"}},
-            {"plugin_id": "gh", "slot": "row-column", "id": "st", "session_id": "s2",
-             "payload": {"text": "approved", "tone": "success"}},
-            {"plugin_id": "gh", "slot": "row-column", "id": "st",
-             "payload": {"text": "global"}}
-        ]));
-        assert_eq!(
-            row_column_cells(&snap, "s1"),
-            vec![("CI failing".to_string(), Some(Tone::Danger))]
-        );
-        assert!(row_column_cells(&snap, "s3").is_empty());
-    }
-
-    #[test]
-    fn row_column_cells_keep_every_plugin_in_snapshot_order() {
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "a", "slot": "row-column", "id": "x", "session_id": "s1",
-             "payload": {"text": "first"}},
-            {"plugin_id": "b", "slot": "row-column", "id": "y", "session_id": "s1",
-             "payload": {"text": "second", "tone": "warn"}}
-        ]));
-        assert_eq!(
-            row_column_cells(&snap, "s1"),
-            vec![
-                ("first".to_string(), None),
-                ("second".to_string(), Some(Tone::Warn))
-            ]
-        );
-    }
-
-    #[test]
-    fn row_column_cells_drop_blank_nonstring_and_missing_text() {
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "a", "slot": "row-column", "id": "1", "session_id": "s1",
-             "payload": {"text": "   "}},
-            {"plugin_id": "a", "slot": "row-column", "id": "2", "session_id": "s1",
-             "payload": {"text": 7}},
-            {"plugin_id": "a", "slot": "row-column", "id": "3", "session_id": "s1",
-             "payload": {}},
-            {"plugin_id": "a", "slot": "row-column", "id": "4", "session_id": "s1",
-             "payload": {"text": "kept", "tone": "chartreuse"}}
-        ]));
-        // The invalid tone degrades to None rather than dropping the cell.
-        assert_eq!(
-            row_column_cells(&snap, "s1"),
-            vec![("kept".to_string(), None)]
-        );
-    }
-
-    #[test]
-    fn row_column_cells_ignore_other_slots() {
-        let snap = pane_snapshot(json!([
-            {"plugin_id": "a", "slot": "row-badge", "id": "b", "session_id": "s1",
-             "payload": {"text": "badge"}},
-            {"plugin_id": "a", "slot": "detail-badge", "id": "d", "session_id": "s1",
-             "payload": {"text": "detail"}}
-        ]));
-        assert!(row_column_cells(&snap, "s1").is_empty());
-    }
-
     /// Flatten rendered lines to their plain text, one string per line, so a
     /// test can assert on content without spelling out styles.
+    #[test]
+    fn sort_specs_skip_malformed_and_default_ascending() {
+        let snap = pane_snapshot(json!([
+            {"plugin_id": "gh", "slot": "sort-key", "id": "a",
+             "payload": {"label": "Attention", "column": "att", "direction": "desc"}},
+            {"plugin_id": "gh", "slot": "sort-key", "id": "b",
+             "payload": {"label": "Age", "column": "age"}},
+            {"plugin_id": "gh", "slot": "sort-key", "id": "c", "payload": {"label": "x"}},
+            {"plugin_id": "gh", "slot": "sort-key", "id": "d",
+             "payload": {"label": "", "column": "age"}},
+            {"plugin_id": "gh", "slot": "sort-key", "id": "e", "session_id": "s1",
+             "payload": {"label": "scoped", "column": "age"}}
+        ]));
+        let specs = sort_specs(&snap);
+        let got: Vec<_> = specs
+            .iter()
+            .map(|s| (s.entry_id.as_str(), s.label.as_str(), s.descending))
+            .collect();
+        assert_eq!(got, [("a", "Attention", true), ("b", "Age", false)]);
+        assert!(sort_specs(&pane_snapshot(json!([]))).is_empty());
+    }
+
+    #[test]
+    fn sort_values_read_only_the_referenced_finite_scalars() {
+        let rc = |plugin: &str, id: &str, sid: &str, v: serde_json::Value| {
+            json!({"plugin_id": plugin, "slot": "row-column", "id": id,
+                   "session_id": sid, "payload": {"text": "t", "sort_value": v}})
+        };
+        let snap = pane_snapshot(json!([
+            {"plugin_id": "gh", "slot": "sort-key", "id": "k",
+             "payload": {"label": "L", "column": "att"}},
+            rc("gh", "att", "s1", json!(2.5)),
+            rc("gh", "att", "s2", json!("b")),
+            rc("gh", "att", "s3", json!(null)),
+            rc("gh", "att", "s4", json!(true)),
+            rc("gh", "other", "s5", json!(1)),
+            rc("other", "att", "s6", json!(1)),
+        ]));
+        let spec = &sort_specs(&snap)[0];
+        let values = sort_values(&snap, spec);
+        let mut ids: Vec<_> = values.keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["s1", "s2"]);
+        assert!(matches!(values["s1"], SortValue::Number(n) if n == 2.5));
+    }
+
+    #[test]
+    fn compare_sort_values_cases() {
+        use SortValue::{Number as N, String as S};
+        let (one, two) = (N(1.0), N(2.0));
+        let (a, b) = (S("a".into()), S("b".into()));
+        let cases = [
+            (Some(&one), Some(&two), false, Ordering::Less),
+            (Some(&one), Some(&two), true, Ordering::Greater),
+            (Some(&a), Some(&b), false, Ordering::Less),
+            (Some(&a), Some(&b), true, Ordering::Greater),
+            (Some(&two), Some(&a), false, Ordering::Less),
+            (Some(&two), Some(&a), true, Ordering::Greater),
+            (None, Some(&one), false, Ordering::Greater),
+            (None, Some(&one), true, Ordering::Greater),
+            (Some(&one), None, true, Ordering::Less),
+            (None, None, true, Ordering::Equal),
+        ];
+        for (x, y, desc, want) in cases {
+            assert_eq!(compare_sort_values(x, y, desc), want, "{x:?} {y:?} {desc}");
+        }
+    }
+
     fn texts(lines: &[Line<'static>]) -> Vec<String> {
         lines
             .iter()

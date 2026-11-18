@@ -12,7 +12,11 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+const CONFLICT_NAME_ATTEMPTS: u32 = 100;
+
+#[derive(Debug)]
 pub(crate) struct AnchoredDir {
     root: PathBuf,
     fd: OwnedFd,
@@ -25,13 +29,334 @@ pub(crate) struct FilePublication<'a> {
 
 #[cfg(test)]
 thread_local! {
+    /// Runs between the replace and its post-check in `publish_staged`.
+    static AFTER_REPLACE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-impl AnchoredDir {
-    /// Anchor at `path`, whose ancestors are resolved the way any other caller resolves them and
-    /// whose own leaf may not be a symlink.
+/// A user-managed file link resolved once, without creating directories.
+#[derive(Debug)]
+pub(crate) struct ResolvedDataFile {
+    parent: AnchoredDir,
+    leaf: OsString,
+    _source: Option<AnchoredDir>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DataFileStamp {
+    device: libc::dev_t,
+    inode: libc::ino_t,
+    size: libc::off_t,
+    mode: libc::mode_t,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ResolvedDataFile {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        let parent = path.parent().context("data file needs a parent")?;
+        let parent = AnchoredDir::open(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })?;
+        let leaf = path
+            .file_name()
+            .context("data file needs a leaf")?
+            .to_owned();
+        Self::resolve(parent, leaf)
+    }
+
+    fn resolve(mut parent: AnchoredDir, mut leaf: OsString) -> Result<Self> {
+        let mut source = None;
+        for hop in 0..=32 {
+            let target = match nix::fcntl::readlinkat(&parent.fd, leaf.as_os_str()) {
+                Ok(target) => PathBuf::from(target),
+                Err(Errno::EINVAL) | Err(Errno::ENOENT) => {
+                    return Ok(Self {
+                        parent,
+                        leaf,
+                        _source: source,
+                    });
+                }
+                Err(error) => return Err(error).context("resolving data-file link"),
+            };
+            if hop == 32 {
+                bail!("data-file symlink chain too deep");
+            }
+            let target_parent = target.parent().context("data-file link needs a parent")?;
+            let target_parent = if target_parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                target_parent
+            };
+            let next = AnchoredDir {
+                fd: openat(
+                    &parent.fd,
+                    target_parent,
+                    OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+                    Mode::empty(),
+                )
+                .context("opening data-file target directory")?,
+                root: parent.root.join(target_parent),
+            };
+            leaf = target
+                .file_name()
+                .context("data-file link needs a leaf")?
+                .to_owned();
+            if source.is_none() {
+                source = Some(parent);
+            }
+            parent = next;
+        }
+        unreachable!()
+    }
+
+    pub(crate) fn same_target(&self, other: &Self) -> Result<bool> {
+        if self.leaf != other.leaf {
+            return Ok(false);
+        }
+        let left = fstat(&self.parent.fd)?;
+        let right = fstat(&other.parent.fd)?;
+        Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
+    }
+
+    pub(crate) fn open_sidecar(&self) -> Result<(File, PathBuf)> {
+        let mut name = OsString::from(".");
+        name.push(&self.leaf);
+        name.push(".lock");
+        self.parent.open_lock(&name)
+    }
+
+    pub(crate) fn read_recovery_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let fd = match openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(error).context("opening recovery evidence"),
+        };
+        let mut file = File::from(fd);
+        crate::process::validate_recovery_file(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn quarantine_recovery_bytes(&self, bytes: &[u8]) -> Result<PathBuf> {
+        use std::io::Write;
+        let mut name = self.leaf.clone();
+        name.push(format!(".quarantine-{}", uuid::Uuid::new_v4()));
+        let mut copy = self
+            .parent
+            .create_new_regular(Path::new(&name))?
+            .context("Recovery quarantine already exists")?;
+        copy.write_all(bytes)?;
+        copy.sync_all()?;
+        self.parent.sync()?;
+        Ok(self.parent.root.join(name))
+    }
+    pub(crate) fn stamp(&self) -> Result<Option<DataFileStamp>> {
+        // Opening revalidates network filesystem attributes before considering a hit.
+        let fd = match openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(error).context("opening resolved data file for stamp"),
+        };
+        let stat = fstat(&fd).context("inspecting opened data file")?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            bail!("resolved data file is not a regular file");
+        }
+        Ok(Some(DataFileStamp {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            size: stat.st_size,
+            mode: stat.st_mode,
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        }))
+    }
+
+    /// Regular descriptor and length captured before reading.
+    pub(crate) fn open_read_snapshot(&self) -> Result<Option<(File, u64)>> {
+        let fd = match openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(error).context("opening resolved data file"),
+        };
+        let stat = fstat(&fd)?;
+        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+            bail!("resolved data file is not a regular file");
+        }
+        let length = u64::try_from(stat.st_size).context("invalid regular-file length")?;
+        Ok(Some((File::from(fd), length)))
+    }
+
+    pub(crate) fn read(&self) -> Result<Option<String>> {
+        let Some((mut file, _)) = self.open_read_snapshot()? else {
+            return Ok(None);
+        };
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(Some(content))
+    }
+
+    /// Refuse a missing or read-only evidence slot before a destructive operation.
+    pub(crate) fn require_writable_existing(&self) -> Result<()> {
+        let fd = openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+        .context("opening existing writable data file")?;
+        let stat = fstat(&fd)?;
+        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG || stat.st_mode & 0o222 == 0 {
+            bail!("resolved data file is not a writable regular file");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(&self, content: &[u8]) -> Result<()> {
+        super::storage::replace_anchored_file(
+            &self.parent.fd,
+            &self.leaf,
+            content,
+            Mode::from_bits_truncate(0o600),
+        )
+    }
+
+    /// Remove this resolved regular-file slot without following its name.
+    pub(crate) fn remove(&self) -> Result<()> {
+        match unlinkat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            UnlinkatFlags::NoRemoveDir,
+        ) {
+            Ok(()) => Ok(()),
+            Err(Errno::ENOENT) => Ok(()),
+            Err(error) => Err(error).context("removing resolved data file"),
+        }
+    }
+
+    pub(crate) fn replace_preserving_permissions(&self, content: &[u8]) -> Result<()> {
+        let mode = match fstatat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) if stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG => {
+                Mode::from_bits_truncate(stat.st_mode)
+            }
+            Ok(_) => bail!("resolved data file is not a regular file"),
+            Err(Errno::ENOENT) => Mode::from_bits_truncate(0o600),
+            Err(error) => return Err(error).context("reading resolved data-file permissions"),
+        };
+        super::storage::replace_anchored_file(&self.parent.fd, &self.leaf, content, mode)
+    }
+
+    pub(crate) fn sync_parent(&self) -> Result<()> {
+        self.parent.sync()
+    }
+}
+
+impl AnchoredDir {
+    pub(crate) fn bind_file(&self, leaf: &std::ffi::OsStr) -> Result<ResolvedDataFile> {
+        if Path::new(leaf).file_name() != Some(leaf) {
+            bail!("data file needs a single leaf");
+        }
+        Ok(ResolvedDataFile {
+            parent: Self {
+                root: self.root.clone(),
+                fd: self.fd.try_clone()?,
+            },
+            leaf: leaf.to_owned(),
+            _source: None,
+        })
+    }
+
+    pub(crate) fn resolve_file(&self, leaf: &std::ffi::OsStr) -> Result<ResolvedDataFile> {
+        if Path::new(leaf).file_name() != Some(leaf) {
+            bail!("data file needs a single leaf");
+        }
+        ResolvedDataFile::resolve(
+            Self {
+                root: self.root.clone(),
+                fd: self.fd.try_clone()?,
+            },
+            leaf.to_owned(),
+        )
+    }
+
+    pub(crate) fn same_directory(&self, other: &Self) -> Result<bool> {
+        let left = fstat(&self.fd)?;
+        let right = fstat(&other.fd)?;
+        Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
+    }
+
+    pub(crate) fn open_lock(&self, name: &std::ffi::OsStr) -> Result<(File, PathBuf)> {
+        if Path::new(name).file_name() != Some(name) {
+            bail!("lock file needs a single leaf");
+        }
+        let mut retries = 0u8;
+        let fd = loop {
+            match openat(
+                &self.fd,
+                name,
+                OFlag::O_RDWR
+                    | OFlag::O_CREAT
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_NONBLOCK,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(fd) => break fd,
+                // POSIX gives O_CREAT on an open directory descriptor no way
+                // to report ENOENT for a non-empty leaf. macOS APFS does so
+                // transiently while sibling threads churn creates and renames
+                // in the same directory. A deleted anchor keeps failing and
+                // the context below still names the sidecar.
+                Err(Errno::ENOENT) if retries < 3 => {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(u64::from(retries)));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("opening lock sidecar {}", self.root.join(name).display())
+                    });
+                }
+            }
+        };
+        if fstat(&fd)?.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+            bail!("data-file sidecar is not a regular file");
+        }
+        Ok((File::from(fd), self.root.join(name)))
+    }
+
+    /// Follow ancestors, but never a symlink at the anchor leaf or below it.
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with_root_links(path, false)
+    }
+
+    /// Follow a user-managed profile reference, retaining its pathname for revalidation.
+    pub(crate) fn open_reference(path: &Path) -> Result<Self> {
+        Self::open_with_root_links(path, true)
+    }
+
+    fn open_with_root_links(path: &Path, follow_root: bool) -> Result<Self> {
         let root = path.to_path_buf();
         for component in path.components() {
             if !matches!(
@@ -61,7 +386,11 @@ impl AnchoredDir {
         let fd = openat(
             &parent_fd,
             leaf,
-            resolving | OFlag::O_NOFOLLOW,
+            if follow_root {
+                resolving
+            } else {
+                resolving | OFlag::O_NOFOLLOW
+            },
             Mode::empty(),
         )
         .with_context(|| format!("opening anchored root {}", root.display()))?;
@@ -211,12 +540,34 @@ impl AnchoredDir {
     }
 
     pub(crate) fn read_dir(&self, relative: &Path, max_entries: usize) -> Result<Vec<OsString>> {
+        self.list_dir(relative, max_entries, false)
+    }
+
+    /// Like `read_dir`, but an entry that cannot be read fails the listing.
+    pub(crate) fn read_dir_complete(
+        &self,
+        relative: &Path,
+        max_entries: usize,
+    ) -> Result<Vec<OsString>> {
+        self.list_dir(relative, max_entries, true)
+    }
+
+    fn list_dir(
+        &self,
+        relative: &Path,
+        max_entries: usize,
+        complete: bool,
+    ) -> Result<Vec<OsString>> {
         let fd = self.open_dir(relative)?;
         let mut dir = Dir::from_fd(fd)?;
         let mut names = Vec::with_capacity(max_entries.min(64));
         for entry in dir.iter() {
-            let Ok(entry) = entry else {
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if complete => {
+                    return Err(error).context("reading anchored directory entry")
+                }
+                Err(_) => continue,
             };
             let name = entry.file_name().to_bytes();
             if name == b"." || name == b".." {
@@ -244,8 +595,15 @@ impl AnchoredDir {
         self.modified(relative, true)
     }
 
-    /// What `relative` names: `Some(true)` a regular file, `Some(false)` something that is not one,
-    /// `None` nothing at all.
+    /// What `relative` names: `Some(true)` a regular file, `Some(false)`
+    /// something that is not one, `None` nothing at all. `Err` when the
+    /// lookup itself could not be made, which callers that treat absence as
+    /// evidence must keep distinct from `None`.
+    ///
+    /// Inspects with `fstatat` rather than opening, so an entry this process
+    /// may stat but not read still answers `Some(true)`. A sandbox writes its
+    /// files as the container's user, and the host side only needs to know
+    /// they are there.
     pub(crate) fn regular_lookup(&self, relative: &Path) -> Result<Option<bool>> {
         let (parent, leaf) = self.open_parent(relative)?;
         match fstatat(&parent, leaf.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
@@ -261,9 +619,23 @@ impl AnchoredDir {
         matches!(self.regular_lookup(relative), Ok(Some(true)))
     }
 
+    /// Whether two entries are the same file, without following links.
+    fn same_file(&self, a: &Path, b: &Path) -> Result<bool> {
+        let mut ids = [None, None];
+        for (id, path) in ids.iter_mut().zip([a, b]) {
+            let (parent, leaf) = self.open_parent(path)?;
+            *id = match fstatat(&parent, leaf.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat) => Some((stat.st_dev, stat.st_ino)),
+                Err(Errno::ENOENT) => None,
+                Err(error) => return Err(error).context("inspecting anchored file"),
+            };
+        }
+        Ok(ids[0].is_some() && ids[0] == ids[1])
+    }
+
     /// Publish the staging file `from` at `to` and drop the staging name.
-    /// `false` means something was already at `to` and was left untouched,
-    /// which only happens when `replace` is unset.
+    /// `false` means `to` kept its live copy: something was already there
+    /// (no `replace`), or it changed after `replace` was observed.
     ///
     /// Makes a file visible only once it is complete, so a process killed
     /// mid-write leaves a staging name rather than a half file under the real
@@ -272,10 +644,61 @@ impl AnchoredDir {
     /// existence check and this call would lose its file.
     /// `renameat2(RENAME_NOREPLACE)` would also answer, but it is Linux-only
     /// and this has to hold on macOS.
-    pub(crate) fn publish_staged(&self, from: &Path, to: &Path, replace: bool) -> Result<bool> {
+    ///
+    /// `replace` is the modification time the caller saw on `to`. The old file
+    /// is hard-linked to `.aoe-prev` before the rename and unlinked only if it
+    /// is still unchanged after it. A change means a writer got in: the carry
+    /// is kept at the first free `.aoe-conflict[.N]` and the old file is put back, so no version
+    /// is unlinked unseen. A leftover `.aoe-prev` that is
+    /// a link to the live file is dropped; any other fails the next replace
+    /// rather than being overwritten. A writer that holds
+    /// the old file open past the post-check is not covered, nor is one
+    /// that replaces `to` by path (rename over it, or unlink and recreate)
+    /// between the backup link and the rename.
+    pub(crate) fn publish_staged(
+        &self,
+        from: &Path,
+        to: &Path,
+        replace: Option<std::time::SystemTime>,
+    ) -> Result<bool> {
         let (from_parent, from_leaf) = self.open_parent(from)?;
         let (to_parent, to_leaf) = self.open_parent(to)?;
-        if replace {
+        if let Some(observed) = replace {
+            let prev = with_suffix(to, ".aoe-prev");
+            let (prev_parent, prev_leaf) = self.open_parent(&prev)?;
+            let mut recovered = false;
+            loop {
+                match linkat(
+                    &to_parent,
+                    to_leaf.as_os_str(),
+                    &prev_parent,
+                    prev_leaf.as_os_str(),
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => break,
+                    // `to` vanished after it was observed: publish as a first copy.
+                    Err(Errno::ENOENT) => return self.publish_staged(from, to, None),
+                    // A link to the live file is a replace that died before its
+                    // rename: nothing was displaced.
+                    Err(Errno::EEXIST) if !recovered && self.same_file(to, &prev)? => {
+                        self.remove_file(&prev)?;
+                        recovered = true;
+                    }
+                    Err(Errno::EEXIST) => bail!(
+                        "an interrupted carry left {} (the live copy it replaced) next to {} \
+                         (the carried copy); keep the one you want and delete {}",
+                        prev.display(),
+                        to.display(),
+                        prev.display()
+                    ),
+                    Err(error) => return Err(error).context("preserving anchored file"),
+                }
+            }
+            if self.regular_modified(&prev)? != Some(observed) {
+                self.remove_file(&prev)?;
+                self.remove_file(from)?;
+                return Ok(false);
+            }
             renameat(
                 &from_parent,
                 from_leaf.as_os_str(),
@@ -283,7 +706,52 @@ impl AnchoredDir {
                 to_leaf.as_os_str(),
             )
             .context("replacing anchored file")?;
-            return Ok(true);
+            #[cfg(test)]
+            AFTER_REPLACE.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
+            if self.regular_modified(&prev)? == Some(observed) {
+                self.remove_file(&prev)?;
+                return Ok(true);
+            }
+            let mut preserved = None;
+            for attempt in 0..CONFLICT_NAME_ATTEMPTS {
+                let mut conflict = to_leaf.clone();
+                conflict.push(match attempt {
+                    0 => ".aoe-conflict".to_string(),
+                    n => format!(".aoe-conflict.{n}"),
+                });
+                match linkat(
+                    &to_parent,
+                    to_leaf.as_os_str(),
+                    &to_parent,
+                    conflict.as_os_str(),
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {
+                        preserved = Some(conflict);
+                        break;
+                    }
+                    Err(Errno::EEXIST) => {}
+                    Err(error) => return Err(error).context("preserving the carried file"),
+                }
+            }
+            let Some(conflict) = preserved else {
+                bail!("no free name to preserve the carried file under");
+            };
+            renameat(
+                &prev_parent,
+                prev_leaf.as_os_str(),
+                &to_parent,
+                to_leaf.as_os_str(),
+            )
+            .context("restoring anchored file")?;
+            tracing::warn!(
+                target: "session.store",
+                destination = %to.display(),
+                conflict = %conflict.to_string_lossy(),
+                "a writer changed the destination transcript during the carry; kept it \
+                 and saved the carried copy beside it"
+            );
+            return Ok(false);
         }
         let published = match linkat(
             &from_parent,
@@ -539,9 +1007,36 @@ fn normal_components(path: &Path) -> Result<Vec<std::ffi::OsString>> {
     Ok(result)
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_file_stamp_requires_a_fresh_readable_open() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root bypasses the permissions exercised below.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("sessions.json");
+        std::fs::write(&path, b"not parsed by a stamp").unwrap();
+        let resolved = ResolvedDataFile::open(&path).unwrap();
+        assert!(resolved.stamp().unwrap().is_some());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let result = resolved.stamp();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            result.is_err(),
+            "a stat-only lookup bypasses close-to-open revalidation"
+        );
+        assert!(resolved.stamp().unwrap().is_some());
+    }
 
     #[test]
     fn nested_directory_sync_failure_is_retryable() {
@@ -575,6 +1070,140 @@ mod tests {
         );
     }
 
+    /// The old file is replaced only while untouched; a writer on either
+    /// inode, or an interrupted earlier replace, never costs a version.
+    #[cfg(unix)]
+    #[test]
+    fn replace_publish_never_unlinks_an_unseen_version() {
+        use std::fs::FileTimes;
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_REPLACE.set(None);
+            }
+        }
+        let _reset = Reset;
+        let now = SystemTime::now();
+        let stale = now - Duration::from_secs(3600);
+        let set_mtime = |path: &Path, at: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(at))
+                .unwrap();
+        };
+        let read = |root: &Path, name: &str| std::fs::read(root.join(name)).ok();
+        let (target, staging) = (Path::new("conv.jsonl"), Path::new("conv.jsonl.aoe-carry"));
+
+        // (case, published, target, conflict, prev)
+        type Case<'a> = (&'a str, bool, &'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+        let cases: [Case; 7] = [
+            ("untouched", true, b"carry\n", None, None),
+            ("changed before", false, b"live\n", None, None),
+            (
+                "writers during the replace",
+                false,
+                b"old\nfd\n",
+                Some(b"carry\npath\n"),
+                None,
+            ),
+            (
+                "earlier conflict",
+                false,
+                b"old\nfd\n",
+                Some(b"earlier\n"),
+                None,
+            ),
+            (
+                "interrupted earlier",
+                false,
+                b"old\n",
+                None,
+                Some(b"displaced\n"),
+            ),
+            ("deleted", true, b"carry\n", None, None),
+            ("leftover link", true, b"carry\n", None, None),
+        ];
+        for (case, published, expected, conflict, prev) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let anchored = AnchoredDir::open(root).unwrap();
+            std::fs::write(root.join(target), b"old\n").unwrap();
+            set_mtime(&root.join(target), stale);
+            let observed = anchored.regular_modified(target).unwrap().unwrap();
+            std::fs::write(root.join(staging), b"carry\n").unwrap();
+            match case {
+                "changed before" => {
+                    std::fs::write(root.join(target), b"live\n").unwrap();
+                    set_mtime(&root.join(target), now);
+                }
+                "writers during the replace" | "earlier conflict" => {
+                    if case == "earlier conflict" {
+                        std::fs::write(root.join("conv.jsonl.aoe-conflict"), b"earlier\n").unwrap();
+                    }
+                    let held = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(root.join(target))
+                        .unwrap();
+                    let path = root.join(target);
+                    AFTER_REPLACE.set(Some(Box::new(move || {
+                        (&held).write_all(b"fd\n").unwrap();
+                        let mut through_path = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .unwrap();
+                        through_path.write_all(b"path\n").unwrap();
+                    })));
+                }
+                "interrupted earlier" => {
+                    std::fs::write(root.join("conv.jsonl.aoe-prev"), b"displaced\n").unwrap();
+                }
+                "deleted" => std::fs::remove_file(root.join(target)).unwrap(),
+                "leftover link" => {
+                    std::fs::hard_link(root.join(target), root.join("conv.jsonl.aoe-prev"))
+                        .unwrap();
+                }
+                _ => {}
+            }
+
+            let result = anchored.publish_staged(staging, target, Some(observed));
+            AFTER_REPLACE.set(None);
+
+            assert_eq!(result.is_err(), case == "interrupted earlier", "{case}");
+            if let Ok(result) = result {
+                assert_eq!(result, published, "{case}");
+            }
+            assert_eq!(
+                read(root, "conv.jsonl").as_deref(),
+                Some(expected),
+                "{case}"
+            );
+            assert_eq!(
+                read(root, "conv.jsonl.aoe-conflict").as_deref(),
+                conflict,
+                "{case}"
+            );
+            assert_eq!(read(root, "conv.jsonl.aoe-prev").as_deref(), prev, "{case}");
+            if case == "earlier conflict" {
+                assert_eq!(
+                    read(root, "conv.jsonl.aoe-conflict.1").as_deref(),
+                    Some(&b"carry\npath\n"[..])
+                );
+            }
+            if case != "interrupted earlier" {
+                assert!(read(root, "conv.jsonl.aoe-carry").is_none(), "{case}");
+            }
+        }
+    }
+
+    /// A symlinked ancestor of the anchor is normal on macOS, where `/tmp`
+    /// and the per-user temp root under `/var` both resolve through one, and
+    /// it says nothing about whether the store below the anchor is safe.
+    /// Refusing it made every anchored read fail there.
     #[cfg(unix)]
     #[test]
     fn symlinked_ancestors_open_but_a_symlinked_anchor_leaf_does_not() {
@@ -583,6 +1212,8 @@ mod tests {
         std::fs::create_dir_all(real.join("store")).unwrap();
         std::fs::write(real.join("store/id"), b"anchored").unwrap();
         std::os::unix::fs::symlink(&real, temp.path().join("link")).unwrap();
+        // The anchor's own leaf still may not be a symlink: that is the swap an
+        // attacker controls, unlike the system directories above it.
         for (anchor, id) in [("link/store", Some(&b"anchored"[..])), ("link", None)] {
             let opened = AnchoredDir::open(&temp.path().join(anchor))
                 .ok()

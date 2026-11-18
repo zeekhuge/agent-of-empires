@@ -40,7 +40,12 @@ type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
   | { kind: "heartbeat" }
-  | { kind: "reduced_state"; state?: ReducedState; unchanged?: string[] }
+  | {
+      kind: "reduced_state";
+      state?: ReducedState;
+      unchanged?: string[];
+      seq?: number;
+    }
   | { kind: "transcript_snapshot"; rows?: TranscriptRow[] }
   | { kind: "transcript_delta"; delta?: TranscriptDelta };
 
@@ -55,7 +60,7 @@ function closeQuietly(ws: WebSocket): void {
 const subscribeVisibility = (cb: () => void) => listen(cb, [document, "visibilitychange"], [window, "pageshow"]);
 const subscribeOnline = (cb: () => void) => listen(cb, [window, "online"], [window, "offline"]);
 
-function acpSocketProtocols(): string[] {
+export function acpSocketProtocols(): string[] {
   const token = getToken();
   let bindingSecret: string | null = null;
   try {
@@ -82,6 +87,8 @@ export function useAcpConnection(
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasEverOpened, setHasEverOpened] = useState(false);
+  // A replay delivered events while the socket was not open, so history is live over HTTP only.
+  const [replayedWhileDown, setReplayedWhileDown] = useState(false);
 
   const lastSeqRef = useLatestRef(state.lastSeq);
   const oldestSeqRef = useLatestRef(state.oldestSeq);
@@ -100,7 +107,14 @@ export function useAcpConnection(
   // Last applied frame or submit, polled by the force-end-turn affordance without re-rendering.
   const lastActivityRef = useRef(0);
   // Setters behind a ref: the socket handlers below are not an external-store subscription.
-  const settersRef = useRef({ setStatus, setReconnecting, setRetryCount, setRetryCountdown, setHasEverOpened });
+  const settersRef = useRef({
+    setStatus,
+    setReconnecting,
+    setRetryCount,
+    setRetryCountdown,
+    setHasEverOpened,
+    setReplayedWhileDown,
+  });
 
   const clearRetryTimers = useCallback(() => {
     if (retryTimerRef.current) {
@@ -199,6 +213,7 @@ export function useAcpConnection(
     setHasMoreOlder(false);
     setLoadingOlder(false);
     setHasEverOpened(false);
+    setReplayedWhileDown(false);
   }
 
   useEffect(() => {
@@ -210,7 +225,8 @@ export function useAcpConnection(
     dispatch({ kind: "hydrate", state: cached ?? emptyAcpState() });
     retryCountRef.current = 0;
     let cancelled = false;
-    const { setStatus, setReconnecting, setRetryCount, setRetryCountdown, setHasEverOpened } = settersRef.current;
+    const { setStatus, setReconnecting, setRetryCount, setRetryCountdown, setHasEverOpened, setReplayedWhileDown } =
+      settersRef.current;
 
     const scheduleReconnect = () => {
       if (cancelled) return;
@@ -240,13 +256,26 @@ export function useAcpConnection(
       }, delayMs);
     };
 
-    const startReplay = (): { done: Promise<void>; abort: () => void } => {
+    const startReplay = (): {
+      done: Promise<void>;
+      abort: () => void;
+      delivered: () => boolean;
+    } => {
       replayAbortRef.current?.abort();
       const controller = new AbortController();
       replayAbortRef.current = controller;
+      // Pages land one by one, so a later failure or the dial timeout must not hide what already did. Only a
+      // frame past the starting cursor counts: the forward request re-reads an overlap window of known events.
+      const startSeq = lastSeqRef.current;
+      let delivered = false;
+      const track: Dispatch<Action> = (action) => {
+        if (action.kind === "frames" && action.frames.some((frame) => frame.seq > startSeq)) delivered = true;
+        dispatch(action);
+      };
       return {
-        done: fetchReplay(sessionId, lastSeqRef, dispatch, setHasMoreOlder, controller.signal),
+        done: fetchReplay(sessionId, lastSeqRef, oldestSeqRef.current, track, setHasMoreOlder, controller.signal),
         abort: () => controller.abort(),
+        delivered: () => delivered,
       };
     };
 
@@ -256,14 +285,30 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
-          dispatch({ kind: "lagged", skipped: (data as { skipped?: number }).skipped ?? 0 });
+          dispatch({
+            kind: "lagged",
+            skipped: (data as { skipped?: number }).skipped ?? 0,
+          });
           void startReplay();
           return;
         case "reduced_state": {
-          const { state: reduced, unchanged } = data as { state?: ReducedState; unchanged?: string[] };
+          const {
+            state: reduced,
+            unchanged,
+            seq,
+          } = data as {
+            state?: ReducedState;
+            unchanged?: string[];
+            seq?: number;
+          };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
-          dispatch({ kind: "reduced_state", state: reduced, unchanged: unchanged ?? [] });
+          dispatch({
+            kind: "reduced_state",
+            state: reduced,
+            unchanged: unchanged ?? [],
+            seq,
+          });
           return;
         }
         case "transcript_snapshot": {
@@ -314,8 +359,9 @@ export function useAcpConnection(
         ]);
         clearTimeout(replayTimer);
         if (!isCurrentDial()) return;
+        if (replay.delivered()) setReplayedWhileDown(true);
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
         const handshakeTimer = setTimeout(() => {
@@ -334,6 +380,7 @@ export function useAcpConnection(
           }
           setStatus("open");
           setHasEverOpened(true);
+          setReplayedWhileDown(false);
           lastServerMsgRef.current = Date.now();
           retryCountRef.current = 0;
           setReconnecting(false);
@@ -388,6 +435,7 @@ export function useAcpConnection(
     retryCountdown,
     manualReconnect,
     hasEverOpened,
+    replayedWhileDown,
     loadOlder,
     hasMoreOlder,
     loadingOlder,

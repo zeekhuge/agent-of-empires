@@ -1,12 +1,15 @@
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import {
   Archive,
   ArrowLeftRight,
+  UserRoundCog,
   ChevronRight,
   CircleDot,
   CircleStop,
+  Container,
   FolderPen,
   FolderPlus,
+  Focus,
   Folders,
   GitFork,
   Moon,
@@ -14,16 +17,20 @@ import {
   Pin,
   Play,
   Plus,
+  RefreshCw,
   ScrollText,
   SquareTerminal,
   Sparkles,
+  SquareArrowOutUpRight,
   Trash2,
 } from "lucide-react";
+import type { SessionResponse } from "../../lib/types";
 import { triageMenuShape, triageStateOf } from "../../lib/sidebarSort";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator, MenuSwatches } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
 import { SESSION_COLOR_OPTIONS, type NotifyPreset, type RowModel } from "./rowModel";
+import type { SessionAction } from "./sessionActionTargets";
 import type { RowBulkApi } from "./types";
 
 const icon = (Icon: typeof Pin, className = "") => <Icon className={`h-3.5 w-3.5 shrink-0 ${className}`.trim()} />;
@@ -86,13 +93,20 @@ export interface SingleRowActions {
   editWorkdir: () => void;
   addProject: () => void;
   editGroup: () => void;
-  switchView: () => void;
-  switchAgent: () => void;
-  fork: () => void;
-  autoName: () => void;
-  summarize: () => void;
-  stop: () => void;
-  start: () => void;
+  switchView: (sessionId: string) => void;
+  switchAgent: (sessionId: string) => void;
+  switchAccount: (sessionId: string) => void;
+  fork: (sessionId: string) => void;
+  autoName: (sessionId: string) => void;
+  summarize: (sessionId: string) => void;
+  /** Shows only this session in the current window (focus mode). */
+  showOnly: (sessionId: string) => void;
+  /** Opens the session alone in a new window; absent where a second window cannot open (phones). */
+  openOwnWindow?: (sessionId: string) => void;
+  stop: (sessionId: string) => void;
+  start: (sessionId: string) => void;
+  restartUpdate: (sessionId: string) => void;
+  recreateContainer: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
   color: (color: string | null) => void;
   pin: () => void;
@@ -103,9 +117,10 @@ export interface SingleRowActions {
   remove: () => void;
 }
 
-const NOTIFY_OPTIONS: { preset: NotifyPreset; label: string; hint: string }[] = [
+// Default follows the settings, so only the overrides explain themselves.
+const NOTIFY_OPTIONS: { preset: NotifyPreset; label: string; hint?: string }[] = [
   { preset: "off", label: "Off", hint: "No notifications from this session" },
-  { preset: "default", label: "Default", hint: "Follows your notification settings" },
+  { preset: "default", label: "Default" },
   { preset: "all", label: "All", hint: "Notifies when waiting, idle, or on error" },
 ];
 
@@ -131,12 +146,30 @@ function QuickAction({
       data-testid={testId}
       aria-pressed={pressed}
       className={`flex flex-1 min-w-0 flex-col items-center gap-1 rounded-md px-1 py-2 text-[11px] hover:text-text-primary cursor-pointer transition-colors ${
-        pressed ? "bg-surface-700 text-text-primary" : "text-text-secondary hover:bg-surface-700/50"
+        pressed ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:bg-surface-700/50"
       }`}
     >
       {glyph}
       <span className="truncate max-w-full">{children}</span>
     </button>
+  );
+}
+
+/** Tiers of menu items, with a separator only between two that show something. */
+function Tiers({ tiers }: { tiers: React.ReactNode[][] }) {
+  // Keyed by position in `tiers`, so a tier emptying while the menu is open doesn't remount the rest.
+  const shown = tiers
+    .map((tier, key) => ({ key, items: tier.filter(Boolean) }))
+    .filter(({ items }) => items.length > 0);
+  return (
+    <>
+      {shown.map(({ key, items }, n) => (
+        <Fragment key={key}>
+          {n > 0 && <MenuSeparator />}
+          {items}
+        </Fragment>
+      ))}
+    </>
   );
 }
 
@@ -146,160 +179,323 @@ export function SingleRowMenuItems({
   colorsEnabled,
   unreadEnabled,
   actions: a,
+  extraItems,
 }: {
   model: RowModel;
   readOnly?: boolean;
   colorsEnabled: boolean;
   unreadEnabled: boolean;
   actions: SingleRowActions;
+  /** Plugin-contributed items, placed above Move to Trash…. */
+  extraItems?: React.ReactNode;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreId = useId();
-  const { firstSession: first, acpSession: acp } = model;
+  const [pickerOpen, setPickerOpen] = useState<SessionAction | null>(null);
+  const { actionTargets: t } = model;
   const write = !readOnly;
-  const canSwitchView = write && !!first && (first.view === "structured" || first.acp_capable);
-  const canFork = write && !!acp?.acp_session_id && acp.acp_can_fork;
-  const more = write && {
-    switchAgent: !!acp,
-    autoName: !!acp,
-    summarize: !!acp,
-    editWorkdir: model.canEditWorkdir,
-    addProject: !!model.sessionId && model.canAddProject,
-    editGroup: true,
-  };
+  // A targeted item shows only when some sibling is a target and it can `run`, which by default needs write access.
+  const item = (
+    action: SessionAction,
+    props: Omit<TargetedItemProps, "targets" | "open" | "onToggle" | "onRun">,
+    run: ((sessionId: string) => void) | undefined = write ? a[action] : undefined,
+  ) =>
+    run &&
+    t[action].length > 0 && (
+      <TargetedItem
+        key={action}
+        {...props}
+        targets={t[action]}
+        open={pickerOpen === action}
+        onToggle={() => setPickerOpen((o) => (o === action ? null : action))}
+        onRun={run}
+      />
+    );
+  const notifyHint = NOTIFY_OPTIONS.find((o) => o.preset === model.notifyPreset)?.hint;
+  const moreTiers = [
+    // Window entries change no state, so a read-only dashboard offers them too.
+    [
+      item(
+        "showOnly",
+        {
+          label: "Show only this Session",
+          testId: "sidebar-context-menu-show-only",
+          glyph: icon(Focus),
+          indent: true,
+        },
+        a.showOnly,
+      ),
+      item(
+        "openOwnWindow",
+        {
+          label: "Open in its own window",
+          testId: "sidebar-context-menu-own-window",
+          glyph: icon(SquareArrowOutUpRight),
+          indent: true,
+        },
+        a.openOwnWindow,
+      ),
+    ],
+    [
+      item("summarize", {
+        label: "Summarize conversation",
+        testId: "sidebar-context-menu-summarize",
+        glyph: icon(ScrollText),
+        indent: true,
+      }),
+      item("autoName", {
+        label: "Auto-name now",
+        testId: "sidebar-context-menu-auto-name",
+        glyph: icon(Sparkles),
+        indent: true,
+      }),
+      item("switchAgent", {
+        label: "Switch agent",
+        testId: "sidebar-context-menu-switch-agent",
+        glyph: icon(ArrowLeftRight),
+        indent: true,
+      }),
+      item("switchAccount", {
+        label: "Switch account",
+        testId: "sidebar-context-menu-switch-account",
+        glyph: icon(UserRoundCog),
+        indent: true,
+      }),
+    ],
+    [
+      write && (
+        <MenuItem
+          key="edit-group"
+          onClick={a.editGroup}
+          testId="sidebar-context-menu-edit-group"
+          icon={icon(Folders)}
+          indent
+        >
+          Move to another group
+        </MenuItem>
+      ),
+      write && !!model.sessionId && model.canAddProject && (
+        <MenuItem
+          key="add-project"
+          onClick={a.addProject}
+          testId="sidebar-context-menu-add-project"
+          icon={icon(FolderPlus)}
+          indent
+        >
+          Add project
+        </MenuItem>
+      ),
+      write && model.canEditWorkdir && (
+        <MenuItem
+          key="edit-workdir"
+          onClick={a.editWorkdir}
+          testId="sidebar-context-menu-edit-workdir"
+          icon={icon(FolderPen)}
+          indent
+        >
+          Rename workdir
+        </MenuItem>
+      ),
+    ],
+    [
+      item("recreateContainer", {
+        label: "Recreate container",
+        detail: "Resets anything installed inside it",
+        testId: "sidebar-context-menu-recreate-container",
+        glyph: icon(Container),
+        indent: true,
+      }),
+    ],
+  ];
+  return (
+    <Tiers
+      tiers={[
+        [write && <TriageRow key="triage" model={model} unreadEnabled={unreadEnabled} actions={a} />],
+        [
+          write && (
+            <MenuItem key="rename" onClick={a.rename} testId="sidebar-context-menu-rename" icon={icon(Pencil)}>
+              Rename
+            </MenuItem>
+          ),
+        ],
+        [
+          item("restartUpdate", {
+            label: "Restart to update",
+            detail: "Keeps the conversation",
+            testId: "sidebar-context-menu-restart-update",
+            glyph: icon(RefreshCw, "text-brand-400"),
+          }),
+          item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
+          item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
+          item("switchView", {
+            label: "Switch view",
+            singleLabel: (s) => (s.view === "structured" ? "Switch to terminal" : "Switch to structured view"),
+            targetDetail: (s) => `${s.status}, to ${s.view === "structured" ? "terminal" : "structured"}`,
+            testId: "sidebar-context-menu-switch-view",
+            glyph: icon(SquareTerminal),
+          }),
+        ],
+        [
+          item("fork", { label: "Fork session", testId: "sidebar-context-menu-fork", glyph: icon(GitFork) }),
+          write && a.newSession && (
+            <MenuItem
+              key="new-session"
+              onClick={a.newSession}
+              testId="sidebar-context-menu-new-session"
+              icon={icon(Plus)}
+            >
+              New session in this project
+            </MenuItem>
+          ),
+        ],
+        [
+          moreTiers.some((tier) => tier.some(Boolean)) && (
+            <Fragment key="more">
+              <MenuItem
+                onClick={() => setMoreOpen((o) => !o)}
+                testId="sidebar-context-menu-more"
+                ariaExpanded={moreOpen}
+                ariaControls={moreId}
+                icon={icon(ChevronRight, `transition-transform ${moreOpen ? "rotate-90" : ""}`)}
+              >
+                More
+              </MenuItem>
+              <div id={moreId} hidden={!moreOpen}>
+                <Tiers tiers={moreTiers} />
+              </div>
+            </Fragment>
+          ),
+        ],
+        [
+          <MenuChoiceRow key="notify" label="Notify" hint={notifyHint}>
+            <div
+              role="group"
+              aria-label="Notify"
+              className="flex flex-1 rounded-md border border-surface-700 bg-surface-900 p-0.5"
+            >
+              {NOTIFY_OPTIONS.map(({ preset, label }) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => a.notify(preset)}
+                  data-testid={`sidebar-context-menu-notify-${preset}`}
+                  aria-pressed={model.notifyPreset === preset}
+                  className={`flex-1 rounded px-2 py-1 max-md:py-2 text-xs cursor-pointer transition-colors ${
+                    model.notifyPreset === preset
+                      ? "bg-brand-600/20 text-text-primary"
+                      : "text-text-secondary hover:text-text-primary"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </MenuChoiceRow>,
+          write && colorsEnabled && (
+            <MenuChoiceRow key="color" label="Color">
+              <MenuSwatches
+                options={SESSION_COLOR_OPTIONS.map((o) => ({ key: o.key, label: o.label, className: o.dotClass }))}
+                value={model.sessionColor}
+                onPick={a.color}
+                testIdPrefix="sidebar-context-menu-color"
+              />
+            </MenuChoiceRow>
+          ),
+        ],
+        [extraItems && <Fragment key="plugin">{extraItems}</Fragment>],
+        [
+          write && (
+            <MenuItem
+              key="trash"
+              onClick={a.remove}
+              testId="sidebar-context-menu-delete"
+              icon={icon(Trash2)}
+              className="text-status-error hover:bg-status-error/10"
+            >
+              Move to Trash…
+            </MenuItem>
+          ),
+        ],
+      ]}
+    />
+  );
+}
+
+interface TargetedItemProps {
+  label: string;
+  /** A second line under the label. */
+  detail?: string;
+  /** Label when exactly one sibling is a target and no choice is needed. */
+  singleLabel?: (s: SessionResponse) => string;
+  /** Each sibling's line in the picker. */
+  targetDetail?: (s: SessionResponse) => string;
+  testId: string;
+  glyph: React.ReactNode;
+  indent?: boolean;
+  targets: SessionResponse[];
+  open: boolean;
+  onToggle: () => void;
+  onRun: (sessionId: string) => void;
+}
+
+/** A session-scoped action: runs on its only target, or discloses a list of siblings to choose from. */
+function TargetedItem({
+  label,
+  detail,
+  singleLabel,
+  targetDetail = (s) => s.status,
+  testId,
+  glyph,
+  indent,
+  targets,
+  open,
+  onToggle,
+  onRun,
+}: TargetedItemProps) {
+  const pickerId = useId();
+  const titleOf = (s: SessionResponse) => s.title.trim() || "Untitled session";
+  // Siblings can share a title (a worktree's default is its branch) and a status; an id tells them apart.
+  const clashes = (s: SessionResponse) =>
+    targets.some((t) => t !== s && titleOf(t) === titleOf(s) && targetDetail(t) === targetDetail(s));
+  if (targets.length === 0) return null;
+  if (targets.length === 1) {
+    const only = targets[0]!;
+    return (
+      <MenuItem onClick={() => onRun(only.id)} testId={testId} icon={glyph} indent={indent} detail={detail}>
+        {singleLabel?.(only) ?? label}
+      </MenuItem>
+    );
+  }
   return (
     <>
-      {write && <TriageRow model={model} unreadEnabled={unreadEnabled} actions={a} />}
-      <MenuSeparator />
-      <MenuItem onClick={a.rename} testId="sidebar-context-menu-rename" icon={icon(Pencil)}>
-        Rename
+      <MenuItem
+        onClick={onToggle}
+        testId={testId}
+        ariaExpanded={open}
+        ariaControls={pickerId}
+        icon={glyph}
+        indent={indent}
+        detail={detail}
+      >
+        {label}…
       </MenuItem>
-      {write && model.canStop && (
-        <MenuItem onClick={a.stop} testId="sidebar-context-menu-stop" icon={icon(CircleStop)}>
-          Stop
-        </MenuItem>
-      )}
-      {write && model.canStart && (
-        <MenuItem onClick={a.start} testId="sidebar-context-menu-start" icon={icon(Play)}>
-          Start
-        </MenuItem>
-      )}
-      {canSwitchView && (
-        <MenuItem onClick={a.switchView} testId="sidebar-context-menu-switch-view" icon={icon(SquareTerminal)}>
-          {first!.view === "structured" ? "Switch to terminal" : "Switch to structured view"}
-        </MenuItem>
-      )}
-      {canFork && (
-        <MenuItem onClick={a.fork} testId="sidebar-context-menu-fork" icon={icon(GitFork)}>
-          Fork session
-        </MenuItem>
-      )}
-      {write && a.newSession && (
-        <MenuItem onClick={a.newSession} testId="sidebar-context-menu-new-session" icon={icon(Plus)}>
-          New session in this project
-        </MenuItem>
-      )}
-      {more && (
-        <>
+      <div id={pickerId} hidden={!open} className="pl-3">
+        {targets.map((s) => (
           <MenuItem
-            onClick={() => setMoreOpen((o) => !o)}
-            testId="sidebar-context-menu-more"
-            ariaExpanded={moreOpen}
-            ariaControls={moreId}
-            icon={icon(ChevronRight, `transition-transform ${moreOpen ? "rotate-90" : ""}`)}
+            key={s.id}
+            onClick={() => onRun(s.id)}
+            testId={`${testId}-target`}
+            indent
+            className="text-text-primary hover:bg-surface-700/50"
           >
-            More
+            <span className="truncate">{titleOf(s)}</span>
+            <span className="ml-2 shrink-0 text-xs">
+              {targetDetail(s)}
+              {clashes(s) && ` #${s.id.slice(0, 8)}`}
+            </span>
           </MenuItem>
-          <div id={moreId} hidden={!moreOpen}>
-            {more.switchAgent && (
-              <MenuItem
-                onClick={a.switchAgent}
-                testId="sidebar-context-menu-switch-agent"
-                icon={icon(ArrowLeftRight)}
-                indent
-              >
-                Switch agent
-              </MenuItem>
-            )}
-            {more.autoName && (
-              <MenuItem onClick={a.autoName} testId="sidebar-context-menu-auto-name" icon={icon(Sparkles)} indent>
-                Auto-name now
-              </MenuItem>
-            )}
-            {more.summarize && (
-              <MenuItem onClick={a.summarize} testId="sidebar-context-menu-summarize" icon={icon(ScrollText)} indent>
-                Summarize conversation
-              </MenuItem>
-            )}
-            {more.editWorkdir && (
-              <MenuItem
-                onClick={a.editWorkdir}
-                testId="sidebar-context-menu-edit-workdir"
-                icon={icon(FolderPen)}
-                indent
-              >
-                Edit workdir name
-              </MenuItem>
-            )}
-            {more.addProject && (
-              <MenuItem onClick={a.addProject} testId="sidebar-context-menu-add-project" icon={icon(FolderPlus)} indent>
-                Add project
-              </MenuItem>
-            )}
-            <MenuItem onClick={a.editGroup} testId="sidebar-context-menu-edit-group" icon={icon(Folders)} indent>
-              Edit group
-            </MenuItem>
-          </div>
-        </>
-      )}
-      <MenuSeparator />
-      <MenuChoiceRow label="Notify" hint={NOTIFY_OPTIONS.find((o) => o.preset === model.notifyPreset)?.hint}>
-        <div
-          role="group"
-          aria-label="Notify"
-          className="flex flex-1 rounded-md border border-surface-700 bg-surface-900 p-0.5"
-        >
-          {NOTIFY_OPTIONS.map(({ preset, label }) => (
-            <button
-              key={preset}
-              type="button"
-              onClick={() => a.notify(preset)}
-              data-testid={`sidebar-context-menu-notify-${preset}`}
-              aria-pressed={model.notifyPreset === preset}
-              className={`flex-1 rounded px-2 py-1 max-md:py-2 text-xs cursor-pointer transition-colors ${
-                model.notifyPreset === preset
-                  ? "bg-surface-700 text-text-primary"
-                  : "text-text-secondary hover:text-text-primary"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </MenuChoiceRow>
-      {write && colorsEnabled && (
-        <MenuChoiceRow label="Color">
-          <MenuSwatches
-            options={SESSION_COLOR_OPTIONS.map((o) => ({ key: o.key, label: o.label, className: o.dotClass }))}
-            value={model.sessionColor}
-            onPick={a.color}
-            testIdPrefix="sidebar-context-menu-color"
-          />
-        </MenuChoiceRow>
-      )}
-      {write && (
-        <>
-          <MenuSeparator />
-          <MenuItem
-            onClick={a.remove}
-            testId="sidebar-context-menu-delete"
-            icon={icon(Trash2)}
-            className="text-status-error hover:bg-status-error/10"
-          >
-            Delete
-          </MenuItem>
-        </>
-      )}
+        ))}
+      </div>
     </>
   );
 }

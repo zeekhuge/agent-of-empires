@@ -14,6 +14,9 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
+/** Marks a request whose caller asks for the passphrase itself, so no global prompt opens. */
+export const INLINE_ELEVATION_HEADER = "X-Aoe-Inline-Elevation";
+
 /** Classify a 401 body without consuming it. Non-401 returns null. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;
@@ -28,7 +31,12 @@ export async function classifyAuthError(res: Response): Promise<"login_required"
 
 /** A 401 from a login attempt means a wrong passphrase, not a stale token, so it must not fire `TOKEN_EXPIRED_EVENT`. */
 export function isLoginAttemptPath(path: string): boolean {
-  return path === "/api/login" || path === "/api/login/elevate";
+  return (
+    path === "/api/login" ||
+    path === "/api/login/elevate" ||
+    path === "/api/login/passkey/start" ||
+    path === "/api/login/passkey/finish"
+  );
 }
 
 const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
@@ -60,8 +68,10 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
 
+    // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
+    const sentToken = sameOrigin ? getToken() : null;
     // X-Request-Id correlates a devtools entry with the backend `http.request` span.
-    let patchedInit = attachAuthHeader(sameOrigin, init);
+    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init);
     if (sameOrigin && isApi) {
       try {
         const requestId = crypto.randomUUID();
@@ -78,19 +88,23 @@ export function installFetchErrorToasts(): void {
     try {
       const res = await original(input, patchedInit);
       if (sameOrigin) {
+        // The header names the token current when the response was built, so a slow
+        // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
-        if (rotated) saveToken(rotated);
+        if (rotated && getToken() === sentToken) saveToken(rotated);
       }
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
-        } else if (authError === "unauthorized" && !isLoginAttemptPath(path)) {
+        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
         }
       }
-      if (res.status === 403 && isApi) {
+      // `init.headers` replaces a Request's own headers, as in fetch.
+      const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (res.status === 403 && isApi && !sent.has(INLINE_ELEVATION_HEADER)) {
         try {
           const data = (await res.clone().json()) as { error?: unknown };
           if (data && data.error === "elevation_required") {
@@ -166,9 +180,12 @@ export function resetTokenExpired(): void {
 }
 
 // Skips cross-origin URLs so credentials never leak off-site.
-function attachAuthHeader(sameOrigin: boolean, init: RequestInit | undefined): RequestInit | undefined {
+function attachAuthHeader(
+  sameOrigin: boolean,
+  token: string | null,
+  init: RequestInit | undefined,
+): RequestInit | undefined {
   if (!sameOrigin) return init;
-  const token = getToken();
   let bindingSecret: string | null = null;
   try {
     bindingSecret = getOrCreateDeviceBindingSecret();

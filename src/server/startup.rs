@@ -1,9 +1,11 @@
-//! Bringing the server up.
+//! Bringing the server up: auth mode, fd limits, the listener, and the
+//! background loops it owns.
 
 use crate::cli::serve::AuthMode;
 use crate::file_watch::FileWatchService;
 use crate::server::push::{PushState, STATUS_CHANNEL_CAPACITY};
 use crate::server::rate_limit::RateLimiter;
+use crate::server::tunnel::FunnelReach;
 use anyhow::Context;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -16,7 +18,7 @@ use tracing::info;
 use super::access::{host_from_url, resolve_access_policy};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
-use super::ip_discovery::{discover_tagged_ips, IpKind};
+use super::ip_discovery::{local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
 use super::serve_snapshot::{
@@ -27,7 +29,7 @@ use super::state::{
     AppState, CleanupDefaultsCache, ACP_CHANNEL_CAPACITY, CLEANUP_DEFAULTS_TTL,
     PENDING_ATTACHMENT_TTL,
 };
-use super::status_poll::status_poll_loop;
+use super::status_poll::{maintenance_loop, status_poll_loop};
 use super::token::{
     load_or_generate_token, test_token_grace_override, test_token_lifetime_override,
     write_secret_file, TokenManager, DEFAULT_TOKEN_GRACE,
@@ -35,6 +37,10 @@ use super::token::{
 use crate::server::{api, callback, login, plugin_status, push, session_service, tunnel};
 
 /// Build the owner-only `serve.url` contents for a remotely exposed daemon.
+/// The public tunnel stays first for backwards-compatible display/QR consumers,
+/// while the loopback alternate lets same-host clients (notably the TUI) use the
+/// auth middleware's filesystem-trusted loopback bypass instead of round-tripping
+/// through the tunnel and getting challenged for a browser passphrase session.
 pub(super) fn remote_serve_url_contents(
     remote_base_url: &str,
     local_port: u16,
@@ -51,6 +57,117 @@ pub(super) fn remote_serve_url_contents(
     let remote_url = with_token(remote_base_url);
     let loopback_url = with_token(&format!("http://127.0.0.1:{local_port}"));
     format!("{remote_url}\nlocalhost\t{loopback_url}\n")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishStep {
+    Marker,
+    Url,
+}
+
+/// Back to ours, the public URL goes first and the old marker still says it isn't; any other
+/// change marks first and then drops the public URL.
+fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
+    if reach == FunnelReach::Ours {
+        [PublishStep::Url, PublishStep::Marker]
+    } else {
+        [PublishStep::Marker, PublishStep::Url]
+    }
+}
+
+/// The remote daemon's `serve.url`. Token rotation and a Funnel takeover both rewrite it, one at a
+/// time and from the current token, so neither restores the other's stale contents.
+pub(super) struct RemoteServeUrl {
+    base_url: String,
+    local_port: u16,
+    /// Tailscale only: anything but `Ours` drops the public URL.
+    reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+    write: tokio::sync::Mutex<()>,
+}
+
+impl RemoteServeUrl {
+    fn new(
+        base_url: String,
+        local_port: u16,
+        reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+    ) -> Self {
+        Self {
+            base_url,
+            local_port,
+            reach,
+            write: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn reach(&self) -> FunnelReach {
+        self.reach
+            .as_ref()
+            .map_or(FunnelReach::Ours, |reach| *reach.borrow())
+    }
+
+    fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
+        if reach == FunnelReach::Ours {
+            return remote_serve_url_contents(&self.base_url, self.local_port, token);
+        }
+        let base = format!("http://127.0.0.1:{}", self.local_port);
+        match token {
+            Some(token) => format!("{base}/?token={token}\n"),
+            None => format!("{base}/\n"),
+        }
+    }
+
+    /// Writes `serve.funnel` (absent while the Funnel is ours) and `serve.url` in
+    /// `publish_order`, so a read between the two writes never shows a loopback-only URL
+    /// without the marker that says why.
+    async fn publish(&self, tokens: &TokenManager) {
+        let _write = self.write.lock().await;
+        let token = tokens.current_token().await;
+        let reach = self.reach();
+        let Ok(app_dir) = crate::session::get_app_dir() else {
+            return;
+        };
+        for step in publish_order(reach) {
+            match step {
+                PublishStep::Marker => {
+                    let marker = app_dir.join("serve.funnel");
+                    match reach.marker() {
+                        Some(contents) => write_secret_file(&marker, contents).await,
+                        None => match tokio::fs::remove_file(&marker).await {
+                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                tracing::debug!(target: "serve.tunnel", %error, "failed to remove serve.funnel");
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                PublishStep::Url => {
+                    write_secret_file(
+                        &app_dir.join("serve.url"),
+                        &self.contents(reach, token.as_deref()),
+                    )
+                    .await
+                }
+            }
+        }
+    }
+
+    /// Rewrites `serve.url` each time the Funnel's reach changes, until shutdown.
+    async fn follow_funnel(
+        self: Arc<Self>,
+        tokens: Arc<TokenManager>,
+        shutdown: CancellationToken,
+    ) {
+        let Some(mut reach) = self.reach.clone() else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                changed = reach.changed() => if changed.is_err() { return },
+                _ = shutdown.cancelled() => return,
+            }
+            self.publish(&tokens).await;
+        }
+    }
 }
 
 /// Sleep until the retention sweep started at `swept_at` is due again, waking
@@ -82,7 +199,16 @@ where
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Post-signal shutdown.
+/// Post-signal shutdown: cancel the shared token, arm the force-exit
+/// deadline, then reap plugin workers within four fifths of the window,
+/// leaving the rest for the caller's own cleanup.
+///
+/// A worker that never terminates therefore cannot keep the daemon alive.
+/// It is not free: a reap cut short can leave a worker group SIGTERMed
+/// without the SIGKILL escalation, and a forced exit skips the
+/// post-`axum::serve` cleanup entirely (acp detach, tunnel SIGTERM of
+/// cloudflared, removal of serve.passphrase). The PID file is swept by
+/// `daemon_pid`'s stale-PID check on the next start.
 async fn run_shutdown_sequence<R, F>(
     shutdown: &CancellationToken,
     grace: Duration,
@@ -112,7 +238,18 @@ async fn run_shutdown_sequence<R, F>(
     }
 }
 
-/// Raise the soft `RLIMIT_NOFILE` so the server can sustain many WS terminals at once.
+/// Raise the soft `RLIMIT_NOFILE` so the server can sustain many WS
+/// terminals at once. macOS's default soft cap of 256 is exhausted
+/// quickly: each WS terminal consumes ~3 file descriptors (PTY master +
+/// cloned reader + writer) plus tokio plumbing, so a handful of mobile
+/// reconnect bursts leaves `openpty` and the child-spawn `dup` calls
+/// failing with EMFILE.
+///
+/// Targets the smaller of 8192 and the hard limit. Setting soft = hard
+/// directly is unreliable on macOS where the hard limit reports as
+/// `RLIM_INFINITY` but the kernel caps allocation at
+/// `kern.maxfilesperproc`; clamping to a known-good value avoids the
+/// `setrlimit` rejection.
 #[cfg(unix)]
 pub(super) fn raise_fd_limit() {
     use nix::sys::resource::{getrlimit, setrlimit, Resource};
@@ -140,11 +277,17 @@ pub(super) fn raise_fd_limit() {
 #[cfg(not(unix))]
 pub(super) fn raise_fd_limit() {}
 
-pub struct ServerConfig<'a> {
+pub(crate) struct ServerConfig<'a> {
     pub profile: &'a str,
     pub host: &'a str,
     pub port: u16,
-    /// Auth mode the operator asked for.
+    pub core_only: bool,
+    pub read_acquisition: bool,
+    /// Auth mode the operator asked for. Carried whole rather than
+    /// flattened to a "no token" bool so `start_server` can tell
+    /// `--auth=passphrase` (token off, passphrase wall on) apart from
+    /// `--auth=none` (no gate) and refuse to bind when the requested
+    /// mode's gate is missing. See #3843.
     pub auth_mode: AuthMode,
     pub read_only: bool,
     pub remote: bool,
@@ -153,8 +296,13 @@ pub struct ServerConfig<'a> {
     pub no_tailscale: bool,
     pub is_daemon: bool,
     pub passphrase: Option<&'a str>,
-    /// True when the server sits behind an external reverse proxy that terminates TLS.
+    /// True when the server sits behind an external reverse proxy
+    /// that terminates TLS. Forces cookies to `; Secure` and trusts
+    /// `X-Forwarded-For` / `cf-connecting-ip` from loopback peers,
+    /// same surface as `remote`, without spawning a tunnel.
     pub behind_proxy: bool,
+    /// Per-bind opt-out of the 426 plaintext-remote gate.
+    pub allow_plaintext_remote: bool,
     pub open_browser: bool,
     /// Operator-supplied `--allowed-host` entries, merged with the derived
     /// loopback/bind/tunnel set by `resolve_access_policy`. See #2735.
@@ -164,8 +312,9 @@ pub struct ServerConfig<'a> {
     pub extra_allowed_origins: Vec<String>,
 }
 
-/// Resolve the coarse auth-mode label the same way `/api/about` reports it, so the value is
-/// derived once from a single place.
+/// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
+/// the value is derived once from a single place. Token auth wins over a
+/// passphrase second factor when both are configured.
 pub(crate) async fn resolve_auth_mode(
     token_manager: &TokenManager,
     login_manager: &login::LoginManager,
@@ -180,6 +329,13 @@ pub(crate) async fn resolve_auth_mode(
 }
 
 /// Refuse to bind when the requested [`AuthMode`] has no live gate.
+///
+/// Each mode names one thing that must exist: `token` a URL token,
+/// `passphrase` the login wall. `none` is the only mode allowed to have
+/// neither, and the CLI already confines it to a loopback bind or an
+/// explicit `--behind-proxy`. Asking for a stronger mode must never
+/// resolve to a weaker one than the default, so an unwired gate is a
+/// startup failure rather than a warning over an open port. See #3843.
 fn check_auth_gate(
     auth_mode: AuthMode,
     token_gate: bool,
@@ -200,31 +356,138 @@ fn check_auth_gate(
     )
 }
 
+/// A daemon started without a passphrase must not inherit a dead predecessor's.
+async fn sync_passphrase_file(path: &std::path::Path, passphrase: Option<&str>) {
+    match passphrase {
+        Some(pp) => write_secret_file(path, pp).await,
+        None => remove_passphrase_file(path).await,
+    }
+}
+
+/// Absent is the normal case for a daemon that ran without a passphrase.
+async fn remove_passphrase_file(path: &std::path::Path) {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            target: "auth.passphrase",
+            %error,
+            "could not remove serve.passphrase"
+        ),
+    }
+}
+
 /// systemd `Type=notify` readiness. No-op unless `NOTIFY_SOCKET` is set.
 #[cfg(unix)]
-fn notify_ready(status: &str) {
-    use sd_notify::NotifyState;
-    if let Err(e) = sd_notify::notify(&[NotifyState::Ready, NotifyState::Status(status)]) {
+async fn notify_ready(addr: &str) {
+    let message = format!("READY=1\nSTATUS=listening on {addr}\n");
+    if let Err(e) = crate::process::systemd::notify::send(message).await {
         tracing::warn!(target: "serve.lifecycle", "sd_notify READY failed: {e}");
     }
 }
 
 #[cfg(not(unix))]
-fn notify_ready(_status: &str) {}
+async fn notify_ready(_status: &str) {}
 
 #[cfg(unix)]
-fn notify_stopping() {
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+async fn notify_stopping() {
+    let _ = crate::process::systemd::notify::send(b"STOPPING=1\n").await;
 }
 
 #[cfg(not(unix))]
-fn notify_stopping() {}
+async fn notify_stopping() {}
 
-pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
+/// Bounds a remote start from the moment the Daemon starts, so a Tunnel that never comes up
+/// stops on its own even when nothing is waiting on it. Longer than one 60 s Tailscale step,
+/// so first-time HTTPS cert provisioning still fits.
+pub(crate) const TUNNEL_STARTUP_DEADLINE: Duration = Duration::from_secs(90);
+
+async fn within_tunnel_deadline<T>(
+    deadline: tokio::time::Instant,
+    start: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout_at(deadline, start)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "The HTTPS tunnel did not come up within {}s, so the daemon stopped.\n\n\
+                 Most likely cause: Tailscale Funnel needs HTTPS certs or ACL approval, or \
+                 cloudflared is rate-limited or offline. Re-run with AGENT_OF_EMPIRES_DEBUG=1 \
+                 and check debug.log for details.",
+                TUNNEL_STARTUP_DEADLINE.as_secs()
+            ))
+        })
+}
+
+/// Drops `start` on a signal so its guards run their cleanup.
+async fn until_terminated<T>(
+    terminated: &CancellationToken,
+    start: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        biased;
+        _ = terminated.cancelled() => anyhow::bail!("Stopped by a signal before startup finished"),
+        result = start => result,
+    }
+}
+
+/// Cancelled by the first SIGINT, SIGTERM or SIGHUP. Registered up front so a signal during
+/// startup stops it, rather than killing the process with no `Drop` run.
+fn watch_termination_signals() -> CancellationToken {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let register = |kind: SignalKind, name: &str| {
+            signal(kind)
+                .inspect_err(|error| {
+                    tracing::warn!(target: "serve.shutdown", signal = name, %error, "could not register signal handler");
+                })
+                .ok()
+        };
+        let mut sigterm = register(SignalKind::terminate(), "SIGTERM");
+        let mut sighup = register(SignalKind::hangup(), "SIGHUP");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = async { if tokio::signal::ctrl_c().await.is_err() { std::future::pending().await } } => {
+                    tracing::info!(target: "serve.shutdown", signal = "SIGINT", "received signal, shutting down");
+                }
+                _ = async { match sigterm { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
+                    tracing::info!(target: "serve.shutdown", signal = "SIGTERM", "received signal, shutting down");
+                }
+                _ = async { match sighup { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
+                    tracing::info!(target: "serve.shutdown", signal = "SIGHUP", "received signal, shutting down");
+                }
+            }
+            cancel.cancel();
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        tracing::info!(target: "serve.shutdown", "received ctrl-c, shutting down");
+        cancel.cancel();
+    });
+    token
+}
+
+/// Retain lifecycle ownership until runtime publication, then release it before
+/// processing configuration mutations that need the same transaction.
+pub(crate) async fn start_server(
+    config: ServerConfig<'_>,
+    transaction: crate::daemon::lifecycle::Transaction,
+) -> anyhow::Result<()> {
+    let terminated = watch_termination_signals();
+    let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
     let ServerConfig {
         profile,
         host,
         port,
+        core_only,
+        read_acquisition,
         auth_mode,
         read_only,
         remote,
@@ -234,6 +497,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         is_daemon,
         passphrase,
         behind_proxy,
+        allow_plaintext_remote,
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
@@ -253,17 +517,56 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         FileWatchService::noop()
     });
 
-    let instances = load_all_instances(&file_watch)?;
+    let ownership_repair = if !read_only && std::env::var_os("AOE_CITYHALL_MODE").is_none() {
+        if crate::session::list_profiles().is_ok_and(|profiles| profiles.is_empty()) {
+            let stale_default = read_acquisition && {
+                let configured_default =
+                    crate::session::config::Config::load_or_warn().default_profile;
+                !configured_default.is_empty()
+                    && (profile.is_empty() || profile == configured_default)
+            };
+            if !stale_default {
+                crate::session::Storage::new(profile, file_watch.clone())?;
+            }
+        }
+        super::startup_recovery::repair_startup_profile_ownership(&file_watch)
+    } else {
+        Ok(())
+    };
+    let (loaded, metadata) = super::reload::load_profiles_for_reload(&file_watch);
+    let metadata = metadata.and_then(|metadata| {
+        ownership_repair
+            .map(|()| metadata)
+            .map_err(|source| super::reload::ReloadFailure {
+                health: crate::daemon::RuntimeHealth::Degraded {
+                    code: crate::daemon::ReloadFailureCode::ProfileData,
+                    profiles: Vec::new(),
+                },
+                source,
+            })
+    });
+    let (canonical_metadata, canonical_health, canonical_diagnostics) = match metadata {
+        Ok(metadata) => (metadata, crate::daemon::RuntimeHealth::Healthy, Vec::new()),
+        Err(error) => {
+            tracing::warn!(target: "server.runtime", %error, "native runtime unavailable; healthy CLI components remain readable");
+            let diagnostics = error.owner_diagnostics();
+            (
+                super::reload::CanonicalMetadata::default(),
+                error.health,
+                diagnostics,
+            )
+        }
+    };
 
     // Only `--auth=token` issues a URL token.
     let auth_token = match auth_mode {
         AuthMode::Token => Some(load_or_generate_token().await?),
         AuthMode::Passphrase | AuthMode::None => None,
     };
-    if matches!(auth_mode, AuthMode::None) {
+    if matches!(auth_mode, AuthMode::None) && !core_only {
         eprintln!(
             "WARNING: Running without authentication. \
-             Anyone with network access to this port can control your agent sessions."
+         Anyone with network access to this port can control your agent sessions."
         );
     }
 
@@ -304,6 +607,10 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     } else {
         login::LoginManager::new(passphrase)
     });
+    let passkey_manager = Arc::new(match crate::session::get_app_dir() {
+        Ok(app_dir) => super::passkeys::PasskeyManager::with_persistence(&app_dir, passphrase),
+        Err(_) => super::passkeys::PasskeyManager::in_memory(),
+    });
     let rate_limiter = Arc::new(RateLimiter::new());
 
     // Fail closed before anything binds.
@@ -312,7 +619,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     if matches!(auth_mode, AuthMode::Passphrase) {
         eprintln!(
             "Passphrase authentication: no URL token is issued. Callers reaching \
-             this port sign in with the passphrase."
+         this port sign in with the passphrase."
         );
     }
 
@@ -322,10 +629,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
 
     // Persist the plaintext passphrase so the TUI can display it on reopen, including after
     // a TUI restart or when the daemon was started from the CLI.
-    if let Some(pp) = passphrase {
-        if let Ok(app_dir) = crate::session::get_app_dir() {
-            write_secret_file(&app_dir.join("serve.passphrase"), pp).await;
-        }
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        sync_passphrase_file(&app_dir.join("serve.passphrase"), passphrase).await;
     }
 
     // Push notifications.
@@ -366,15 +671,18 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         // Approval pushes are dispatched from `acp_event_listener`, which subscribes to the
         // broadcast that ChannelSink::publish feeds and has `Arc<AppState>` in scope
         // without a closure dance through the supervisor.
-        let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink {
-            tx: acp_events_tx.clone(),
-            event_store: acp_event_store.clone(),
-            control_cache: acp_control_cache.clone(),
-        });
-        let supervisor = std::sync::Arc::new(crate::acp::supervisor::Supervisor::with_capacity(
-            sink,
-            config.acp.max_concurrent_workers,
+        let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink::new(
+            acp_events_tx.clone(),
+            acp_event_store.clone(),
+            acp_control_cache.clone(),
         ));
+        let supervisor = std::sync::Arc::new(
+            crate::acp::supervisor::Supervisor::with_capacity(
+                sink,
+                config.acp.max_concurrent_workers,
+            )
+            .with_native_admission(),
+        );
         // Seed the seq counter from disk so fresh publishes don't collide with restored
         // history.
         supervisor.hydrate_seqs(acp_event_store.all_session_seqs());
@@ -383,7 +691,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
     let status_tx = broadcast::channel(STATUS_CHANNEL_CAPACITY).0;
     // The Tier 1 plugin worker host.
-    let instances = Arc::new(RwLock::new(instances));
+    let instances = Arc::new(RwLock::new(loaded.instances));
     let instance_locks = Arc::new(RwLock::new(std::collections::HashMap::new()));
     let idempotency_locks = Arc::new(RwLock::new(std::collections::HashMap::new()));
     let telemetry_session_creates = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -402,6 +710,8 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     ));
 
     // the daemon serves fine without plugin workers.
+    // The host API includes mutating session.meta.set/cas, so a read-only
+    // daemon must not run plugin workers at all: gate the host on !read_only.
     let plugin_host = if read_only {
         tracing::info!(target: "plugin.host", "plugin host disabled in read-only serve mode");
         None
@@ -419,7 +729,6 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                         policy: Arc::new(policy),
                         profile: profile.to_string(),
                         cityhall_mode,
-                        status_tx: status_tx.clone(),
                     })),
                     Err(e) => {
                         tracing::warn!(
@@ -429,7 +738,12 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                         None
                     }
                 };
-                match crate::plugin::host::PluginHost::new(&app_dir, profile, session_rpc) {
+                match crate::plugin::host::PluginHost::new(
+                    &app_dir,
+                    profile,
+                    session_rpc,
+                    session_service.work.clone(),
+                ) {
                     Ok(host) => Some(host),
                     Err(e) => {
                         tracing::warn!(target: "plugin.host", "plugin host disabled: {e:#}");
@@ -451,57 +765,66 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     // telemetry snapshot both read this single value.
     let auth_mode = resolve_auth_mode(&token_manager, &login_manager).await;
 
-    let addr = format!("{}:{}", host, port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let local_port = listener.local_addr()?.port();
+    let listener = if core_only {
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind((host, port)).await?)
+    };
+    let local_port = listener
+        .as_ref()
+        .map(|listener| listener.local_addr().map(|addr| addr.port()))
+        .transpose()?
+        .unwrap_or(0);
+    let socket_path = crate::daemon::transport::local_socket_path()?;
+    let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     {
         let instances = instances.read().await;
         crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
     }
 
-    // Start tunnel if remote mode.
-    let tailscale_ok = if remote && !no_tailscale {
-        let available = tunnel::tailscale_available().await;
-        tracing::debug!(target: "http.middleware",
-            no_tailscale,
-            tailscale_available = available,
-            "tunnel: choosing transport"
-        );
-        available
-    } else {
-        if remote && no_tailscale {
-            tracing::debug!(target: "http.middleware", "tunnel: --no-tailscale set, skipping Tailscale auto-detection");
-        }
-        false
-    };
-
+    let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote {
-        let handle = if let (Some(name), Some(url)) = (tunnel_name, tunnel_url) {
-            tunnel::TunnelHandle::spawn_named(name, url, local_port).await?
-        } else if tailscale_ok {
-            info!("Tailscale detected; using Tailscale Funnel for stable HTTPS origin");
-            // Do NOT fall back to Cloudflare on Tailscale failure.
-            tunnel::TunnelHandle::spawn_tailscale(local_port)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Tailscale Funnel setup failed: {e}\n\n\
-                         aoe detected a logged-in Tailscale on this host and did not \
-                         fall back to Cloudflare, because doing so silently would \
-                         give you a rotating URL that breaks installed PWAs (the \
-                         reason Tailscale is the preferred transport).\n\n\
-                         Ways to move forward:\n  \
-                         - Fix the Tailscale issue above and re-run `aoe serve --remote`.\n  \
-                         - Re-run with `aoe serve --remote --no-tailscale` to use \
-                         Cloudflare intentionally (quick-tunnel URL rotates on restart).\n  \
-                         - Re-run with `--tunnel-name <name> --tunnel-url <host>` \
-                         to use a named Cloudflare tunnel."
-                    )
-                })?
-        } else {
-            tunnel::TunnelHandle::spawn_quick(local_port).await?
-        };
+        // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
+        let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
+            let tailscale_ok = if tunnel::skips_tailscale(no_tailscale, tunnel_name, tunnel_url) {
+                tracing::debug!(target: "http.middleware", "tunnel: --no-tailscale or a named tunnel, skipping Tailscale auto-detection");
+                false
+            } else {
+                let probe = tunnel::tailscale_probe().await;
+                tracing::debug!(target: "http.middleware",
+                    ?probe,
+                    "tunnel: choosing transport"
+                );
+                probe.use_funnel()?
+            };
+            anyhow::Ok(if let (Some(name), Some(url)) = (tunnel_name, tunnel_url) {
+                tunnel::TunnelHandle::spawn_named(name, url, local_port).await?
+            } else if tailscale_ok {
+                info!("Tailscale detected; using Tailscale Funnel for stable HTTPS origin");
+                // Do NOT fall back to Cloudflare on Tailscale failure.
+                tunnel::TunnelHandle::spawn_tailscale(local_port)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Tailscale Funnel setup failed: {e}\n\n\
+                             aoe detected a logged-in Tailscale on this host and did not \
+                             fall back to Cloudflare, because doing so silently would \
+                             give you a rotating URL that breaks installed PWAs (the \
+                             reason Tailscale is the preferred transport).\n\n\
+                             Ways to move forward:\n  \
+                             - Fix the Tailscale issue above and re-run `aoe serve --remote`.\n  \
+                             - Re-run with `aoe serve --remote --no-tailscale` to use \
+                             Cloudflare intentionally (quick-tunnel URL rotates on restart).\n  \
+                             - Re-run with `--tunnel-name <name> --tunnel-url <host>` \
+                             to use a named Cloudflare tunnel."
+                        )
+                    })?
+            } else {
+                tunnel::TunnelHandle::spawn_quick(local_port).await?
+            })
+        }))
+        .await?;
 
         let tunnel_url_with_token = if let Some(ref token) = auth_token {
             format!("{}/?token={}", handle.url, token)
@@ -528,10 +851,10 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             if !handle.is_stable_origin() {
                 eprintln!(
                     "\nNote: this Cloudflare quick tunnel URL changes on every restart.\n\
-                     Installed PWAs (home-screen apps) break when the URL changes.\n\
-                     For a stable installable dashboard, install Tailscale and run\n\
-                     `tailscale up` on this host before `aoe serve --remote`, or use\n\
-                     a named Cloudflare tunnel via --tunnel-name/--tunnel-url.\n"
+                 Installed PWAs (home-screen apps) break when the URL changes.\n\
+                 For a stable installable dashboard, install Tailscale and run\n\
+                 `tailscale up` on this host before `aoe serve --remote`, or use\n\
+                 a named Cloudflare tunnel via --tunnel-name/--tunnel-url.\n"
                 );
             }
         }
@@ -539,10 +862,14 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         // Keep the public tunnel URL first for backwards-compatible consumers,
         // plus a loopback alternate so same-host clients do not round-trip
         // through the tunnel and hit the passphrase wall.
+        let serve_url = Arc::new(RemoteServeUrl::new(
+            handle.url.clone(),
+            local_port,
+            handle.funnel_reach(),
+        ));
+        serve_url.publish(&token_manager).await;
+        remote_serve_url = Some(serve_url);
         if let Ok(app_dir) = crate::session::get_app_dir() {
-            let contents =
-                remote_serve_url_contents(&handle.url, local_port, auth_token.as_deref());
-            write_secret_file(&app_dir.join("serve.url"), &contents).await;
             // serve.mode lets the TUI reattach to a running daemon and render the right
             // transport label.
             let mode = format!("{}\n", handle.mode_label());
@@ -555,8 +882,17 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         handle.spawn_health_monitor();
 
         Some(handle)
+    } else if core_only {
+        println!("aoe core daemon listening on {}", socket_path.display());
+        let app_dir = crate::session::get_app_dir()?;
+        tokio::fs::write(app_dir.join("serve.mode"), "core\n").await?;
+        match tokio::fs::remove_file(app_dir.join("serve.url")).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        None
     } else {
-        // Local mode: print URLs as before.
         let make_url = |h: &str| {
             if let Some(ref token) = auth_token {
                 format!("http://{}:{}/?token={}", h, port, token)
@@ -566,38 +902,55 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         };
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
+        // When bound to 0.0.0.0 we're reachable on all three; on a specific
+        // host we just surface that one.
         let labeled_urls: Vec<(IpKind, String)> = if host == "0.0.0.0" {
-            let mut urls: Vec<(IpKind, String)> = discover_tagged_ips()
+            local_published_hosts()
                 .into_iter()
-                .map(|(kind, ip)| (kind, make_url(&ip.to_string())))
-                .collect();
-            urls.push((IpKind::Loopback, make_url("localhost")));
-            urls
+                .map(|(kind, host)| (kind, make_url(&host)))
+                .collect()
         } else {
             vec![(IpKind::Loopback, make_url(host))]
         };
 
-        // A build without the dashboard bundle still serves the API, so the
-        // banner must not promise a page that is not there.
-        if cfg!(feature = "web") {
-            println!("aoe web dashboard running at:");
-        } else {
-            println!("aoe daemon running at (API only, no dashboard bundle):");
-        }
-        for (_, u) in &labeled_urls {
-            println!("  {}", u);
-        }
-        if auth_token.is_some() && cfg!(feature = "web") {
-            println!();
-            println!(
-                "Open any URL above in a browser. Share it to access from other devices on your network."
-            );
+        // The daemon child's stdout is the log file, which must never hold the token.
+        if !is_daemon {
+            // A build without the dashboard bundle still serves the API, so the
+            // banner must not promise a page that is not there.
+            if cfg!(feature = "web") {
+                println!("aoe web dashboard running at:");
+            } else {
+                println!("aoe daemon running at (API only, no dashboard bundle):");
+            }
+            for (_, u) in &labeled_urls {
+                println!("  {}", u);
+            }
+            if auth_token.is_some() && cfg!(feature = "web") {
+                println!();
+                if allow_plaintext_remote {
+                    println!(
+                        "Open any URL above in a browser. Share it to access from other devices on your network."
+                    );
+                } else {
+                    println!(
+                        "Open the localhost URL in a browser. Other devices get 426 until you front aoe with HTTPS, or pass --dangerously-allow-plaintext-remote."
+                    );
+                }
+            }
         }
 
         if open_browser && !is_daemon {
             if cfg!(feature = "web") {
-                if let Some((_, primary)) = labeled_urls.first() {
-                    maybe_open_browser(primary);
+                // The gate refuses plaintext LAN and tailnet URLs, so open the loopback one.
+                let openable = if allow_plaintext_remote {
+                    labeled_urls.first()
+                } else {
+                    labeled_urls
+                        .iter()
+                        .find(|(kind, _)| *kind == IpKind::Loopback)
+                };
+                if let Some((_, url)) = openable {
+                    maybe_open_browser(url);
                 }
             } else {
                 // Opening a browser on an API-only daemon lands on a 404.
@@ -650,17 +1003,62 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         ?allowed_origins,
         "resolved DNS-rebinding allowlist"
     );
+    if allow_plaintext_remote {
+        tracing::warn!(
+            target: "http.access",
+            "DANGEROUS: plaintext HTTP from non-loopback peers is allowed by \
+             --dangerously-allow-plaintext-remote"
+        );
+    } else {
+        tracing::info!(
+            target: "http.access",
+            "plaintext HTTP from non-loopback peers is rejected with 426"
+        );
+    }
 
+    let runtime_namespace = socket_path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::to_str)
+        .context("daemon namespace is not UTF-8")?
+        .to_owned();
+    let runtime_tmux_socket = tokio::task::spawn_blocking(crate::tmux::native_socket_locator)
+        .await?
+        .and_then(|path| path.to_str().map(str::to_owned));
+    let shutdown = session_service.work.shutdown.clone();
     let state = Arc::new(AppState {
-        profile: profile.to_string(),
+        profile: if profile.is_empty() {
+            canonical_metadata.default_profile.clone()
+        } else {
+            profile.to_owned()
+        }
+        .into(),
+        core_only,
         read_only,
         cityhall_mode,
         instances,
+        profile_namespace: Arc::new(RwLock::new(())),
+        publication: Arc::new(RwLock::new(())),
+        reload_lane: tokio::sync::Mutex::new(()),
+        canonical_metadata: RwLock::new(canonical_metadata),
+        canonical_health: RwLock::new(canonical_health),
+        canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
+        runtime: super::runtime::NativeRuntime::new(
+            runtime_namespace,
+            runtime_tmux_socket,
+            session_service.work.clone(),
+        ),
+        runtime_read_cache: std::sync::RwLock::new(loaded.cache),
         session_service,
         token_manager: Arc::clone(&token_manager),
         login_manager: Arc::clone(&login_manager),
+        passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || behind_proxy,
+        trust_cf_header: tunnel_handle
+            .as_ref()
+            .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
+        allow_plaintext_remote,
         auth_mode,
         serve_mode,
         allowed_hosts,
@@ -678,6 +1076,9 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
+        runtime_read_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::server::runtime_ws::RUNTIME_READ_CONCURRENCY,
+        )),
         recently_restarted: crate::session::recovery::new_recently_restarted(),
         mutation_epoch: Arc::clone(&mutation_epoch),
         recovery_pending: crate::session::recovery::new_recovery_pending(),
@@ -691,6 +1092,7 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         remote_owner_cache: RwLock::new(std::collections::HashMap::new()),
         changed_files_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         status_tx,
+        lifecycle: crate::server::lifecycle_feed::LifecycleFeed::new(),
         acp_events_tx: acp_events_tx.clone(),
         acp_event_store: acp_event_store.clone(),
         acp_control_cache: acp_control_cache.clone(),
@@ -709,35 +1111,61 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
         acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
-        shutdown: CancellationToken::new(),
+        shutdown,
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
+    state.session_service.bind_native_state(&state);
 
     let app = build_router(state.clone());
 
-    // Acp workers for persisted sessions get auto-spawned by the reconciler in
-    // `status_poll_loop`.
+    // Maintenance starts persisted ACP workers, including later CLI additions.
 
     // Seed acp sessions' status from the on-disk event log before any background task runs.
     seed_acp_statuses(state.clone()).await;
+    let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
+    let mut failed_repairs = std::collections::HashSet::new();
+    if !state.read_only {
+        if pending_tool_retirements.is_some() {
+            crate::server::api::sessions::recover_pending_purges(&state).await;
+            failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
+            crate::server::api::recover_pending_terminal_handoffs(
+                &state,
+                crate::server::api::HandoffRecovery::Startup,
+            )
+            .await;
+            pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
+        }
+        super::startup_recovery::publish_startup_identity(&state).await;
+    }
 
-    // Two-phase startup recovery.
-    let recovery_inputs = daemon_startup_recovery_mark(state.clone()).await;
+    // Mark recovery before status polling can observe missing recovering panes.
+    let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
+    super::pane::seed_initial_observations(&state, pending_tool_retirements.as_deref()).await?;
+    state.runtime.publish(&state).await?;
+    {
+        let runtime_state = state.clone();
+        state
+            .runtime
+            .work
+            .spawn("server.runtime_publisher", async move {
+                super::runtime::publish_loop(runtime_state).await;
+            });
+    }
 
-    // Periodic opt-in `usage_snapshot` loop.
-    spawn_serve_snapshot_loop(state.clone());
+    spawn_serve_snapshot_loop(state.clone()).await;
 
     // GC the recently_restarted suppression map periodically; the TTL check on read filters
     // but does not remove entries.
     {
         let gc_map = state.recently_restarted.clone();
         let shutdown = state.shutdown.clone();
-        crate::task_util::spawn_supervised(
-            "server.gc.recently_restarted",
-            crate::task_util::PanicPolicy::Log,
-            async move {
+        state
+            .runtime
+            .work
+            .spawn("server.gc.recently_restarted", async move {
                 let mut interval =
                     tokio::time::interval(crate::session::recovery::RECENTLY_RESTARTED_GC_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -749,46 +1177,41 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                         _ = shutdown.cancelled() => break,
                     }
                 }
-            },
-        );
+            });
     }
 
     // Trash retention sweep.
     if !state.read_only {
         let sweep_state = state.clone();
         let shutdown = state.shutdown.clone();
-        crate::task_util::spawn_supervised(
-            "server.trash_retention_sweep",
-            crate::task_util::PanicPolicy::Log,
-            async move {
-                // One-shot startup backfill.
-                crate::server::api::reconcile_trashed_worktrees(&sweep_state).await;
-                // Same one-shot startup slot.
-                crate::server::api::reconcile_worktree_paths(&sweep_state).await;
-                loop {
-                    let swept_at = tokio::time::Instant::now();
-                    crate::server::api::purge_expired_trash(&sweep_state).await;
-                    // Q5.
-                    let store = sweep_state.acp_event_store.clone();
-                    let pruned = tokio::task::spawn_blocking(move || {
-                        store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
-                    })
-                    .await
-                    .unwrap_or(0);
-                    if pruned > 0 {
-                        tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
-                    }
-                    let interval = || async {
-                        tokio::task::spawn_blocking(crate::server::api::trash_sweep_interval)
-                            .await
-                            .unwrap_or(Duration::from_secs(60 * 60))
-                    };
-                    if !wait_for_trash_sweep(swept_at, interval, &shutdown).await {
-                        break;
-                    }
+        state.runtime.work.spawn("server.trash_retention_sweep", async move {
+            loop {
+                let swept_at = tokio::time::Instant::now();
+                crate::server::api::purge_expired_trash(&sweep_state).await;
+                // Q5: reclaim attachment bytes buffered for a queued prompt that
+                // never drained. Removal/clear/drain/session-delete drop these
+                // already, so this only catches the stranded tail.
+                let store = sweep_state.acp_event_store.clone();
+                let pruned = tokio::task::spawn_blocking(move || {
+                    store.prune_pending_attachments_older_than(PENDING_ATTACHMENT_TTL)
+                })
+                .await
+                .unwrap_or(0);
+                if pruned > 0 {
+                    tracing::info!(target: "acp.queue", pruned, "pruned stale queued-prompt attachments past TTL");
                 }
-            },
-        );
+                // The cadence follows the configured retention, so a sub-hour
+                // window is honoured instead of waiting out a fixed hour.
+                let interval = || async {
+                    tokio::task::spawn_blocking(crate::server::api::trash_sweep_interval)
+                        .await
+                        .unwrap_or(Duration::from_secs(60 * 60))
+                };
+                if !wait_for_trash_sweep(swept_at, interval, &shutdown).await {
+                    break;
+                }
+            }
+        });
     }
 
     if let Some((lock, candidates)) = recovery_inputs {
@@ -797,10 +1220,10 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
             let pending = state.recovery_pending.clone();
             let recently = state.recently_restarted.clone();
             let shutdown = state.shutdown.clone();
-            crate::task_util::spawn_supervised(
-                "server.startup_recovery_refresher",
-                crate::task_util::PanicPolicy::Log,
-                async move {
+            state
+                .runtime
+                .work
+                .spawn("server.startup_recovery_refresher", async move {
                     let mut interval =
                         tokio::time::interval(crate::session::recovery::RECENTLY_RESTARTED_TTL / 2);
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -819,65 +1242,105 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
                             _ = shutdown.cancelled() => break,
                         }
                     }
-                },
-            );
+                });
         }
 
         let cascade_state = state.clone();
-        crate::task_util::spawn_supervised(
-            "server.startup_recovery_cascade",
-            crate::task_util::PanicPolicy::Log,
-            async move {
+        state
+            .runtime
+            .work
+            .spawn("server.startup_recovery_cascade", async move {
                 daemon_startup_recovery_cascade(cascade_state, lock, candidates).await;
-            },
-        );
+            });
     }
 
     // Spawn background tasks
+    let (sandbox_health_tx, sandbox_health_rx) =
+        tokio::sync::watch::channel(Arc::new(std::collections::HashMap::new()));
     let poll_state = state.clone();
-    crate::task_util::spawn_supervised(
-        "server.status_poll_loop",
-        crate::task_util::PanicPolicy::Log,
-        async move {
-            status_poll_loop(poll_state).await;
-        },
-    );
+    state
+        .runtime
+        .work
+        .spawn("server.status_poll_loop", async move {
+            status_poll_loop(poll_state, sandbox_health_rx).await;
+        });
 
     super::systemd_reconcile::spawn(state.clone());
 
-    // File-watch wire-up.
+    let maintenance_state = state.clone();
+    state
+        .runtime
+        .work
+        .spawn("server.maintenance_loop", async move {
+            maintenance_loop(maintenance_state, sandbox_health_tx).await;
+        });
+
+    // File-watch wire-up: register the initial per-profile subscriptions
+    // BEFORE the server starts serving requests so cold-start writes do not
+    // rely solely on the 2s polling fallback. Per-profile subscribe errors
+    // are still logged and skipped; polling stays canonical when a watch
+    // cannot be installed.
     init_disk_watch_subscriptions(state.clone()).await;
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        let file_watch = state.file_watch.clone();
+        let shutdown = state.shutdown.clone();
+        state
+            .runtime
+            .work
+            .spawn("server.log_filter_watcher", async move {
+                tokio::select! {
+                    _ = crate::logging::watch_runtime_filter(file_watch, app_dir) => {}
+                    _ = shutdown.cancelled() => {}
+                }
+            });
+    }
     {
         let consumer_state = state.clone();
-        crate::task_util::spawn_supervised(
-            "server.disk_watcher_consumer",
-            crate::task_util::PanicPolicy::Log,
-            async move {
+        state
+            .runtime
+            .work
+            .spawn("server.disk_watcher_consumer", async move {
                 disk_watcher_consumer(consumer_state).await;
-            },
-        );
+            });
     }
 
     // Acp broadcast listener.
     {
         let listener_state = state.clone();
-        crate::task_util::spawn_supervised(
-            "server.acp_event_listener",
-            crate::task_util::PanicPolicy::Log,
-            async move {
+        state
+            .runtime
+            .work
+            .spawn("server.acp_event_listener", async move {
                 acp_event_listener(listener_state).await;
-            },
-        );
+            });
     }
 
-    // Push-notification consumer.
-    push::spawn_consumer(state.clone());
+    push::spawn_consumer(state.clone()).await;
+    callback::spawn_consumer(state.clone()).await;
 
-    // Per-session dispatcher callback consumer.
-    callback::spawn_consumer(state.clone());
+    // Report this process's own session commits exactly; the disk consumer covers the rest.
+    // Held for the server's lifetime, and only worth running when a plugin host consumes it.
+    let _lifecycle_observer = state
+        .plugin_host
+        .as_ref()
+        .map(|_| state.lifecycle.install_commit_observer());
 
     // Launch plugin workers for every active plugin that declares a runtime.
+    // Non-blocking: each worker runs in its own supervised task. A daemon with
+    // no community plugin workers (the common case) does nothing here.
     if let Some(host) = state.plugin_host.clone() {
+        // Record the sessions on disk before a worker can list them, so a change made after
+        // its list is reported against that baseline instead of being absorbed into it.
+        let (feed, file_watch) = (state.lifecycle.clone(), state.file_watch.clone());
+        let baseline = feed
+            .establish_baseline(move || load_all_instances(&file_watch))
+            .await;
+        if !baseline {
+            tracing::warn!(
+                target: "server.lifecycle",
+                "no lifecycle baseline could be read; workers start anyway and session.lifecycle.changed may miss changes made before the next disk reload"
+            );
+        }
         // Subscribe before any worker can register, or a transition published meanwhile has no
         // forwarder to carry it.
         plugin_status::spawn_forwarder(state.clone(), host.clone());
@@ -889,77 +1352,49 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         .plugin_host
         .clone()
         .map(|h| h as std::sync::Arc<dyn crate::plugin::auto_update::UpdateNotifier>);
-    crate::plugin::auto_update::spawn_if_enabled(
-        &crate::session::Config::load_or_warn(),
-        update_notifier,
-    );
+    state
+        .runtime
+        .work
+        .spawn("server.plugin_auto_update", async move {
+            crate::plugin::auto_update::run_if_enabled(
+                &crate::session::Config::load_or_warn(),
+                update_notifier,
+            )
+            .await;
+        });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
     login_manager.spawn_cleanup_task(state.shutdown.clone());
 
     if remote {
-        // The tunnel URL is stable across the daemon's lifetime (Tailscale and named CF
-        // tunnels are stable; quick CF rotates only on restart, which is outside this
-        // task's scope).
-        let rot_base_url: Option<String> = tunnel_handle.as_ref().map(|h| h.url.clone());
-        tokio::spawn(remote_rotation_loop(
-            state.token_manager.clone(),
-            state.push.clone(),
-            state.shutdown.clone(),
-            rot_base_url,
-            local_port,
-        ));
+        if let Some(serve_url) = remote_serve_url.clone() {
+            state.runtime.work.spawn(
+                "server.funnel_reach",
+                serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
+            );
+        }
+        state.runtime.work.spawn(
+            "server.token_rotation",
+            remote_rotation_loop(
+                state.token_manager.clone(),
+                state.push.clone(),
+                state.shutdown.clone(),
+                remote_serve_url,
+            ),
+        );
     } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
     }
 
-    // Graceful shutdown: SIGINT (Ctrl-C), SIGTERM (`aoe serve --stop`),
-    // and SIGHUP (parent session died). Without these, the default handler
-    // kills the process immediately, skipping PID/URL file cleanup.
-    //
-    // After the signal fires the future:
-    //   1. Cancels `state.shutdown` so long-lived WS handlers (acp +
-    //      terminal) wake from their `select!` and close cleanly,
-    //      letting `axum::serve` return promptly instead of blocking
-    //      on the open WebSockets the browser hasn't disconnected.
-    //   2. Arms a 5s force-exit deadline, then reaps plugin workers
-    //      within part of that window: if any handler or worker ignores
-    //      the cancel, the process still force-exits, so `Ctrl-C` and
-    //      terminal hangups never hang. See #1198.
-    //
-    // Note: this future is awaited by `with_graceful_shutdown`, which
-    // signals axum to stop accepting new connections once the future
-    // resolves. Wrapping `axum::serve(...).await` itself in a
-    // `tokio::time::timeout` would cap TOTAL server lifetime instead
-    // of just the post-signal drain, which is wrong (the server would
-    // exit after 5s of normal uptime). The deadline lives inside the
-    // signal handler so the clock only starts after the signal fires.
+    // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
     let shutdown_signal = async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut sighup = signal(SignalKind::hangup()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!(target: "serve.shutdown", signal = "SIGINT", "received signal, shutting down");
-                }
-                _ = async { match sigterm { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
-                    tracing::info!(target: "serve.shutdown", signal = "SIGTERM", "received signal, shutting down");
-                }
-                _ = async { match sighup { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
-                    tracing::info!(target: "serve.shutdown", signal = "SIGHUP", "received signal, shutting down");
-                }
-            }
+        tokio::select! {
+            _ = shutdown_state.shutdown.cancelled() => {}
+            _ = terminated.cancelled() => {}
         }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!(target: "serve.shutdown", "received ctrl-c, shutting down");
-        }
-        notify_stopping();
+        notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
         run_shutdown_sequence(
             &shutdown_state.shutdown,
@@ -974,18 +1409,56 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
         .await;
     };
 
-    notify_ready(&format!("listening on {addr}"));
-    // Replaces the readiness text, and runs after it so the reconcile task's first push cannot be overwritten.
+    tracing::info!(
+        target: "serve.lifecycle",
+        host,
+        port = local_port,
+        socket = %socket_path.display(),
+        auth_mode = ?auth_mode,
+        remote,
+        core_only,
+        "daemon ready"
+    );
+    notify_ready("daemon ready").await;
+    // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal)
-    .await?;
+    drop(transaction);
+    let signal_task = tokio::spawn(shutdown_signal);
+    let unix_shutdown = state.shutdown.clone();
+    let tcp_shutdown = state.shutdown.clone();
+    let tcp_app = app.clone();
+    let serve_result = tokio::try_join!(
+        async {
+            axum::serve(
+                unix_listener,
+                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+            )
+            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
+            .await
+        },
+        async {
+            if let Some(listener) = listener {
+                axum::serve(
+                    listener,
+                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                .await
+            } else {
+                tcp_shutdown.cancelled().await;
+                Ok(())
+            }
+        }
+    );
+    let shutdown_started = std::time::Instant::now();
+    state.shutdown.cancel();
+    if let Err(error) = signal_task.await {
+        tracing::error!(target: "serve.shutdown", %error, "shutdown task failed");
+    }
+    state.runtime.work.drain().await;
 
-    // Detach (but do NOT kill) every acp ACP worker.
+    // ACP runners outlive the daemon; detach only their control sockets.
     acp_supervisor.detach_all().await;
 
     // Clean up tunnel (cancels health monitor, then sends SIGTERM to cloudflared)
@@ -994,26 +1467,41 @@ pub async fn start_server(config: ServerConfig<'_>) -> anyhow::Result<()> {
     }
 
     if let Ok(app_dir) = crate::session::get_app_dir() {
-        let _ = tokio::fs::remove_file(app_dir.join("serve.passphrase")).await;
+        remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
     }
+    tracing::info!(
+        target: "serve.shutdown",
+        elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+        "daemon shutdown complete"
+    );
 
-    Ok(())
+    serve_result.map(|_| ()).map_err(Into::into)
 }
 
-/// Best-effort launch of `url` in the user's default browser.
+/// Best-effort launch of `url` in the user's default browser. Goes through the
+/// same seam as every other open, so the reachability rules are decided in one
+/// place: this used to carry its own copy that refused every SSH session and
+/// ignored `BROWSER`, which disagreed with the preview's link handling on the
+/// same host. Failures are logged but never propagate; the server keeps running.
 pub(super) fn maybe_open_browser(url: &str) {
     if let Err(e) = crate::tui::open_url::open_url(url) {
         tracing::info!(target: "http.middleware", "--open skipped: {e}");
     }
 }
 
-/// The `--remote` token rotation loop.
+/// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
+/// the grace window before clearing the previous token and dropping the push
+/// subscriptions bound only to its hash.
+///
+/// Runs here rather than in `TokenManager::spawn_rotation_task` so rotation can
+/// also refresh `serve.url` and prune the push store. Both deadlines come from
+/// the manager, so the previous token's state and its subscriptions cannot
+/// outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
     push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
-    base_url: Option<String>,
-    local_port: u16,
+    serve_url: Option<Arc<RemoteServeUrl>>,
 ) {
     loop {
         let lifetime = token_manager.lifetime_secs().await;
@@ -1030,11 +1518,8 @@ async fn remote_rotation_loop(
 
         // Refresh `serve.url` so the TUI display and the QR-code URL stay in sync with the
         // rotated token.
-        if let (Some(base_url), Some(token)) = (base_url.as_ref(), post_rotate_current.as_ref()) {
-            if let Ok(app_dir) = crate::session::get_app_dir() {
-                let contents = remote_serve_url_contents(base_url, local_port, Some(token));
-                write_secret_file(&app_dir.join("serve.url"), &contents).await;
-            }
+        if let (Some(serve_url), Some(_)) = (serve_url.as_ref(), post_rotate_current.as_ref()) {
+            serve_url.publish(&token_manager).await;
         }
 
         if let Some(push) = push.as_ref() {
@@ -1065,7 +1550,8 @@ async fn remote_rotation_loop(
         }
 
         tokio::select! {
-            // The deadline `validate` enforces, not a fresh grace after the work above.
+            // The deadline `validate` enforces, not a fresh grace after the
+            // work above.
             _ = tokio::time::sleep_until(grace_expires) => {}
             _ = shutdown.cancelled() => break,
         }
@@ -1090,25 +1576,107 @@ async fn remote_rotation_loop(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_start_is_bounded_from_the_daemon_start_not_from_the_wait() {
+        let started = tokio::time::Instant::now();
+        let deadline = started + TUNNEL_STARTUP_DEADLINE;
+        // Startup work before the tunnel uses up part of the budget.
+        tokio::time::advance(Duration::from_secs(80)).await;
+        let err = within_tunnel_deadline(deadline, std::future::pending::<anyhow::Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed(), TUNNEL_STARTUP_DEADLINE);
+        assert!(err.to_string().contains("within 90s"), "{err}");
+
+        let deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
+        assert_eq!(
+            within_tunnel_deadline(deadline, async { Ok(7) })
+                .await
+                .unwrap(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_drops_a_start_in_flight_so_its_guards_run() {
+        struct Guard(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (dropped_tx, dropped) = tokio::sync::oneshot::channel();
+        let terminated = CancellationToken::new();
+        let (running_tx, running) = tokio::sync::oneshot::channel();
+        let start = {
+            let terminated = terminated.clone();
+            tokio::spawn(async move {
+                until_terminated(&terminated, async move {
+                    let _guard = Guard(Some(dropped_tx));
+                    running_tx.send(()).unwrap();
+                    std::future::pending::<anyhow::Result<()>>().await
+                })
+                .await
+            })
+        };
+        running.await.unwrap();
+        terminated.cancel();
+        assert!(start.await.unwrap().is_err());
+        dropped.await.expect("the guard must drop on the signal");
+    }
+
+    #[tokio::test]
+    async fn passphraseless_start_retires_a_predecessors_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.passphrase");
+
+        sync_passphrase_file(&path, Some("hunter2")).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+
+        sync_passphrase_file(&path, None).await;
+        assert!(!path.exists());
+    }
+
     #[cfg(unix)]
-    #[test]
-    fn notify_ready_sends_ready_and_status_to_notify_socket() {
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel]
+    async fn notifications_send_ready_status_and_stopping_to_notify_socket() {
+        use std::os::unix::net::UnixDatagram;
+        let _exclusion = crate::session::test_support::EnvGuard::read_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notify.sock");
-        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        std::env::set_var("NOTIFY_SOCKET", &path);
-
-        notify_ready("listening on 127.0.0.1:1");
-
-        let mut buf = [0u8; 256];
-        let n = socket.recv(&mut buf).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&buf[..n]).unwrap(),
-            "READY=1\nSTATUS=listening on 127.0.0.1:1\n"
-        );
+        let destinations = vec![(
+            path.clone().into_os_string(),
+            UnixDatagram::bind(&path).unwrap(),
+        )];
+        #[cfg(target_os = "linux")]
+        let destinations = {
+            use std::os::linux::net::SocketAddrExt;
+            let mut destinations = destinations;
+            let name = format!("aoe-notify-{}", uuid::Uuid::new_v4());
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+            destinations.push((
+                std::ffi::OsString::from(format!("@{name}")),
+                UnixDatagram::bind_addr(&addr).unwrap(),
+            ));
+            destinations
+        };
+        for (destination, socket) in destinations {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _env = crate::session::test_support::EnvGuard::set(&[(
+                "NOTIFY_SOCKET",
+                destination.as_os_str(),
+            )]);
+            notify_ready("127.0.0.1:1").await;
+            let mut buf = [0u8; 256];
+            let n = socket.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"READY=1\nSTATUS=listening on 127.0.0.1:1\n");
+            notify_stopping().await;
+            let n = socket.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"STOPPING=1\n");
+        }
     }
 
     /// The sweep fires at its interval, not the next recheck, and a window
@@ -1144,10 +1712,13 @@ mod tests {
         assert!(!wait_for_trash_sweep(tokio::time::Instant::now(), never, &shutdown).await);
     }
 
-    // Every arm of the mode -> gate mapping, including the two that were never the reported
-    // bug.
-    #[tokio::test]
-    async fn check_auth_gate_requires_the_gate_each_mode_names() {
+    // Every arm of the mode -> gate mapping, including the two that
+    // were never the reported bug: a mode may only start when the gate
+    // it names is live. #3843 was `passphrase` resolving to an open
+    // port, so the passphrase row is the load-bearing one, but the
+    // token row guards the same class of mistake.
+    #[test]
+    fn check_auth_gate_requires_the_gate_each_mode_names() {
         let cases = [
             (AuthMode::Token, true, false, true),
             (AuthMode::Token, true, true, true),
@@ -1165,7 +1736,132 @@ mod tests {
                 "mode={mode:?} token_gate={token_gate} wall={wall} gave {got:?}"
             );
         }
+    }
 
+    #[test]
+    fn remote_serve_url_contents_keeps_public_primary_and_loopback_alternate() {
+        assert_eq!(
+            remote_serve_url_contents("https://aoe.example.test", 8080, Some("secret")),
+            "https://aoe.example.test/?token=secret\n\
+             localhost\thttp://127.0.0.1:8080/?token=secret\n"
+        );
+    }
+
+    #[test]
+    fn remote_serve_url_contents_handles_trailing_slash_and_no_auth() {
+        assert_eq!(
+            remote_serve_url_contents("https://aoe.example.test/", 8080, None),
+            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
+        );
+    }
+
+    /// Between the two writes of any change, a reader never finds the loopback-only URL with
+    /// no marker, the pair Remote Access can only show as unknown.
+    #[test]
+    fn no_write_order_leaves_a_loopback_url_without_its_marker() {
+        let all = [FunnelReach::Ours, FunnelReach::Lost, FunnelReach::Unknown];
+        // (marker present, URL public) once `step` of a publish for `to` has landed.
+        let after = |(marker, public): (bool, bool), to: FunnelReach, step| match step {
+            PublishStep::Marker => (to.marker().is_some(), public),
+            PublishStep::Url => (marker, to == FunnelReach::Ours),
+        };
+        for from in all {
+            for to in all {
+                let mut files = (from.marker().is_some(), from == FunnelReach::Ours);
+                for step in publish_order(to) {
+                    files = after(files, to, step);
+                    assert_ne!(files, (false, false), "{from:?} -> {to:?} after {step:?}");
+                }
+            }
+        }
+    }
+
+    /// A Funnel takeover drops the public line, rotation keeps it dropped, and a returned route
+    /// restores it, each from the current token.
+    #[tokio::test]
+    async fn serve_url_advertises_the_funnel_only_while_it_routes_here() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let read = || {
+            std::fs::read_to_string(crate::session::get_app_dir().unwrap().join("serve.url"))
+                .unwrap_or_default()
+        };
+        let tokens = Arc::new(TokenManager::new(
+            Some("t1".to_string()),
+            Duration::from_secs(3600),
+        ));
+        let marker = || {
+            std::fs::read_to_string(crate::session::get_app_dir().unwrap().join("serve.funnel"))
+                .ok()
+        };
+        // A crashed daemon's marker is gone after the next start's first publish.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("serve.funnel"),
+            "lost\n",
+        )
+        .unwrap();
+        let (reach, rx) = tokio::sync::watch::channel(FunnelReach::Ours);
+        let url = Arc::new(RemoteServeUrl::new(
+            "https://node.ts.net".to_string(),
+            8080,
+            Some(rx),
+        ));
+        url.publish(&tokens).await;
+        assert_eq!(
+            read(),
+            "https://node.ts.net/?token=t1\nlocalhost\thttp://127.0.0.1:8080/?token=t1\n"
+        );
+        assert_eq!(marker(), None);
+
+        let shutdown = CancellationToken::new();
+        let follow = tokio::spawn(url.clone().follow_funnel(tokens.clone(), shutdown.clone()));
+        let wait_for = |want: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !read().starts_with(want) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("serve.url never started with {want}: {:?}", read()));
+        };
+        reach.send_replace(FunnelReach::Lost);
+        wait_for("http://127.0.0.1:8080/?token=t1").await;
+        assert!(!read().contains("ts.net"), "{}", read());
+        assert_eq!(marker().as_deref(), Some("lost\n"));
+
+        tokens.rotate().await;
+        url.publish(&tokens).await;
+        assert!(!read().contains("ts.net"), "{}", read());
+        let rotated = tokens.current_token().await.unwrap();
+        assert_eq!(read(), format!("http://127.0.0.1:8080/?token={rotated}\n"));
+
+        reach.send_replace(FunnelReach::Unknown);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while marker().as_deref() != Some("unknown\n") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an unanswered status is marked");
+        assert!(!read().contains("ts.net"), "{}", read());
+
+        reach.send_replace(FunnelReach::Ours);
+        wait_for("https://node.ts.net/?token=").await;
+        assert!(read().contains(&rotated), "{}", read());
+        // Back to ours the URL lands before the marker goes (`publish_order`).
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while marker().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the marker is removed once the Funnel is back");
+
+        shutdown.cancel();
+        follow.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_auth_mode_matches_about_precedence() {
         let token = TokenManager::new(Some("abc123".to_string()), Duration::from_secs(3600));
         let no_token = TokenManager::new(None, Duration::from_secs(3600));
         let passphrase = login::LoginManager::new(Some("hunter2"));
@@ -1183,21 +1879,9 @@ mod tests {
         assert_eq!(resolve_auth_mode(&no_token, &no_passphrase).await, "none");
     }
 
-    #[test]
-    fn remote_serve_url_contents_pairs_the_public_url_with_a_loopback_alternate() {
-        assert_eq!(
-            remote_serve_url_contents("https://aoe.example.test", 8080, Some("secret")),
-            "https://aoe.example.test/?token=secret\n\
-             localhost\thttp://127.0.0.1:8080/?token=secret\n"
-        );
-        assert_eq!(
-            remote_serve_url_contents("https://aoe.example.test/", 8080, None),
-            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
-        );
-    }
-
-    /// Post-rotation cleanup runs at the deadline `rotate()` set, the one `validate`
-    /// enforces.
+    /// Post-rotation cleanup runs at the deadline `rotate()` set, the one
+    /// `validate` enforces: on the configured grace rather than a default, and
+    /// however long the work after rotating takes (#3731).
     #[tokio::test(start_paused = true)]
     async fn rotation_cleanup_runs_at_the_validation_deadline() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -1235,7 +1919,6 @@ mod tests {
             Some(push.clone()),
             shutdown.clone(),
             None,
-            8080,
         ));
 
         tokio::time::sleep(lifetime + stall).await;
