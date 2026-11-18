@@ -194,19 +194,40 @@ holds.
 
 `latest` is `upstream/<tag> + N commits`. The `N` commits are local
 customizations, and they intentionally stay out of upstream history.
+
+Feature logic lives in local-only files upstream will never carry, so
+merges only conflict where a feature touches an upstream file, and there
+the rule is additive lines only: never reorder or delete upstream lines.
 The current customizations are:
 
 - A `rust-toolchain.toml` pinning the channel to `nightly`.
-- A scrollable-wrapper fix in `web/src/components/acp/SessionConfigControls.tsx`
-  for long model dropdowns (an early variant of upstream's own
-  `441132f7`). Upstream's vitest coverage is more thorough; on each
-  upgrade, prefer the upstream version of this file unless there is a
-  concrete reason to keep the local variant.
+- Profile chip filter (sidebar): local `web/src/lib/sidebarProfileFilter.ts`
+  and `web/src/components/sidebar/{ProfileChipRow.tsx,useProfileFilter.ts}`;
+  additive wiring in `WorkspaceSidebar.tsx` (hook call, `hasRowFilter`,
+  keep predicate, `filterActive`, chip mount) and the `filterActive` dot in
+  `SidebarToolbar.tsx`. Chips narrow rows without feeding `ctx.hasFilter`,
+  so group folding keeps upstream's semantics and `GroupLists.tsx` stays
+  pristine.
+- `web.hide_top_bar`: local `web/src/components/TopBoundaryStrip.tsx` plus
+  the `aoe-top-bar-hidden` class pair in `web/src/index.css`; `App.tsx`
+  adds the class and mounts the strip additively. The Rust side is the
+  `WebConfig` field in `src/session/config/mod.rs`, `/api/about` in
+  `src/server/api/system.rs`, and doc sections in `docs/guides/`.
+- Custom mobile toolbar keys: local `web/src/lib/customToolbarKeys.ts` and
+  `web/src/components/settings/CustomKeysSettings.tsx` (mounted from
+  `TerminalSettings.tsx` in place of upstream's widget);
+  `MobileTerminalToolbar.tsx` and `useWebSettings.ts` carry a handful of
+  additive lines. `terminalToolbarKeys.ts` and `MobileKeysSettings.tsx`
+  stay upstream pristine.
+- Test tempdirs pinned to 0o700 where this machine's umask yields 0775
+  and the permission check refuses it (`src/server/login.rs`,
+  `src/cli/group.rs`).
 
 When you add a new local change, commit it on the `latest` branch with
 a conventional-commit message and (per the Definition of done above)
 clear `cargo fmt` / `cargo clippy` / `cargo nextest run` before
-rebuilding.
+rebuilding. Keep new feature logic in local-only files and the
+upstream-file edits additive.
 
 ### Cutting a new version (upgrade procedure)
 
@@ -225,12 +246,13 @@ When upstream tags a new release (e.g. `v1.21.0`):
    git fetch upstream --tags
    git merge --no-ff v1.<new>    # resolve any conflicts vs local customizations
    ```
-   Conflicts are most likely in `AGENTS.md`, `rust-toolchain.toml`,
-   `web/package-lock.json`, and any `web/` component a local
-   customization touched. Take upstream for `package-lock.json` and let
-   `npm install` regenerate it; take upstream for any `web/` component
-   that has been structurally refactored upstream and re-port local
-   additions into the upstream architecture on top.
+   Conflicts concentrate in the additive touchpoint lines and the config
+   additions; take upstream's block and re-apply the local one-liners.
+   Take upstream for `package-lock.json` and run `npm install`, which may
+   bump `@playwright/test`; then run `npx playwright install chromium` so
+   the recorded browser build exists. Mocked Playwright serves
+   `vite preview`, that is the built `web/dist`, so run `npm run build`
+   before blaming mocked-spec failures on the merge.
 3. **Rebuild and reinstall.** The symlink already points at
    `latest/target/release/aoe`, so a successful release build is all
    that's needed. The `rust-toolchain.toml` pin selects nightly for
