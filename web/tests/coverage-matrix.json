@@ -1231,6 +1231,7 @@
       "components": [
         "web/src/App.tsx",
         "web/src/components/TopBar.tsx",
+        "web/src/components/TopBoundaryStrip.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/MobileRightPanelPicker.tsx"
       ]
@@ -1918,6 +1919,14 @@
       "risk": "medium",
       "specs": ["tests/live/session-create.spec.ts"],
       "components": ["web/src/components/DirectoryBrowser.tsx"]
+    },
+    {
+      "id": "directory-browser.new-folder",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/DirectoryBrowserNewFolder.test.tsx", "src/lib/__tests__/customFs.test.ts"],
+      "components": ["web/src/components/DirectoryBrowser.tsx", "web/src/lib/customFs.ts"],
+      "notes": "Local customization: New Folder creates one folder under the current directory via POST /api/filesystem/mkdir and enters it; a refusal keeps the form open with the server's message and the typed name, an empty name never calls the server, a pending create holds off a second submit, and the action stays disabled while the listing is unreachable."
     },
     {
       "id": "sidebar.groups",

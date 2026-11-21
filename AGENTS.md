@@ -219,6 +219,11 @@ The current customizations are:
   `MobileTerminalToolbar.tsx` and `useWebSettings.ts` carry a handful of
   additive lines. `terminalToolbarKeys.ts` and `MobileKeysSettings.tsx`
   stay upstream pristine.
+- Directory-browser folder creation: local `web/src/lib/customFs.ts` and
+  `src/server/api/custom_fs.rs` (`POST /api/filesystem/mkdir`) plus their
+  tests; `router.rs`, `api/mod.rs`, `access.rs` (CityHall deny table) and
+  `DirectoryBrowser.tsx` carry additive wiring lines, with a
+  `directory-browser.new-folder` entry in `web/tests/coverage-matrix.json`.
 - Test tempdirs pinned to 0o700 where this machine's umask yields 0775
   and the permission check refuses it (`src/server/login.rs`,
   `src/cli/group.rs`).

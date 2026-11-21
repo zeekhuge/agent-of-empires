@@ -228,6 +228,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/default-profile", patch(api::default_profile))
         .route("/api/filesystem/browse", get(api::browse_filesystem))
         .route("/api/filesystem/home", get(api::filesystem_home))
+        .route("/api/filesystem/mkdir", post(api::create_directory))
         .route("/api/git/branches", get(api::list_branches))
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))

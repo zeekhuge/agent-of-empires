@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { browseFilesystem, getHomePath } from "../lib/api";
+import { createDirectory } from "../lib/customFs";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { DirEntry } from "../lib/types";
 
@@ -20,6 +21,11 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  // New-folder creation (local customization on the `latest` branch).
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const initialized = useRef(false);
   const loadSeq = useRef(0);
   const loadedFilter = useRef("");
@@ -93,6 +99,24 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
       filter: filter.trim(),
     });
   }, [clearFilterDebounce, currentPath, entryLimit, filter, loadPath, loading]);
+
+  // Creates one folder inside the current directory, then enters it; a
+  // failure keeps the form open so the name can be fixed in place.
+  const submitNewFolder = async () => {
+    const name = newFolderName.trim();
+    if (!name || creating || !currentPath) return;
+    setCreating(true);
+    setCreateError(null);
+    const result = await createDirectory(currentPath, name);
+    setCreating(false);
+    if (result.ok) {
+      setNewFolderOpen(false);
+      setNewFolderName("");
+      void navigate(result.path);
+    } else {
+      setCreateError(result.message);
+    }
+  };
 
   useEffect(() => {
     if (!currentPath) return;
@@ -221,6 +245,62 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
           />
           Show hidden folders
         </label>
+        <button
+          type="button"
+          aria-expanded={newFolderOpen}
+          disabled={!currentPath || loading || !!error}
+          onClick={() => {
+            setNewFolderOpen((open) => !open);
+            setCreateError(null);
+          }}
+          className="ml-2 h-8 px-3 text-xs font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+        >
+          New folder
+        </button>
+        {newFolderOpen && (
+          <div className="mt-2 flex items-center gap-1.5">
+            <input
+              type="text"
+              value={newFolderName}
+              autoFocus
+              aria-label="New folder name"
+              placeholder="Folder name"
+              disabled={creating}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void submitNewFolder();
+              }}
+              className="flex-1 min-w-0 bg-surface-900 border border-surface-700 rounded-md px-3 py-2 text-sm font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              aria-label="Create folder"
+              disabled={creating || !newFolderName.trim()}
+              onClick={() => void submitNewFolder()}
+              className="shrink-0 h-8 px-3 text-xs font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Create
+            </button>
+            <button
+              type="button"
+              aria-label="Cancel new folder"
+              disabled={creating}
+              onClick={() => {
+                setNewFolderOpen(false);
+                setNewFolderName("");
+                setCreateError(null);
+              }}
+              className="shrink-0 h-8 px-3 text-xs font-sans text-text-dim border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {createError && (
+          <p role="alert" className="mt-2 text-xs text-status-error">
+            {createError}
+          </p>
+        )}
       </div>
 
       {/* Directory listing */}
