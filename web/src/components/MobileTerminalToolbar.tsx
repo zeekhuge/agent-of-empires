@@ -38,9 +38,9 @@ interface Props {
 }
 
 // Uniform key caps: a framed surface reads as a key, and one height, label size, and icon weight keep the row calm.
-// The 40px floor keeps every cap tappable once the row overflows and starts scrolling.
+// The 52px floor keeps every cap tappable once the row overflows and starts scrolling.
 const KEY_BASE =
-  "flex-1 min-w-10 h-10 flex items-center justify-center rounded-md border shadow-[inset_0_-1px_0_rgb(0_0_0/0.3)] transition-colors duration-75 select-none touch-manipulation [-webkit-touch-callout:none]";
+  "flex-1 min-w-13 h-10 flex items-center justify-center rounded-md border shadow-[inset_0_-1px_0_rgb(0_0_0/0.3)] transition-colors duration-75 select-none touch-manipulation [-webkit-touch-callout:none]";
 const KEY_CLASS = `${KEY_BASE} border-surface-700/70 bg-surface-800 text-text-primary active:bg-surface-700 active:border-surface-600`;
 const LATCHED_KEY_CLASS = `${KEY_BASE} border-brand-500/80 bg-brand-600/30 text-brand-400`;
 // Compose is the primary action: a neutral cap with an accent glyph, so it never reads as latched.

@@ -70,6 +70,8 @@ describe("MobileTerminalToolbar custom keys", () => {
     expect(screen.getByLabelText("Ctrl+Arrow right").querySelector("svg")).toBeTruthy();
     // The row becomes a horizontal scroll container once the keys overflow it.
     expect(document.querySelector("[data-terminal-toolbar]")?.className).toContain("overflow-x-auto");
+    // Caps bottom out at a 52px tappable width; the row scrolls instead of shrinking thinner caps.
+    expect(screen.getByLabelText("F5").className).toContain("min-w-13");
 
     fireEvent.click(screen.getByLabelText("Ctrl+U"));
     fireEvent.click(screen.getByLabelText("Alt+X"));
