@@ -144,7 +144,7 @@ export function SidebarToolbar({
       </Tooltip>
       <button
         onClick={onClose}
-        className="md:hidden w-8 h-8 flex items-center justify-center text-text-dim hover:text-text-secondary cursor-pointer rounded-md hover:bg-surface-800 ml-1"
+        className="aoe-wide:hidden w-8 h-8 flex items-center justify-center text-text-dim hover:text-text-secondary cursor-pointer rounded-md hover:bg-surface-800 ml-1"
       >
         &times;
       </button>

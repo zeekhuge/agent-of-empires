@@ -74,7 +74,7 @@ export function BulkTriageMenuItems({
                 type="button"
                 data-testid="sidebar-context-menu-bulk-snooze"
                 onClick={act(() => api.snooze(buckets.snoozable, preset.minutes))}
-                className="rounded-md px-1 py-1.5 max-md:py-2.5 text-xs text-text-secondary hover:bg-surface-700/50 hover:text-text-primary cursor-pointer transition-colors"
+                className="rounded-md px-1 py-1.5 max-aoe-wide:py-2.5 text-xs text-text-secondary hover:bg-surface-700/50 hover:text-text-primary cursor-pointer transition-colors"
               >
                 {preset.label}
               </button>
@@ -380,7 +380,7 @@ export function SingleRowMenuItems({
                   onClick={() => a.notify(preset)}
                   data-testid={`sidebar-context-menu-notify-${preset}`}
                   aria-pressed={model.notifyPreset === preset}
-                  className={`flex-1 rounded px-2 py-1 max-md:py-2 text-xs cursor-pointer transition-colors ${
+                  className={`flex-1 rounded px-2 py-1 max-aoe-wide:py-2 text-xs cursor-pointer transition-colors ${
                     model.notifyPreset === preset
                       ? "bg-brand-600/20 text-text-primary"
                       : "text-text-secondary hover:text-text-primary"

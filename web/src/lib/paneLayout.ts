@@ -4,6 +4,7 @@ import { useLatestRef } from "../hooks/useLatestRef";
 import { getWebSettingsSnapshot, useWebSettings } from "../hooks/useWebSettings";
 import { safeGetItem, safeSetItem } from "./safeStorage";
 import { BUILTIN_PANES, isTerminalTabId, terminalTabId, type DockLocation } from "./panes";
+import { isWideLayoutViewport } from "./layoutBreakpoints";
 
 const LAYOUT_KEY = "aoe-pane-layout-v2";
 // v1 per-browser layout, read once to seed the v2 per-session template.
@@ -231,8 +232,8 @@ export function syncPluginTabs(layout: DockLayout, available: { id: TabId; defau
 const AUTO_OPEN_PANES = BUILTIN_PANES.filter((p) => p.id !== "agents" && p.id !== "files");
 
 function defaultTemplate(): DockLayout {
-  // Narrow viewports start empty and use the mobile picker.
-  const open = typeof window !== "undefined" && window.innerWidth >= 768;
+  // Narrow viewports (below the aoe-wide layout breakpoint) start empty and use the mobile picker.
+  const open = isWideLayoutViewport();
   const base = emptyDockLayout();
   if (!open) return base;
   let l: DockLayout = base;

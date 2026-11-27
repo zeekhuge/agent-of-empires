@@ -89,7 +89,7 @@ export function MobileRightPanelPicker({
   // Stays mounted so it can slide out; `invisible` flips after the transform
   // finishes, which also takes the closed drawer out of focus and the a11y tree.
   return (
-    <div className="md:hidden">
+    <div className="aoe-wide:hidden">
       <div
         className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] inset-x-0 bottom-0 z-40 bg-black/50 transition-[opacity,visibility] duration-300 motion-reduce:transition-none ${
           open ? "opacity-100" : "opacity-0 invisible"

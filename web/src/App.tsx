@@ -12,6 +12,7 @@ import {
 import { Puzzle } from "lucide-react";
 import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
+import { isWideLayoutViewport } from "./lib/layoutBreakpoints";
 import { diffSelectionStale } from "./lib/diffSelection";
 import { useSessions } from "./hooks/useSessions";
 import { useAttentionCounts } from "./hooks/useAttentionCounts";
@@ -888,7 +889,7 @@ function AppContent({
   // drives the shared SnoozeModal. Null when no snooze is in flight.
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [sidebarOpen, setSidebarOpen] = useState(isWideLayoutViewport);
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const [keyboardProxy, setKeyboardProxy] = useState<HTMLTextAreaElement | null>(null);
   const setKeyboardProxyRef = useCallback((element: HTMLTextAreaElement | null) => {
@@ -1032,12 +1033,12 @@ function AppContent({
   }, [singlePane, rightPanelView]);
 
   const focusKeyboardProxy = () => {
-    if (window.innerWidth < 768 && navigator.maxTouchPoints > 0) {
+    if (!isWideLayoutViewport() && navigator.maxTouchPoints > 0) {
       keyboardProxyRef.current?.focus();
     }
   };
   const closeKeyboardProxy = () => {
-    if (window.innerWidth < 768 && navigator.maxTouchPoints > 0) {
+    if (!isWideLayoutViewport() && navigator.maxTouchPoints > 0) {
       keyboardProxyRef.current?.blur();
       if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
     }
@@ -1111,13 +1112,13 @@ function AppContent({
           focusKeyboardProxy();
           focusAgentInput(picked);
         }
-        if (window.innerWidth < 768) setSidebarOpen(false);
+        if (!isWideLayoutViewport()) setSidebarOpen(false);
       } else if (path && route) {
         // Not yet in the locally known workspace list (e.g. a session a
         // plugin just created); the route itself resolves the session
         // independently of this list, so a bare navigation still works.
         navigate(route);
-        if (window.innerWidth < 768) setSidebarOpen(false);
+        if (!isWideLayoutViewport()) setSidebarOpen(false);
       }
     },
     [
@@ -1159,7 +1160,7 @@ function AppContent({
         navigate("/");
       }
     }
-    if (window.innerWidth < 768) {
+    if (!isWideLayoutViewport()) {
       setSidebarOpen(false);
     }
   };
@@ -1189,7 +1190,7 @@ function AppContent({
       }
       navigate(detail.path);
       // See handleSelectSession: a mobile sidebar left open would cover the destination.
-      if (window.innerWidth < 768) setSidebarOpen(false);
+      if (!isWideLayoutViewport()) setSidebarOpen(false);
     };
     window.addEventListener(NAVIGATE_EVENT, onNavigate);
     return () => window.removeEventListener(NAVIGATE_EVENT, onNavigate);
@@ -1732,7 +1733,7 @@ function AppContent({
       return;
     }
     navigate("/settings");
-    if (window.innerWidth < 768) setSidebarOpen(false);
+    if (!isWideLayoutViewport()) setSidebarOpen(false);
   }, [navigate, focusSessionId]);
 
   // Profiles moved into Settings as a tab; redirect the retired standalone
@@ -2376,14 +2377,15 @@ function AppContent({
       );
     }
 
-    // Below the md breakpoint there is no room for the side-by-side split.
-    // Render one full-viewport pane and let the picker choose which view
-    // occupies it (#1452). The agent terminal (and the paired shell, once
-    // first opened) stay mounted but hidden so their PTY, scrollback, and
-    // focus survive view switches; the diff view has no xterm so it mounts
-    // on demand. Inactive layers use visibility, never display:none, which
-    // would collapse xterm's measured geometry to zero. The desktop branch
-    // below is left exactly as it was; only this mobile branch is new.
+    // Below the aoe-wide layout breakpoint (1024px) there is no room for the
+    // side-by-side split. Render one full-viewport pane and let the picker
+    // choose which view occupies it (#1452). The agent terminal (and the
+    // paired shell, once first opened) stay mounted but hidden so their PTY,
+    // scrollback, and focus survive view switches; the diff view has no xterm
+    // so it mounts on demand. Inactive layers use visibility, never
+    // display:none, which would collapse xterm's measured geometry to zero.
+    // The desktop branch below is left exactly as it was; only this narrow
+    // branch is reachable on tablets in portrait.
     if (singlePane) {
       return (
         <MobileMainPane
@@ -2783,7 +2785,7 @@ function AppContent({
                 if (session) {
                   injectSession(session);
                   navigate(`/session/${encodeURIComponent(session.id)}`);
-                  if (window.innerWidth < 768) setSidebarOpen(false);
+                  if (!isWideLayoutViewport()) setSidebarOpen(false);
                 }
                 setShowSessionWizard(false);
                 setWizardPrefill(undefined);

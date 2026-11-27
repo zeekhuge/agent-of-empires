@@ -311,7 +311,7 @@ export function WorkspaceSidebar(props: Props) {
   return (
     <SidebarCompactContext.Provider value={compact}>
       <div
-        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] inset-x-0 bottom-0 z-30 md:hidden transition-opacity duration-300 ${
+        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] inset-x-0 bottom-0 z-30 aoe-wide:hidden transition-opacity duration-300 ${
           open ? "bg-black/50" : "opacity-0 pointer-events-none"
         }`}
         onClick={props.onToggle}
@@ -323,9 +323,9 @@ export function WorkspaceSidebar(props: Props) {
         tabIndex={-1}
         style={{ width: effectiveWidth }}
         data-compact={compact ? "true" : undefined}
-        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] bottom-0 z-40 md:static md:z-auto bg-surface-800 border-surface-700/60 flex flex-col md:h-full shrink-0 transition-transform duration-300 ease-in-out md:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
-          rightSide ? "right-0 border-l md:border-l-0 md:border-r" : "left-0 border-r"
-        } ${open ? "translate-x-0" : `${rightSide ? "translate-x-full" : "-translate-x-full"} md:hidden`}`}
+        className={`fixed top-[calc(var(--aoe-top-chrome-height)+env(safe-area-inset-top))] bottom-0 z-40 aoe-wide:static aoe-wide:z-auto bg-surface-800 border-surface-700/60 flex flex-col aoe-wide:h-full shrink-0 transition-transform duration-300 ease-in-out aoe-wide:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+          rightSide ? "right-0 border-l aoe-wide:border-l-0 aoe-wide:border-r" : "left-0 border-r"
+        } ${open ? "translate-x-0" : `${rightSide ? "translate-x-full" : "-translate-x-full"} aoe-wide:hidden`}`}
       >
         <SidebarToolbar
           compact={compact}
@@ -475,7 +475,7 @@ export function WorkspaceSidebar(props: Props) {
 
         <SidebarSystemHealth />
 
-        <div className="border-t border-surface-700/20 p-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-1">
+        <div className="border-t border-surface-700/20 p-2 max-aoe-wide:pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-1">
           {(trashedWorkspaces.length > 0 || (props.trashedCount ?? 0) > 0) && (
             <TrashMenu
               trashedWorkspaces={trashedWorkspaces}
@@ -509,7 +509,7 @@ export function WorkspaceSidebar(props: Props) {
       <div
         data-testid="sidebar-resize-handle"
         onMouseDown={startResize}
-        className={`${open && !compact ? "hidden md:block" : "hidden"} w-1 cursor-col-resize shrink-0 bg-surface-800 hover:bg-brand-600/50 transition-colors duration-75`}
+        className={`${open && !compact ? "hidden aoe-wide:block" : "hidden"} w-1 cursor-col-resize shrink-0 bg-surface-800 hover:bg-brand-600/50 transition-colors duration-75`}
       />
     </SidebarCompactContext.Provider>
   );

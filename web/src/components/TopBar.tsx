@@ -214,7 +214,7 @@ export function TopBar({
          the header instead of cutting across it; otherwise it keeps the shared bottom border like the rest. */}
       <div
         className={`flex items-center justify-end gap-1.5 px-3 shrink-0 border-b border-surface-700/60 ${
-          rightColumnVisible ? "md:w-[var(--aoe-right-panel-width)] md:border-b-0 md:border-l" : ""
+          rightColumnVisible ? "aoe-wide:w-[var(--aoe-right-panel-width)] aoe-wide:border-b-0 aoe-wide:border-l" : ""
         }`}
       >
         <PluginStatusBarSegments />
@@ -243,7 +243,7 @@ export function TopBar({
             <ActivityBar paneIds={paneIds} descriptorFor={paneDescriptor} isOpen={isPaneOpen} onToggle={onTogglePane} />
             <button
               onClick={onToggleDiff}
-              className="md:hidden w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-700/50"
+              className="aoe-wide:hidden w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors text-text-secondary hover:text-text-primary hover:bg-surface-700/50"
               title="Toggle panels"
               aria-label="Toggle panels"
             >

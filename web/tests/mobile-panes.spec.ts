@@ -7,6 +7,7 @@ import type { Page } from "@playwright/test";
 import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
 import { iPhone13 } from "./helpers/viewports";
 import { liveContent, openLiveSession, openLiveTerminal } from "./helpers/liveTerminal";
+import { clickSidebarSession } from "./helpers/sidebar";
 
 const liveTerminal = (page: Page) => page.locator("[data-live-terminal]").first();
 const picker = (page: Page) => page.getByTestId("mobile-right-panel-picker");
@@ -218,6 +219,47 @@ test.describe("Desktop right panel split is unchanged (#1452)", () => {
     await expect(picker(page)).toBeHidden();
     await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(0);
     await expect(page.getByRole("group", { name: "Arrow keys joystick" })).toHaveCount(0);
+  });
+});
+
+// Viewports below 1024px, tablets in portrait included, run the single-pane
+// mobile shell; src/lib/layoutBreakpoints.ts owns the boundary.
+test.describe("Tablet portrait runs the single-pane shell", () => {
+  test.use({ viewport: { width: 820, height: 1180 }, hasTouch: true });
+
+  test("drawers replace the side panels and the picker is a drawer, not a split", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true, settings: null });
+    await expect(page).toHaveURL(/\/session\/pinch-test/, { timeout: 10_000 });
+
+    // The desktop split is absent and its affordances swap for the mobile ones.
+    await expect(page.getByTestId("content-split-resize-handle")).toHaveCount(0);
+    await expect(page.getByTestId("activity-bar")).toBeHidden();
+    await expect(picker(page)).toBeHidden();
+    await expect(page.getByRole("button", { name: "Toggle panels" })).toBeVisible();
+
+    const viewport = page.viewportSize()!;
+    const y = viewport.height / 2;
+    const sidebar = page.getByRole("navigation", { name: "Sessions sidebar" });
+
+    // A right swipe opens the sidebar as an overlay drawer, not a layout column.
+    await swipe(page, viewport.width / 2 - 80, viewport.width / 2 + 80, y);
+    await expect.poll(async () => (await sidebar.boundingBox())?.x ?? -1).toBeGreaterThanOrEqual(0);
+    await expect(sidebar).toHaveCSS("position", "fixed");
+    expect((await sidebar.boundingBox())!.width).toBeLessThan(viewport.width * 0.9);
+
+    // Selecting a session from the drawer closes it over the destination.
+    await clickSidebarSession(page, "pinch-test");
+    await expect.poll(async () => (await sidebar.boundingBox())?.x ?? 0).toBeLessThan(0);
+
+    // The right side is the picker drawer, opened from the top bar like on a phone.
+    await page.getByRole("button", { name: "Toggle panels" }).click();
+    await expect(picker(page)).toBeVisible();
+    await expect
+      .poll(async () => {
+        const box = await picker(page).boundingBox();
+        return box && { right: Math.round(box.x + box.width), narrow: box.width < viewport.width * 0.9 };
+      })
+      .toEqual({ right: viewport.width, narrow: true });
   });
 });
 

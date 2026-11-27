@@ -232,7 +232,7 @@ test.describe("telemetry signals", () => {
       const forced: Record<string, boolean> = {
         "(display-mode: standalone)": true,
         "(pointer: coarse)": true,
-        "(min-width: 768px)": false,
+        "(min-width: 1024px)": false,
       };
       window.matchMedia = ((query: string) =>
         query in forced

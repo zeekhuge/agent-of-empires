@@ -46,6 +46,14 @@
 
 @import "tailwindcss";
 
+/* Shell layout boundary: viewports below 1024px (phones and tablets in
+   portrait) run the single-pane mobile shell where both sidebars are drawers;
+   wider ones run the desktop side-by-side shell. WIDE_LAYOUT_MIN_PX in
+   src/lib/layoutBreakpoints.ts owns the JS side of the same rule. */
+@theme {
+  --breakpoint-aoe-wide: 1024px;
+}
+
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
    (themes/builtin/zinc.toml) so the cold-load paint, before
    useResolvedTheme has fetched and applied the user's selection,
@@ -278,9 +286,9 @@ html[data-ios-standalone]:not([data-editing]) {
    custom properties; CSS picks the active one, so a resize or an orientation
    change switches sizes without a reload. Desktop is the default and mobile is
    the override, keyed on the same classifier `clientFormFactor()` uses: coarse
-   primary pointer AND a viewport below the 768px `md` breakpoint. A touch
-   laptop and a narrow desktop window both stay on the desktop size, matching
-   how the rest of the dashboard decides what "mobile" means. */
+   primary pointer AND a viewport below 768px. That is a device-class rule, not
+   the aoe-wide layout boundary: a tablet in portrait gets the mobile shell but
+   keeps the desktop size, which suits its larger screen. */
 .acp-conversation-scope {
   --acp-conversation-font-size: var(--acp-conversation-font-size-desktop, 0.875rem);
 }

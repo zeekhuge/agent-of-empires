@@ -227,6 +227,15 @@ The current customizations are:
 - Test tempdirs pinned to 0o700 where this machine's umask yields 0775
   and the permission check refuses it (`src/server/login.rs`,
   `src/cli/group.rs`).
+- Tablet-portrait mobile shell: local `web/src/lib/layoutBreakpoints.ts`
+  pins the shell's wide boundary at 1024px instead of upstream's 768, so
+  tablets in portrait get the single-pane mobile shell with both sidebars
+  as drawers. The `aoe-wide` / `max-aoe-wide` Tailwind variants in
+  `web/src/index.css` and the width reads in `App.tsx`,
+  `useIsWideViewport.ts`, `useDrawerSwipe.ts`, `ContextMenu.tsx`,
+  `useWebSettings.ts` and `paneLayout.ts` follow it, with an
+  `app-shell.tablet-portrait-single-pane` entry in
+  `web/tests/coverage-matrix.json`.
 
 When you add a new local change, commit it on the `latest` branch with
 a conventional-commit message and (per the Definition of done above)

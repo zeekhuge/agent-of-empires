@@ -13,7 +13,7 @@ interface Props {
 export function ActivityBar({ paneIds, descriptorFor, isOpen, onToggle }: Props) {
   if (paneIds.length === 0) return null;
   return (
-    <div className="hidden md:flex items-center gap-0.5" data-testid="activity-bar">
+    <div className="hidden aoe-wide:flex items-center gap-0.5" data-testid="activity-bar">
       {paneIds.map((id) => {
         const desc = descriptorFor(id);
         const open = isOpen(id);

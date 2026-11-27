@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useLatestRef } from "./useLatestRef";
+import { WIDE_LAYOUT_MIN_PX } from "../lib/layoutBreakpoints";
 
 export type SwipeDirection = "left" | "right";
 export type DrawerSwipeAction = "open-sidebar" | "close-sidebar" | "open-panels" | "close-panels";
@@ -25,7 +26,6 @@ export function drawerSwipeAction(dir: SwipeDirection, s: DrawerSwipeState): Dra
 const SYSTEM_EDGE_GUARD_PX = 32;
 const THRESHOLD_PX = 90;
 const VERTICAL_CANCEL_PX = 16;
-const MOBILE_BREAKPOINT = 768;
 // A touch that stays within the slop this long is a hold (drag-and-drop,
 // long-press), not a swipe. Matches the dnd-kit touch activation constraint.
 const HOLD_SLOP_PX = 8;
@@ -61,7 +61,7 @@ export function useDrawerSwipe(state: DrawerSwipeState, onAction: (action: Drawe
     const onTouchStart = (e: TouchEvent) => {
       tracking = false;
       if (
-        window.innerWidth >= MOBILE_BREAKPOINT ||
+        window.innerWidth >= WIDE_LAYOUT_MIN_PX ||
         e.touches.length !== 1 ||
         document.getSelection()?.isCollapsed === false
       )

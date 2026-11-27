@@ -230,6 +230,26 @@
       "components": ["web/src/components/AppShellSkeleton.tsx"]
     },
     {
+      "id": "app-shell.tablet-portrait-single-pane",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/mobile-panes.spec.ts",
+        "src/hooks/__tests__/useIsWideViewport.test.tsx",
+        "src/hooks/useDrawerSwipe.test.ts"
+      ],
+      "components": [
+        "web/src/lib/layoutBreakpoints.ts",
+        "web/src/App.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/components/ActivityBar.tsx",
+        "web/src/components/MobileRightPanelPicker.tsx",
+        "web/src/components/ContextMenu.tsx"
+      ],
+      "notes": "Viewports below 1024px, tablets in portrait included, run the single-pane mobile shell: both sidebars become overlay drawers, the right-panel picker replaces the desktop split, and mobile-only affordances swap in at the same boundary."
+    },
+    {
       "id": "terminal.mobile-live-view",
       "kind": "mocked-playwright",
       "risk": "high",

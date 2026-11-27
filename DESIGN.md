@@ -98,7 +98,8 @@ content. It is denser and quieter than the marketing site.
   status, severity, syntax, user content, third-party visualizations, and the
   brand mark.
 - Mobile prioritizes monitoring and conversation controls; overlays replace
-  persistent side panels.
+  persistent side panels. Mobile means any viewport below 1024px, so tablets
+  in portrait get the same overlay shell.
 
 If a visual change requires an exception, update this document with the new
 rule as part of the change.

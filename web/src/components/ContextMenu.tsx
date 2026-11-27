@@ -10,9 +10,10 @@ import {
 } from "react";
 import { X } from "lucide-react";
 import { createPortal } from "react-dom";
+import { NARROW_LAYOUT_QUERY } from "../lib/layoutBreakpoints";
 
-// Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
-const MOBILE_QUERY = "(max-width: 767.98px)";
+// Below the aoe-wide layout breakpoint, where `sheetOnMobile` docks the menu as a sheet.
+const MOBILE_QUERY = NARROW_LAYOUT_QUERY;
 // How far the sheet's header must be dragged down to dismiss it.
 const SWIPE_CLOSE_PX = 72;
 
@@ -32,7 +33,7 @@ export function ContextMenu({
   menuRef: RefObject<HTMLDivElement | null>;
   testId: string;
   minWidth?: string;
-  /** Below `md`, dock to the bottom edge over a backdrop instead of floating at the pointer. */
+  /** Below the aoe-wide layout breakpoint, dock to the bottom edge over a backdrop instead of floating at the pointer. */
   sheetOnMobile?: boolean;
   /** Accessible name of the sheet dialog. */
   label?: string;
@@ -75,12 +76,12 @@ export function ContextMenu({
 
   // `!` overrides the pointer position and height cap set inline.
   const sheet = sheetOnMobile
-    ? " max-md:!left-0 max-md:!top-auto max-md:bottom-0 max-md:w-full max-md:!max-h-[85dvh] max-md:rounded-b-none max-md:border-x-0 max-md:border-b-0 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+    ? " max-aoe-wide:!left-0 max-aoe-wide:!top-auto max-aoe-wide:bottom-0 max-aoe-wide:w-full max-aoe-wide:!max-h-[85dvh] max-aoe-wide:rounded-b-none max-aoe-wide:border-x-0 max-aoe-wide:border-b-0 max-aoe-wide:pb-[max(0.5rem,env(safe-area-inset-bottom))]"
     : "";
   return createPortal(
     <>
       {/* Taps on the backdrop fall through to the hook's outside-click close. */}
-      {sheetOnMobile && <div className="md:hidden fixed inset-0 z-50 bg-black/50" aria-hidden="true" />}
+      {sheetOnMobile && <div className="aoe-wide:hidden fixed inset-0 z-50 bg-black/50" aria-hidden="true" />}
       <div
         ref={menuRef}
         data-testid={testId}
@@ -112,13 +113,13 @@ export function ContextMenu({
         style={{ left: menu.x, top: menu.y, maxHeight: "calc(100dvh - 16px)" }}
       >
         {(heading != null || sheetOnMobile) && (
-          <div {...swipe} className="sticky top-0 z-10 bg-surface-800 max-md:-mt-1 max-md:touch-none">
+          <div {...swipe} className="sticky top-0 z-10 bg-surface-800 max-aoe-wide:-mt-1 max-aoe-wide:touch-none">
             {sheetOnMobile && (
-              <div className="md:hidden flex justify-center pt-2 pb-1" aria-hidden="true">
+              <div className="aoe-wide:hidden flex justify-center pt-2 pb-1" aria-hidden="true">
                 <span className="h-1 w-9 rounded-full bg-surface-600" />
               </div>
             )}
-            <div className="flex items-center gap-2 px-3 pt-1.5 pb-1 max-md:pt-0">
+            <div className="flex items-center gap-2 px-3 pt-1.5 pb-1 max-aoe-wide:pt-0">
               <div className="min-w-0 flex-1">{heading}</div>
               {sheetOnMobile && onClose && (
                 <button
@@ -126,7 +127,7 @@ export function ContextMenu({
                   onClick={onClose}
                   data-testid={`${testId}-close`}
                   aria-label="Close"
-                  className="md:hidden shrink-0 -mr-1.5 flex h-10 w-10 items-center justify-center rounded-md text-text-muted hover:bg-surface-700/50 hover:text-text-primary cursor-pointer transition-colors"
+                  className="aoe-wide:hidden shrink-0 -mr-1.5 flex h-10 w-10 items-center justify-center rounded-md text-text-muted hover:bg-surface-700/50 hover:text-text-primary cursor-pointer transition-colors"
                 >
                   <X className="h-5 w-5" />
                 </button>
@@ -208,7 +209,7 @@ export function MenuItem({
       aria-expanded={ariaExpanded}
       aria-controls={ariaControls}
       aria-describedby={detail ? detailId : undefined}
-      className={`w-full text-left ${indent ? "pl-6 pr-3" : "px-3"} py-2 md:py-2 max-md:py-3 text-sm ${className} cursor-pointer transition-colors${flex ? " flex items-center gap-2" : ""}`}
+      className={`w-full text-left ${indent ? "pl-6 pr-3" : "px-3"} py-2 aoe-wide:py-2 max-aoe-wide:py-3 text-sm ${className} cursor-pointer transition-colors${flex ? " flex items-center gap-2" : ""}`}
     >
       {icon}
       {detail ? (
@@ -276,7 +277,7 @@ export function MenuSwatches<K extends string>({
       title={label}
       aria-label={label}
       aria-pressed={value === key}
-      className="flex h-8 w-8 max-md:h-10 max-md:w-10 items-center justify-center rounded-md cursor-pointer hover:bg-surface-700/50 transition-colors"
+      className="flex h-8 w-8 max-aoe-wide:h-10 max-aoe-wide:w-10 items-center justify-center rounded-md cursor-pointer hover:bg-surface-700/50 transition-colors"
     >
       <span
         className={`flex h-5 w-5 rounded-full ${

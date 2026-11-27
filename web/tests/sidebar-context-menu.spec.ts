@@ -66,7 +66,8 @@ test.describe("Sidebar context-menu viewport clamp (#1601)", () => {
     page,
   }) => {
     await installSidebarMocks(page, { sessions: THREE });
-    await page.setViewportSize({ width: 900, height: 360 });
+    // A short desktop viewport: tall menus must clamp inside it (#2870). 1280 keeps the desktop shell now that 900 is inside the single-pane band.
+    await page.setViewportSize({ width: 1280, height: 360 });
     await page.goto("/");
     await expect(page.locator("header")).toBeVisible();
 

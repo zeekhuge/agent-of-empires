@@ -185,7 +185,14 @@ describe("useDrawerSwipe", () => {
     expect(onAction).toHaveBeenCalledExactlyOnceWith("close-panels");
   });
 
-  it("does nothing on desktop widths", () => {
+  it("acts on tablet portrait widths below the boundary", () => {
+    setWidth(900);
+    const { onAction } = mount();
+    swipe([150, 100], [400, 100]);
+    expect(onAction).toHaveBeenCalledExactlyOnceWith("open-sidebar");
+  });
+
+  it("does nothing at or above the 1024px boundary", () => {
     setWidth(1024);
     const { onAction } = mount();
     swipe([150, 100], [400, 100]);

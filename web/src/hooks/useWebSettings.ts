@@ -8,6 +8,7 @@ import {
 import { DEFAULT_PERSISTENT_TERMINALS, normalizePersistentTerminalLimit } from "../lib/persistentTerminals";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { DEFAULT_TOOLBAR_KEYS, normalizeToolbarKeys, type ToolbarKeyEntry } from "../lib/customToolbarKeys";
+import { WIDE_LAYOUT_MIN_PX } from "../lib/layoutBreakpoints";
 
 const STORAGE_KEY = "aoe-web-settings";
 
@@ -50,7 +51,7 @@ function getDefaults(): WebSettings {
     maxPersistentTerminals: DEFAULT_PERSISTENT_TERMINALS,
     persistentStructuredViews: false,
     maxPersistentStructuredViews: DEFAULT_PERSISTENT_STRUCTURED_VIEWS,
-    diffViewMode: window.innerWidth < 768 ? "flat" : "tree",
+    diffViewMode: window.innerWidth < WIDE_LAYOUT_MIN_PX ? "flat" : "tree",
     diffViewLayout: "unified",
     markdownPreview: "rendered",
     collapsedDiffDirs: [],
