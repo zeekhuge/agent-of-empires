@@ -8,7 +8,8 @@ import {
   type Direction,
 } from "../lib/arrowJoystick";
 
-const THUMB_TRAVEL_PX = 14;
+// (60 - 25) / 2: at full deflection the thumb's edge reaches the pad's edge.
+const THUMB_TRAVEL_PX = 17.5;
 
 const clampTravel = (v: number) => Math.max(-THUMB_TRAVEL_PX, Math.min(THUMB_TRAVEL_PX, v));
 
@@ -100,7 +101,7 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
       role="group"
       aria-label="Arrow keys joystick"
       data-arrow-joystick
-      className="absolute right-2 bottom-[60px] z-10 w-12 h-12 rounded-full bg-surface-800/90 border border-surface-700/30 shadow-lg backdrop-blur-sm flex items-center justify-center select-none [-webkit-touch-callout:none]"
+      className="absolute right-2 bottom-[60px] z-10 w-15 h-15 rounded-full bg-surface-800/90 border border-surface-700/30 shadow-lg backdrop-blur-sm flex items-center justify-center select-none [-webkit-touch-callout:none]"
       // No scroll, pinch, or double-tap zoom may start on the pad.
       style={{ touchAction: "none" }}
       // Keep focus on the terminal input, so the keyboard stays as it was.
@@ -114,8 +115,8 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
     >
       <svg
         aria-hidden="true"
-        width="40"
-        height="40"
+        width="50"
+        height="50"
         viewBox="0 0 40 40"
         className="absolute text-text-muted"
         fill="currentColor"
@@ -124,7 +125,7 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
       </svg>
       <span
         aria-hidden="true"
-        className={`w-5 h-5 rounded-full ${thumb ? "bg-brand-500" : "bg-surface-600"}`}
+        className={`w-[25px] h-[25px] rounded-full ${thumb ? "bg-brand-500" : "bg-surface-600"}`}
         style={thumb ? { transform: `translate(${thumb.x}px, ${thumb.y}px)` } : undefined}
       />
     </div>
