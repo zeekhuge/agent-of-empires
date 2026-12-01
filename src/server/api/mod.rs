@@ -635,6 +635,11 @@ mod tests {
             include_str!("acp/install.rs"),
             &["install_agent"],
         ),
+        (
+            "custom_fs.rs",
+            include_str!("custom_fs.rs"),
+            &["create_directory"],
+        ),
     ];
 
     const MUTATION_AUDIT_HELPERS: &[(&str, &str, &[&str])] = &[
