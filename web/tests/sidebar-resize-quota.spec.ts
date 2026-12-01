@@ -62,8 +62,8 @@ test.describe("#1345 localStorage QuotaExceeded crash regression", () => {
     const handle = page.getByTestId("sidebar-resize-handle");
     await expect(handle).toBeVisible();
 
-    // Reproduce the exact reported gesture: mousedown + mouseup with no drag.
-    // The previous bug fired localStorage.setItem unguarded inside a setState
+    // Reproduce the exact reported gesture: a press and release with no drag.
+    // The #1345 bug fired localStorage.setItem unguarded inside a setState
     // updater, surfacing through the React commit phase.
     const box = await handle.boundingBox();
     if (!box) throw new Error("resize handle has no bounding box");

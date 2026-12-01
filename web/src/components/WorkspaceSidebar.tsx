@@ -126,7 +126,7 @@ export function WorkspaceSidebar(props: Props) {
   const rightSide = webSettings.sidebarSide === "right";
   const compact = webSettings.sidebarCompact;
   const offline = useServerDown();
-  const { effectiveWidth, startResize } = useSidebarWidth(compact);
+  const { effectiveWidth, handleRef } = useSidebarWidth(compact);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginSorts = useMemo(() => pluginSortSpecs(pluginUiEntries), [pluginUiEntries]);
@@ -507,10 +507,15 @@ export function WorkspaceSidebar(props: Props) {
       </div>
       {/* Hidden with the panel so no dead drag bar lingers when the sidebar is closed. */}
       <div
+        ref={handleRef}
         data-testid="sidebar-resize-handle"
-        onMouseDown={startResize}
-        className={`${open && !compact ? "hidden aoe-wide:block" : "hidden"} w-1 cursor-col-resize shrink-0 bg-surface-800 hover:bg-brand-600/50 transition-colors duration-75`}
-      />
+        // The drag gesture is claimed at the document level (see
+        // usePointerColumnResize); this box only sizes the touch zone and
+        // carries the painted strip clear of both scroll containers' edges.
+        className={`${open && !compact ? "hidden aoe-wide:block" : "hidden"} group relative w-4 cursor-col-resize touch-none shrink-0`}
+      >
+        <div className="absolute left-1.5 inset-y-0 w-1 bg-surface-800 group-hover:bg-brand-600/50 transition-colors duration-75" />
+      </div>
     </SidebarCompactContext.Provider>
   );
 }

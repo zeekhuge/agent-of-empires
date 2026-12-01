@@ -236,6 +236,15 @@ The current customizations are:
   `useWebSettings.ts` and `paneLayout.ts` follow it, with an
   `app-shell.tablet-portrait-single-pane` entry in
   `web/tests/coverage-matrix.json`.
+- Touch/pointer sidebar resizing: local
+  `web/src/hooks/usePointerColumnResize.ts` owns the drag gesture, claimed at
+  the document level against the handle's live rect (touch hit-testing near
+  scroll containers reassigns the point to the container, so the target-based
+  handlers never fire for touch); the handles in `WorkspaceSidebar.tsx` and
+  `ContentSplit.tsx` are 16px touch zones with a centered painted strip, and
+  `useSidebarWidth.ts` wires the sidebar side. The mouse-only handlers are
+  gone. `tests/panel-resize-persist.spec.ts` covers mouse and touch, with
+  both resize stories updated in `web/tests/coverage-matrix.json`.
 
 When you add a new local change, commit it on the `latest` branch with
 a conventional-commit message and (per the Definition of done above)

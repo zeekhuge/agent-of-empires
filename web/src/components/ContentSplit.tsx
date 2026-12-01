@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 
-import { safeGetItem, safeSetItem } from "../lib/safeStorage";
+import { usePointerColumnResize } from "../hooks/usePointerColumnResize";
 
 const SPLIT_STORAGE_KEY = "aoe-split-ratio";
 const DEFAULT_DIFF_WIDTH = 380;
@@ -14,65 +14,29 @@ interface Props {
   onToggleCollapse: () => void;
 }
 
-function loadSavedWidth(): number {
-  const saved = safeGetItem(SPLIT_STORAGE_KEY);
-  if (saved) {
-    const w = parseInt(saved, 10);
-    if (w >= MIN_DIFF_WIDTH) return w;
-  }
-  return DEFAULT_DIFF_WIDTH;
-}
-
 export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props) {
-  const [diffWidth, setDiffWidth] = useState(loadSavedWidth);
+  const {
+    width: diffWidth,
+    containerRef,
+    handleRef,
+  } = usePointerColumnResize({
+    storageKey: SPLIT_STORAGE_KEY,
+    defaultWidth: DEFAULT_DIFF_WIDTH,
+    minWidth: MIN_DIFF_WIDTH,
+    proposeWidth: (clientX, container) => {
+      if (!container) return null;
+      const rect = container.getBoundingClientRect();
+      const newDiffWidth = rect.right - clientX;
+      return newDiffWidth >= MIN_DIFF_WIDTH && rect.width - newDiffWidth >= MIN_TERMINAL_WIDTH ? newDiffWidth : null;
+    },
+    // The terminal refits its grid to the resized pane.
+    onRelease: () => window.dispatchEvent(new Event("resize")),
+  });
   // Publish the live width so the TopBar's right zone can size itself to match the panel column and extend the
   // divider up through the header, mirroring the sidebar.
   useEffect(() => {
     document.documentElement.style.setProperty("--aoe-right-panel-width", `${diffWidth}px`);
   }, [diffWidth]);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef(false);
-
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    dragging.current = true;
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!dragging.current || !containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-      const newDiffWidth = rect.right - e.clientX;
-      const terminalWidth = rect.width - newDiffWidth;
-
-      if (newDiffWidth >= MIN_DIFF_WIDTH && terminalWidth >= MIN_TERMINAL_WIDTH) {
-        setDiffWidth(newDiffWidth);
-      }
-    };
-
-    const handleMouseUp = () => {
-      if (!dragging.current) return;
-      dragging.current = false;
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      // Persist
-      setDiffWidth((w) => {
-        safeSetItem(SPLIT_STORAGE_KEY, String(w));
-        return w;
-      });
-      // Trigger resize for terminal fit
-      window.dispatchEvent(new Event("resize"));
-    };
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, []);
 
   // Re-fit terminal when collapsed state changes
   useEffect(() => {
@@ -86,13 +50,17 @@ export function ContentSplit({ left, right, collapsed, onToggleCollapse }: Props
 
       {!collapsed && (
         <>
-          {/* Drag handle (desktop) */}
+          {/* Drag handle; the gesture is claimed at the document level (see
+              usePointerColumnResize), so this box only sizes the touch zone
+              and carries the painted strip clear of both panes' edges. */}
           <div
+            ref={handleRef}
             data-testid="content-split-resize-handle"
-            onMouseDown={handleMouseDown}
             onDoubleClick={onToggleCollapse}
-            className="hidden md:block w-1 cursor-col-resize shrink-0 hover:bg-brand-600/50 transition-colors duration-75"
-          />
+            className="hidden md:block group relative w-4 cursor-col-resize touch-none shrink-0"
+          >
+            <div className="absolute left-1.5 inset-y-0 w-1 group-hover:bg-brand-600/50 transition-colors duration-75" />
+          </div>
 
           {/* Right pane (inline). */}
           <div style={{ width: diffWidth }} className="flex shrink-0 flex-col min-h-0 overflow-hidden">

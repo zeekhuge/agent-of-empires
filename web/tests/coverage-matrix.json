@@ -4593,7 +4593,8 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/panel-resize-persist.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/hooks/usePointerColumnResize.ts"],
+      "notes": "Mouse and touch drags both resize the sidebar and persist the width; the gesture is claimed at the document level against the handle rect because touch hit-testing near scroll containers reassigns the point, so a tablet finger drag works in the wide shell."
     },
     {
       "id": "story.topbar-go-to-dashboard",
@@ -4740,7 +4741,8 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/panel-resize-persist.spec.ts"],
-      "components": ["web/src/components/ContentSplit.tsx"]
+      "components": ["web/src/components/ContentSplit.tsx", "web/src/hooks/usePointerColumnResize.ts"],
+      "notes": "Mouse and touch drags both resize the right panel and persist the width; the gesture is claimed at the document level against the handle rect because touch hit-testing near scroll containers reassigns the point, so a tablet finger drag works in the wide shell."
     },
     {
       "id": "story.settings-theme-select",
